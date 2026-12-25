@@ -145,6 +145,8 @@ async fn cells_has_limits() {
         assert_eq!(s.cells(id, &first(501, 0)).await.unwrap_err().kind, FailKind::Rejected);
         let one_row = wanted(&[(0, &[0; 501])]);
         assert_eq!(s.cells(id, &one_row).await.unwrap_err().kind, FailKind::Rejected);
+        let no_columns = vec![RowCells { row: 0, columns: vec![] }; 501];
+        assert_eq!(s.cells(id, &no_columns).await.unwrap_err().kind, FailKind::Rejected);
         assert_eq!(s.cells(id, &first(10, 1)).await.unwrap().len(), 10);
         let fail = s.cells(id, &first(11, 1)).await.unwrap_err();
         assert_eq!(fail.kind, FailKind::Rejected);
