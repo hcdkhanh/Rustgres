@@ -8,7 +8,7 @@ mod history;
 mod saved;
 mod upgrade;
 
-pub use connections::{SavedConnection, SslMode};
+pub use connections::{SavedConnection, SslMode, Stored};
 pub(crate) use crypto::Cipher;
 pub use history::{HistoryFilter, HistoryItem, HistoryStatus, NewHistory, QueryStatistics};
 use rusqlite::{Connection, OptionalExtension, Row, params};

@@ -309,7 +309,8 @@ async fn device_cookies_and_saved_passwords_cannot_be_exchanged() {
     drop(db);
 
     let store = Store::open(dir.path(), None).unwrap();
-    assert!(matches!(store.connection_password("a"), Err(StoreError::WrongKey)));
+    let stored = store.connection("a").unwrap().unwrap();
+    assert!(matches!(stored.password(), Err(StoreError::WrongKey)));
     drop(store);
     let app = app_in(dir.path(), None, PASSWORD);
     fail(&app, &format!("rustgres_device={saved}"), 5).await;

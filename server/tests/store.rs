@@ -55,6 +55,12 @@ fn search(connection: &str, query: &str) -> HistoryFilter {
     }
 }
 
+/// The password that would be used now.
+fn password(store: &Store, id: &str) -> Result<Option<String>, StoreError> {
+    let secret = store.connection(id)?.expect("it is not saved").password()?;
+    Ok(secret.map(|secret| secret.expose().clone()))
+}
+
 fn contains(dir: &Path, needle: &str) -> bool {
     std::fs::read_dir(dir).unwrap().any(|file| {
         let bytes = std::fs::read(file.unwrap().path()).unwrap();
@@ -67,7 +73,7 @@ fn password_round_trips_and_is_not_on_disk_in_clear() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), KEY).unwrap();
     store.save_connection(&connection("a"), Some(PASSWORD)).unwrap();
-    assert_eq!(store.connection_password("a").unwrap().as_deref(), Some(PASSWORD));
+    assert_eq!(password(&store, "a").unwrap().as_deref(), Some(PASSWORD));
     assert!(contains(dir.path(), "name a"), "the scan must see stored data");
     assert!(!contains(dir.path(), PASSWORD));
 }
@@ -82,9 +88,9 @@ fn connection_fields_round_trip_and_none_keeps_the_password() {
     store.save_connection(&changed, None).unwrap();
     changed.has_password = true;
     assert_eq!(store.list_connections().unwrap(), [changed]);
-    assert_eq!(store.connection_password("a").unwrap().as_deref(), Some(PASSWORD));
+    assert_eq!(password(&store, "a").unwrap().as_deref(), Some(PASSWORD));
     store.save_connection(&connection("a"), Some("")).unwrap();
-    assert_eq!(store.connection_password("a").unwrap(), None);
+    assert_eq!(password(&store, "a").unwrap(), None);
     assert!(!store.list_connections().unwrap()[0].has_password);
 }
 
@@ -103,7 +109,7 @@ fn generated_key_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     Store::open(dir.path(), None).unwrap().save_connection(&connection("a"), Some("p")).unwrap();
     let store = Store::open(dir.path(), None).unwrap();
-    assert_eq!(store.connection_password("a").unwrap().as_deref(), Some("p"));
+    assert_eq!(password(&store, "a").unwrap().as_deref(), Some("p"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -117,7 +123,7 @@ fn wrong_key_gives_clear_error() {
     let dir = tempfile::tempdir().unwrap();
     Store::open(dir.path(), KEY).unwrap().save_connection(&connection("a"), Some("p")).unwrap();
     let store = Store::open(dir.path(), Some([8; 32])).unwrap();
-    assert!(matches!(store.connection_password("a"), Err(StoreError::WrongKey)));
+    assert!(matches!(password(&store, "a"), Err(StoreError::WrongKey)));
     assert_eq!(store.list_connections().unwrap().len(), 1);
 }
 
@@ -137,8 +143,51 @@ fn ciphertext_is_bound_to_its_connection() {
         )
         .unwrap();
     let store = Store::open(dir.path(), KEY).unwrap();
-    assert_eq!(store.connection_password("a").unwrap().as_deref(), Some("p"));
-    assert!(store.connection_password("b").is_err());
+    assert_eq!(password(&store, "a").unwrap().as_deref(), Some("p"));
+    assert!(password(&store, "b").is_err());
+}
+
+/// Otherwise a password could go to a host that it was not entered for.
+#[test]
+fn settings_and_password_always_belong_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), KEY).unwrap();
+    let save = |host: &str| {
+        let moved = SavedConnection { host: host.into(), ..connection("a") };
+        store.save_connection(&moved, Some(&format!("for {host}"))).unwrap();
+    };
+    save("one");
+    std::thread::scope(|threads| {
+        let writer = threads.spawn(|| (0..300).for_each(|n| save(["one", "two"][n % 2])));
+        while !writer.is_finished() {
+            let stored = store.connection("a").unwrap().unwrap();
+            let password = stored.password().unwrap().unwrap();
+            assert_eq!(*password.expose(), format!("for {}", stored.settings.host));
+        }
+    });
+}
+
+#[test]
+fn a_change_sees_what_is_saved_and_can_refuse_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), KEY).unwrap();
+    store.save_connection(&connection("a"), Some("p")).unwrap();
+    let rename = |saved: &SavedConnection| {
+        assert!(saved.has_password);
+        let name = saved.name.clone() + "!";
+        Ok::<_, StoreError>((SavedConnection { name, ..saved.clone() }, None))
+    };
+    let changed = store.change_connection("a", rename).unwrap().unwrap();
+    assert_eq!((changed.name.as_str(), changed.has_password), ("name a!", true));
+    assert_eq!(store.list_connections().unwrap(), std::slice::from_ref(&changed));
+
+    let refuse = |_: &SavedConnection| Err(StoreError::Other("no".into()));
+    assert_eq!(store.change_connection("a", refuse).unwrap_err().to_string(), "no");
+    assert_eq!(store.list_connections().unwrap(), [changed]);
+    // It may have been deleted meanwhile, and must not come back.
+    let changed = store.change_connection("b", |_| -> Result<_, StoreError> { unreachable!() });
+    assert_eq!(changed.unwrap(), None);
+    assert!(store.connection("b").unwrap().is_none());
 }
 
 #[test]

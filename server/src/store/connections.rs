@@ -1,7 +1,8 @@
 //! Saved connections and their passwords.
 
-use super::{Result, Store};
-use rusqlite::{OptionalExtension, params};
+use super::{Cipher, Result, Store, StoreError};
+use crate::secret::Secret;
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,41 +50,101 @@ pub struct SavedConnection {
     pub has_password: bool,
 }
 
+/// The new settings and password of a connection.
+type Changed = (SavedConnection, Option<Secret>);
+
+/// A saved connection as it was at one moment.
+pub struct Stored {
+    pub settings: SavedConnection,
+    password: Option<Vec<u8>>,
+    cipher: Cipher,
+}
+
+impl Stored {
+    /// Decrypted only here. So with a wrong key the settings can still be read, and a password
+    /// entered again.
+    pub fn password(&self) -> Result<Option<Secret>> {
+        let Some(password) = &self.password else { return Ok(None) };
+        Ok(Some(self.cipher.decrypt(&self.settings.id, password)?.into()))
+    }
+}
+
+const SELECT: &str =
+    "SELECT id, name, host, port, database, user, ssl_mode, ca_cert, read_only, color,
+            default_schema, password FROM connections";
+
 impl Store {
     pub fn list_connections(&self) -> Result<Vec<SavedConnection>> {
         let db = self.db();
-        let mut query = db.prepare_cached(
-            "SELECT id, name, host, port, database, user, ssl_mode, ca_cert, read_only, color,
-                    default_schema, password IS NOT NULL
-             FROM connections ORDER BY name COLLATE NOCASE, id",
-        )?;
-        let rows = query.query_map([], |row| {
-            Ok(SavedConnection {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                host: row.get(2)?,
-                port: row.get(3)?,
-                database: row.get(4)?,
-                user: row.get(5)?,
-                // Fall back to the strictest mode rather than a weaker one.
-                ssl_mode: SslMode::parse(&row.get::<_, String>(6)?).unwrap_or(SslMode::VerifyFull),
-                ca_cert: row.get(7)?,
-                read_only: row.get(8)?,
-                color: row.get(9)?,
-                default_schema: row.get(10)?,
-                has_password: row.get(11)?,
-            })
-        })?;
+        let mut query = db.prepare_cached(&format!("{SELECT} ORDER BY name COLLATE NOCASE, id"))?;
+        let rows = query.query_map([], |row| Ok(self.stored(row)?.settings))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Reads the settings and the password together, because another change may follow at once.
+    pub fn connection(&self, id: &str) -> Result<Option<Stored>> {
+        self.read_connection(&self.db(), id)
     }
 
     /// Creates or replaces a connection. `None` keeps the saved password; an empty one removes it.
     pub fn save_connection(&self, c: &SavedConnection, password: Option<&str>) -> Result<()> {
+        self.write_connection(&self.db(), c, password)
+    }
+
+    /// Replaces a connection, if it still exists, with what `change` makes of the saved one and a
+    /// password as in [`Store::save_connection`]. Nothing else can be written in between.
+    pub fn change_connection<E: From<StoreError>>(
+        &self,
+        id: &str,
+        change: impl FnOnce(&SavedConnection) -> std::result::Result<Changed, E>,
+    ) -> std::result::Result<Option<SavedConnection>, E> {
+        let mut db = self.db();
+        let tx = db.transaction().map_err(StoreError::from)?;
+        let Some(saved) = self.read_connection(&tx, id)? else { return Ok(None) };
+        let (settings, password) = change(&saved.settings)?;
+        let password = password.as_ref().map(|password| password.expose().as_str());
+        self.write_connection(&tx, &settings, password)?;
+        let changed = self.read_connection(&tx, id)?;
+        tx.commit().map_err(StoreError::from)?;
+        Ok(changed.map(|changed| changed.settings))
+    }
+
+    fn stored(&self, row: &Row) -> rusqlite::Result<Stored> {
+        let password: Option<Vec<u8>> = row.get(11)?;
+        let settings = SavedConnection {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            host: row.get(2)?,
+            port: row.get(3)?,
+            database: row.get(4)?,
+            user: row.get(5)?,
+            // Fall back to the strictest mode rather than a weaker one.
+            ssl_mode: SslMode::parse(&row.get::<_, String>(6)?).unwrap_or(SslMode::VerifyFull),
+            ca_cert: row.get(7)?,
+            read_only: row.get(8)?,
+            color: row.get(9)?,
+            default_schema: row.get(10)?,
+            has_password: password.is_some(),
+        };
+        Ok(Stored { settings, password, cipher: self.cipher() })
+    }
+
+    fn read_connection(&self, db: &Connection, id: &str) -> Result<Option<Stored>> {
+        let mut query = db.prepare_cached(&format!("{SELECT} WHERE id = ?1"))?;
+        Ok(query.query_row([id], |row| self.stored(row)).optional()?)
+    }
+
+    fn write_connection(
+        &self,
+        db: &Connection,
+        c: &SavedConnection,
+        password: Option<&str>,
+    ) -> Result<()> {
         let encrypted = match password {
             None | Some("") => None,
             Some(password) => Some(self.cipher.encrypt(&c.id, password)?),
         };
-        self.db().execute(
+        db.execute(
             "INSERT INTO connections (id, name, host, port, database, user, ssl_mode, ca_cert,
                                       read_only, color, default_schema, password)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
@@ -121,13 +182,5 @@ impl Store {
         tx.execute("DELETE FROM settings WHERE substr(name, 1, length(?1)) = ?1", [diagrams])?;
         tx.execute("DELETE FROM connections WHERE id = ?1", [id])?;
         Ok(tx.commit()?)
-    }
-
-    pub fn connection_password(&self, id: &str) -> Result<Option<String>> {
-        let stored: Option<Option<Vec<u8>>> = self
-            .db()
-            .query_row("SELECT password FROM connections WHERE id = ?1", [id], |row| row.get(0))
-            .optional()?;
-        stored.flatten().map(|bytes| self.cipher.decrypt(id, &bytes)).transpose()
     }
 }

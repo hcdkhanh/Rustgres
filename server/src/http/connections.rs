@@ -70,8 +70,8 @@ impl Form {
         Ok(self)
     }
 
-    fn into_saved(self, id: String) -> SavedConnection {
-        SavedConnection {
+    fn into_saved(self, id: String) -> (SavedConnection, Option<Secret>) {
+        let settings = SavedConnection {
             id,
             name: self.name,
             host: self.host,
@@ -84,7 +84,8 @@ impl Form {
             color: self.color,
             default_schema: self.default_schema,
             has_password: false,
-        }
+        };
+        (settings, self.password)
     }
 }
 
@@ -97,10 +98,11 @@ pub async fn resolve(app: &AppState, id: &str) -> Result<ConnConfig> {
     }
     let id = id.to_owned();
     app.with_store(move |store| {
-        let saved = store.list_connections()?.into_iter().find(|c| c.id == id);
-        let c = saved.ok_or_else(|| ApiError::not_found("The connection"))?;
+        let saved = store.connection(&id)?.ok_or_else(unknown)?;
+        let password = saved.password()?;
+        let c = saved.settings;
         Ok(ConnConfig {
-            password: store.connection_password(&id)?.map(Secret::from),
+            password,
             host: c.host,
             port: c.port,
             database: c.database,
@@ -115,9 +117,14 @@ pub async fn resolve(app: &AppState, id: &str) -> Result<ConnConfig> {
     .await
 }
 
+fn unknown() -> ApiError {
+    ApiError::not_found("The connection")
+}
+
 /// A saved password must not reach another server just because someone is logged in.
-fn check_same_server(saved: &ConnConfig, form: &Form) -> Result<()> {
-    if saved.password.is_none() || (&saved.host, saved.port) == (&form.host, form.port) {
+fn check_same_server(saved: &SavedConnection, form: &Form) -> Result<()> {
+    let is_kept = saved.has_password && form.password.is_none();
+    if !is_kept || (&saved.host, saved.port) == (&form.host, form.port) {
         return Ok(());
     }
     let message = "Enter the password again. The saved one is only for the previous host and port.";
@@ -127,6 +134,23 @@ fn check_same_server(saved: &ConnConfig, form: &Form) -> Result<()> {
 /// `main` has already checked that the address is valid.
 fn env_connection(app: &AppState) -> Option<ConnConfig> {
     ConnConfig::from_url(app.config.database_url.as_ref()?.expose()).ok()
+}
+
+fn env_settings(c: &ConnConfig) -> SavedConnection {
+    SavedConnection {
+        id: ENV_ID.into(),
+        name: "default".into(),
+        host: c.host.clone(),
+        port: c.port,
+        database: c.database.clone(),
+        user: c.user.clone(),
+        ssl_mode: c.ssl_mode,
+        ca_cert: None,
+        read_only: false,
+        color: None,
+        default_schema: None,
+        has_password: c.password.is_some(),
+    }
 }
 
 fn refuse_env(id: &str) -> Result<()> {
@@ -140,34 +164,9 @@ fn refuse_env(id: &str) -> Result<()> {
 pub async fn list(State(app): State<AppState>) -> Result<Json<Vec<SavedConnection>>> {
     let mut connections = app.with_store(|store| Ok(store.list_connections()?)).await?;
     if let Some(c) = env_connection(&app) {
-        let env = SavedConnection {
-            id: ENV_ID.into(),
-            name: "default".into(),
-            host: c.host,
-            port: c.port,
-            database: c.database,
-            user: c.user,
-            ssl_mode: c.ssl_mode,
-            ca_cert: None,
-            read_only: false,
-            color: None,
-            default_schema: None,
-            has_password: c.password.is_some(),
-        };
-        connections.insert(0, env);
+        connections.insert(0, env_settings(&c));
     }
     Ok(Json(connections))
-}
-
-async fn save(app: &AppState, id: String, form: Form) -> Result<Json<SavedConnection>> {
-    app.with_store(move |store| {
-        let password = form.password.clone();
-        let password = password.as_ref().map(|password| password.expose().as_str());
-        store.save_connection(&form.into_saved(id.clone()), password)?;
-        let saved = store.list_connections()?.into_iter().find(|c| c.id == id);
-        saved.map(Json).ok_or_else(|| ApiError::not_found("The connection"))
-    })
-    .await
 }
 
 pub async fn create(
@@ -177,7 +176,14 @@ pub async fn create(
     let mut bytes = [0; 8];
     getrandom::fill(&mut bytes).map_err(|e| ApiError::internal(e.to_string()))?;
     let id = format!("c{:016x}", u64::from_be_bytes(bytes));
-    save(&app, id, form.check()?).await
+    let form = form.check()?;
+    app.with_store(move |store| {
+        let (settings, password) = form.into_saved(id);
+        let password = password.as_ref().map(|password| password.expose().as_str());
+        store.save_connection(&settings, password)?;
+        Ok(Json(store.connection(&settings.id)?.ok_or_else(unknown)?.settings))
+    })
+    .await
 }
 
 pub async fn update(
@@ -187,20 +193,12 @@ pub async fn update(
 ) -> Result<Json<SavedConnection>> {
     refuse_env(&id)?;
     let form = form.check()?;
-    if form.password.is_none() {
-        check_same_server(&resolve(&app, &id).await?, &form)?;
-    } else {
-        // Not `resolve`, which fails when the key is lost and the password must be entered again.
-        resolve_exists(&app, &id).await?;
-    }
-    save(&app, id, form).await
-}
-
-async fn resolve_exists(app: &AppState, id: &str) -> Result<()> {
-    let id = id.to_owned();
-    app.with_store(move |store| match store.list_connections()?.iter().any(|c| c.id == id) {
-        true => Ok(()),
-        false => Err(ApiError::not_found("The connection")),
+    app.with_store(move |store| {
+        let change = |saved: &SavedConnection| -> Result<_> {
+            check_same_server(saved, &form)?;
+            Ok(form.into_saved(saved.id.clone()))
+        };
+        Ok(Json(store.change_connection(&id, change)?.ok_or_else(unknown)?))
     })
     .await
 }
@@ -234,11 +232,7 @@ pub async fn delete(State(app): State<AppState>, Path(id): Path<String>) -> Resu
 pub async fn test(State(app): State<AppState>, Json(form): Json<Form>) -> Result<Json<Value>> {
     let form = form.check()?;
     let password = match (&form.password, &form.id) {
-        (None, Some(id)) => {
-            let saved = resolve(&app, id).await?;
-            check_same_server(&saved, &form)?;
-            saved.password
-        }
+        (None, Some(id)) => saved_password(&app, id, &form).await?,
         (password, _) => password.clone(),
     };
     let config = ConnConfig {
@@ -258,6 +252,20 @@ pub async fn test(State(app): State<AppState>, Json(form): Json<Form>) -> Result
     let version: String =
         row.map_err(|e| ApiError::from(crate::pg::event::PgFail::from(e)))?.get(0);
     Ok(Json(json!({ "version": version })))
+}
+
+/// The password to test a changed connection with.
+async fn saved_password(app: &AppState, id: &str, form: &Form) -> Result<Option<Secret>> {
+    if id == ENV_ID
+        && let Some(config) = env_connection(app)
+    {
+        check_same_server(&env_settings(&config), form)?;
+        return Ok(config.password);
+    }
+    let id = id.to_owned();
+    let saved = app.with_store(move |store| store.connection(&id)?.ok_or_else(unknown)).await?;
+    check_same_server(&saved.settings, form)?;
+    Ok(saved.password()?)
 }
 
 #[derive(Deserialize)]

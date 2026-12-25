@@ -346,6 +346,28 @@ async fn a_saved_password_goes_only_to_its_server() {
     .await;
 }
 
+/// One change moves the connection and brings a new password. The other keeps the password, and is
+/// only right for the old host.
+#[tokio::test]
+async fn two_changes_at_once_cannot_send_a_password_to_the_wrong_host() {
+    let app = App::new().login().await;
+    let form = |host: &str, password: Option<&str>| {
+        json!({ "name": "shop", "host": host, "port": 5432, "database": "d", "user": "u",
+            "password": password, "sslMode": "prefer", "caCert": null, "readOnly": false,
+            "color": null })
+    };
+    for _ in 0..100 {
+        let saved = app.post("/api/connections", form("old", Some("a"))).await.ok().json();
+        let path = format!("/api/connections/{}", saved["id"].as_str().unwrap());
+        let (moved, kept) =
+            tokio::join!(app.put(&path, form("new", Some("b"))), app.put(&path, form("old", None)));
+        assert_eq!(moved.status, 200);
+        let now = app.get("/api/connections").await.json()[0]["host"].clone();
+        assert_eq!(now, "new", "the other change was answered with {}", kept.status);
+        app.delete(&path).await.ok();
+    }
+}
+
 /// The first column of each row. Also checks that no session is left inside a transaction.
 async fn saved(client: &Client, sql: &str) -> Vec<i32> {
     let forgotten = "SELECT count(*) FROM pg_stat_activity
