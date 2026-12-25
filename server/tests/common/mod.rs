@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod importing;
+pub mod ssh;
 
 use rustgres::{
     pg::{

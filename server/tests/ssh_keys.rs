@@ -6,8 +6,8 @@ use std::fs;
 const UNREADABLE: &str = "This is not a private key that Rustgres can read.";
 const NEEDS_PASSPHRASE: &str = "The private key needs its passphrase.";
 const WRONG_PASSPHRASE: &str = "The passphrase does not open the private key.";
-const OLD_ENCRYPTION: &str = "The private key is encrypted in an old way. Convert it with \
-                              `ssh-keygen -p -f <file>`.";
+const OLD_ENCRYPTION: &str =
+    "The private key is encrypted in an old way. Convert it with: ssh-keygen -p -f <file>";
 
 fn file(name: &str) -> String {
     fs::read_to_string(format!("/keys/{name}")).unwrap()

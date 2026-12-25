@@ -3,11 +3,11 @@
 use crate::secret::Secret;
 use russh::keys::{Error, PrivateKey, decode_secret_key};
 
-const UNREADABLE: &str = "This is not a private key that Rustgres can read.";
+pub(super) const UNREADABLE: &str = "This is not a private key that Rustgres can read.";
 const NEEDS_PASSPHRASE: &str = "The private key needs its passphrase.";
 const WRONG_PASSPHRASE: &str = "The passphrase does not open the private key.";
-const OLD_ENCRYPTION: &str = "The private key is encrypted in an old way. Convert it with \
-                              `ssh-keygen -p -f <file>`.";
+const OLD_ENCRYPTION: &str =
+    "The private key is encrypted in an old way. Convert it with: ssh-keygen -p -f <file>";
 
 /// How a key is protected.
 #[derive(PartialEq)]
