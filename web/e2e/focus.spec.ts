@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, test, type Backend } from "./fixtures";
-import { applied, button, cell, cells, editor, menuItem, run, status, treeItem } from "./helpers";
+import { applied, button, cell, cells, command, editor, menuItem, run, status, treeItem } from "./helpers";
 
 // The focus stays in the grid, or goes where the user went. Without it, the keys do nothing.
 
@@ -33,12 +33,6 @@ async function hold(page: Page, url: string | RegExp) {
     await route.continue().catch(() => {});
   });
   return { asked: page.waitForRequest(url), release };
-}
-
-async function command(page: Page, title: string) {
-  await page.keyboard.press("Control+k");
-  await page.keyboard.type(title);
-  await page.keyboard.press("Enter");
 }
 
 test("Escape in the field of a cell gives the focus to the grid", async ({ workspace: page, backend }) => {
@@ -341,14 +335,6 @@ test("the grid of a query takes the focus only from what is beside it", async ({
   await again.asked;
   await expect(page.locator("body")).toBeFocused();
   again.release();
-  await expect(grid(page)).toBeFocused();
-
-  await run(page, MANY);
-  const file = await hold(page, "**/exports/*");
-  await button(page, "Export CSV").click();
-  await file.asked;
-  await expect(page.locator("body")).toBeFocused();
-  file.release();
   await expect(grid(page)).toBeFocused();
 
   // "Run all" is not beside it, and cannot be used while the query runs.

@@ -1,6 +1,19 @@
 import { ignoreHeldKey } from "./dialog";
 import type { Tab } from "./tab.svelte";
 
+/** For a button that is gone or disabled once it was used: `back` gives the focus to what had it before. */
+export function wayBack() {
+  let before: HTMLElement | null = null;
+  return {
+    onfocus: (event: FocusEvent) => void (before = event.relatedTarget as HTMLElement | null),
+    back() {
+      // A key that is still held was meant for the button.
+      ignoreHeldKey();
+      before?.focus();
+    },
+  };
+}
+
 /**
  * Gives the focus to the grid when what had it is gone or cannot be used for a while: the grid before this
  * one, or a button beside it. Who went on elsewhere meanwhile stays there.

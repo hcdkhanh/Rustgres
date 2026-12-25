@@ -72,6 +72,22 @@ test("the end of an export leaves the focus where the user went", async ({ works
   await expect(editor(page)).toHaveText(`${SLOW} -- ab`);
 });
 
+test("Stop leaves the focus where it was", async ({ workspace: page }) => {
+  for (const [place, focus] of [[grid(page), () => cell(page, "2").click()], [editor(page), () => editor(page).focus()]] as const) {
+    for (const stop of [() => page.keyboard.press("Escape"), () => button(page, "Stop Esc").click(), () => button(page, "Stop").click()]) {
+      await run(page, SLOW);
+      await focus();
+      await command(page, "Export CSV");
+      await exporting(page);
+      // Not before Postgres works on it.
+      await page.waitForTimeout(300);
+      await stop();
+      await ended(page);
+      await expect(place).toBeFocused();
+    }
+  }
+});
+
 test("a panel that is closed while the rows are read again leaves the focus beside them", async ({ workspace: page, backend }) => {
   await backend.sql("create table t as select generate_series(1, 3000) as a");
   await run(page, "select * from t");

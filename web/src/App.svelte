@@ -2,8 +2,8 @@
   import { errorText } from "./lib/api";
   import { app, start } from "./lib/app.svelte";
   import { handleShortcut } from "./lib/commands";
-  import { ignoreHeldKey } from "./lib/dialog";
   import { dragFile } from "./lib/files";
+  import { wayBack } from "./lib/focus.svelte";
   import { load } from "./lib/load";
   import { menu } from "./lib/menu.svelte";
   import { saved } from "./lib/saved.svelte";
@@ -21,14 +21,11 @@
 
   start();
 
-  /** Where the focus was before the button that dismisses a message got it. */
-  let before: HTMLElement | null = null;
+  const { onfocus, back } = wayBack();
 
   function dismiss() {
     app.notice = null;
-    // The button is gone, and a key that is still held was meant for it.
-    ignoreHeldKey();
-    before?.focus();
+    back();
   }
 
   /** Without the download nothing opens, so Settings are closed again. Shortcuts wait for as long as they are open. */
@@ -74,7 +71,7 @@
 {#if app.notice}
   <div class="notice" role="alert">
     <span>{app.notice}</span>
-    <button class="icon" aria-label="Dismiss" onfocus={(event) => (before = event.relatedTarget as HTMLElement | null)} onclick={dismiss}><Icon name="close" /></button>
+    <button class="icon" aria-label="Dismiss" {onfocus} onclick={dismiss}><Icon name="close" /></button>
   </div>
 {/if}
 
