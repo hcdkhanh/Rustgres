@@ -184,7 +184,18 @@ impl Store {
 
     /// Reads the settings and the secrets together, because another change may follow at once.
     pub fn connection(&self, id: &str) -> Result<Option<Stored>> {
-        self.read_connection(&self.db(), id)
+        self.with_connection(id, |stored| stored)
+    }
+
+    /// Like [`Store::connection`], but the connection cannot be changed or deleted before `read`
+    /// has returned.
+    pub fn with_connection<T>(
+        &self,
+        id: &str,
+        read: impl FnOnce(Stored) -> T,
+    ) -> Result<Option<T>> {
+        let db = self.db();
+        Ok(self.read_connection(&db, id)?.map(read))
     }
 
     /// Creates or replaces a connection.

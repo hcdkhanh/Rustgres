@@ -5,7 +5,7 @@ pub mod key;
 mod shared;
 mod wire;
 
-pub use shared::SharedTunnel;
+pub use shared::{SharedTunnel, Tunnels};
 
 use super::event::{FailKind, PgFail};
 use crate::secret::Secret;
@@ -23,7 +23,7 @@ use std::{
     io::ErrorKind,
     pin::Pin,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
@@ -224,8 +224,8 @@ impl client::Handler for KeyCheck {
 /// An open SSH connection. It closes when the last user is gone.
 pub struct Tunnel {
     handle: Handle<KeyCheck>,
-    /// There until the tunnel is dropped.
-    cut: Option<Cut>,
+    /// There until the tunnel ends.
+    cut: Mutex<Option<Cut>>,
     /// For messages.
     address: String,
     openings: Arc<Semaphore>,
@@ -300,7 +300,7 @@ impl Tunnel {
         };
         let tunnel = Tunnel {
             handle,
-            cut: Some(cut),
+            cut: Mutex::new(Some(cut)),
             address: server.address(),
             openings: Arc::new(Semaphore::new(OPENINGS)),
             is_deaf: AtomicBool::new(false),
@@ -321,6 +321,11 @@ impl Tunnel {
 
     pub fn is_closed(&self) -> bool {
         self.handle.is_closed()
+    }
+
+    /// Closes it for everybody who uses it, without a goodbye.
+    fn end(&self) {
+        drop(self.cut.lock().unwrap_or_else(PoisonError::into_inner).take());
     }
 
     /// Whether new channels may be opened in it.
@@ -385,7 +390,8 @@ impl Drop for Tunnel {
     /// exchange of keys could keep it from that.
     fn drop(&mut self) {
         // Without a runtime, the library's task has ended too.
-        if let (Some(mut cut), Ok(runtime)) = (self.cut.take(), runtime::Handle::try_current()) {
+        let cut = self.cut.get_mut().unwrap_or_else(PoisonError::into_inner).take();
+        if let (Some(mut cut), Ok(runtime)) = (cut, runtime::Handle::try_current()) {
             runtime.spawn(async move {
                 let _ = timeout(GOODBYE, cut.ended()).await;
             });

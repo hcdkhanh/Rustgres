@@ -5,7 +5,10 @@ use super::tabs::to_the_end;
 use crate::{
     AppState,
     error::ApiError,
-    pg::{connect::ConnConfig, tunnel::SharedTunnel},
+    pg::{
+        connect::ConnConfig,
+        tunnel::{SharedTunnel, SshServer},
+    },
     secret::Secret,
     store::{SavedConnection, Secrets, SshLogin, SslMode, StoreError, Stored},
 };
@@ -146,11 +149,13 @@ pub async fn resolve(app: &AppState, id: &str) -> Result<ConnConfig> {
     {
         return Ok(config);
     }
-    let id = id.to_owned();
+    let (id, tunnels) = (id.to_owned(), app.tunnels.clone());
     app.with_store(move |store| {
-        let saved = store.connection(&id)?.ok_or_else(unknown)?;
-        let secrets = fill(Secrets::default(), &saved, &saved.settings)?;
-        Ok(config(saved.settings, secrets))
+        let config = store.with_connection(&id, |saved| {
+            let secrets = fill(Secrets::default(), &saved, &saved.settings)?;
+            Ok(config(saved.settings, secrets, |server| tunnels.of(&id, server)))
+        })?;
+        config.ok_or_else(unknown)?
     })
     .await
 }
@@ -184,8 +189,12 @@ fn fill(given: Secrets, saved: &Stored, new: &SavedConnection) -> Result<Secrets
     })
 }
 
-/// How to reach the database of a connection.
-fn config(c: SavedConnection, mut secrets: Secrets) -> ConnConfig {
+/// How to reach the database of a connection. `tunnel` chooses the way to an SSH server.
+fn config(
+    c: SavedConnection,
+    mut secrets: Secrets,
+    tunnel: impl FnOnce(SshServer) -> Arc<SharedTunnel>,
+) -> ConnConfig {
     let password = secrets.password.take().filter(|password| !password.expose().is_empty());
     ConnConfig {
         host: c.host,
@@ -197,8 +206,13 @@ fn config(c: SavedConnection, mut secrets: Secrets) -> ConnConfig {
         ca_cert: c.ca_cert,
         read_only: c.read_only,
         default_schema: c.default_schema,
-        ssh: c.ssh.map(|ssh| Arc::new(SharedTunnel::new(ssh::server(ssh, secrets)))),
+        ssh: c.ssh.map(|ssh| tunnel(ssh::server(ssh, secrets))),
     }
+}
+
+/// A test does not use the tunnel of the saved connection. It is about whether one can log in.
+fn own_tunnel(server: SshServer) -> Arc<SharedTunnel> {
+    Arc::new(SharedTunnel::new(server))
 }
 
 /// `main` has already checked that the address is valid.
@@ -301,7 +315,6 @@ async fn checked_key(app: &AppState, id: &str, form: &Form) -> Result<Option<Sec
 pub async fn delete(State(app): State<AppState>, Path(id): Path<String>) -> Result<StatusCode> {
     refuse_env(&id)?;
     to_the_end(async move {
-        app.catalogs.close(&id);
         let connection = id.clone();
         let tabs = app
             .with_store(move |store| {
@@ -311,14 +324,19 @@ pub async fn delete(State(app): State<AppState>, Path(id): Path<String>) -> Resu
                 Ok(tabs)
             })
             .await?;
+        // Only now, because until it is deleted a request could open it again.
+        app.catalogs.close(&connection);
         // Together, because each may wait for a server that does not answer.
         let mut closing = JoinSet::new();
         for tab in tabs {
             let sessions = app.sessions.clone();
             closing.spawn(async move { sessions.close(&tab).await });
         }
-        closing.spawn(async move { app.imports.close(&connection).await });
+        let (imports, id) = (app.imports.clone(), connection.clone());
+        closing.spawn(async move { imports.close(&id).await });
         closing.join_all().await;
+        // Last, because stopping a statement needs it.
+        app.tunnels.end(&connection);
         Ok(StatusCode::NO_CONTENT)
     })
     .await?
@@ -329,7 +347,7 @@ pub async fn test(State(app): State<AppState>, Json(form): Json<Form>) -> Result
     let config = match form.id.clone() {
         None => {
             let (settings, secrets) = form.apply("", None)?;
-            config(settings, secrets)
+            config(settings, secrets, own_tunnel)
         }
         Some(id) => changed(&app, id, form).await?,
     };
@@ -352,16 +370,14 @@ async fn changed(app: &AppState, id: String, form: Form) -> Result<ConnConfig> {
         && let Some(env) = env_connection(app)
     {
         let (settings, given) = form.apply(&id, Some(&env_settings(&env)))?;
-        return Ok(config(
-            settings,
-            Secrets { password: given.password.or(env.password), ..given },
-        ));
+        let secrets = Secrets { password: given.password.or(env.password), ..given };
+        return Ok(config(settings, secrets, own_tunnel));
     }
     app.with_store(move |store| {
         let saved = store.connection(&id)?.ok_or_else(unknown)?;
         let (settings, given) = form.apply(&id, Some(&saved.settings))?;
         let secrets = fill(given, &saved, &settings)?;
-        Ok(config(settings, secrets))
+        Ok(config(settings, secrets, own_tunnel))
     })
     .await
 }
