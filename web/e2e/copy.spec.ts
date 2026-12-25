@@ -272,6 +272,7 @@ test("without HTTPS a copy is complete too, and a refusal is said", async ({ wor
   await page.keyboard.press("ArrowRight");
   await page.keyboard.press("Control+c");
   await expect.poll(async () => (await read()) === "é".repeat(LONG)).toBe(true);
+  await expect(grid(page)).toBeFocused();
 
   // Nothing outside a dialog can be selected while it is open.
   await cells(page).first().click();
