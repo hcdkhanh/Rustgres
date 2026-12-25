@@ -394,7 +394,7 @@ impl Drop for Tunnel {
 }
 
 /// Opens a private key, which is slow on purpose for some.
-async fn read_key(key: Secret, passphrase: Option<Secret>) -> Result<PrivateKey, PgFail> {
+pub async fn read_key(key: Secret, passphrase: Option<Secret>) -> Result<PrivateKey, PgFail> {
     let work = async {
         let place = OPEN_KEYS.acquire().await;
         let (done, result) = oneshot::channel();

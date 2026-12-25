@@ -4,7 +4,10 @@
 use super::TestDb;
 use russh::{
     Channel, ChannelOpenFailure, Error, MethodKind, MethodSet, Preferred,
-    keys::{PublicKey, load_secret_key},
+    keys::{
+        PrivateKey, PublicKey, load_secret_key,
+        ssh_key::{Cipher, Kdf, LineEnding, private::Ed25519Keypair},
+    },
     server::{self, Auth, ChannelOpenHandle, Config, Msg, Response, Session, VerifiedPublicKey},
 };
 use rustgres::pg::{
@@ -39,6 +42,26 @@ pub fn file(name: &str) -> String {
 
 pub fn public_key(name: &str) -> PublicKey {
     PublicKey::from_openssh(&file(name)).unwrap()
+}
+
+/// A private key that no server knows, the same for the same number. It needs no file.
+pub fn made_key(number: u8) -> PrivateKey {
+    PrivateKey::from(Ed25519Keypair::from_seed(&[number; 32]))
+}
+
+/// The file of such a key.
+pub fn made_file(number: u8, passphrase: Option<&str>) -> String {
+    let mut key = made_key(number);
+    if let Some(passphrase) = passphrase {
+        let kdf = Kdf::Bcrypt { salt: vec![7; 16], rounds: 1 };
+        key = key.encrypt_with(Cipher::Aes256Ctr, kdf, 7, passphrase).unwrap();
+    }
+    key.to_openssh(LineEnding::LF).unwrap().to_string()
+}
+
+/// The public half of such a key, as a server shows it.
+pub fn made_public(number: u8) -> String {
+    made_key(number).public_key().to_openssh().unwrap()
 }
 
 /// The login with a private key that has no passphrase.
