@@ -70,6 +70,83 @@ fn json_keeps_values_exact() {
     assert_eq!(odd, "[\n{\"a\":\"NaN\",\"b\":\"-Infinity\",\"c\":0.5}\n]\n");
 }
 
+/// A copy holds what is typed into the grid, before Postgres has seen it.
+#[test]
+fn json_can_be_read_whatever_is_typed() {
+    let kinds = [
+        "int2", "int4", "int8", "numeric", "float4", "float8", "oid", "bool", "json", "jsonb",
+        "text", "date", "_int4",
+    ];
+    let typed = [
+        "",
+        " ",
+        "-",
+        "5",
+        "-0",
+        "0.50",
+        "1e5",
+        "1E+30",
+        "2e-7",
+        "1e",
+        "1e+",
+        "-e1",
+        "1,234",
+        "007",
+        "-01",
+        "+5",
+        ".5",
+        "5.",
+        "0x1F",
+        "1_000",
+        " 5",
+        "5 ",
+        "5\n6",
+        "5,\"b\":6",
+        "\u{665}",
+        "NaN",
+        "-Infinity",
+        "t",
+        "f",
+        "true",
+        "false",
+        "TRUE",
+        "yes",
+        "1",
+        "null",
+        "{\"k\": [1.0]}",
+        "{\"k\"",
+        "[1,]",
+        "\"a\nb\"",
+        "\"a\"",
+        "'",
+        "\\",
+        "\u{1}",
+        "\u{feff}1",
+    ];
+    for kind in kinds {
+        for text in typed {
+            let file = encode(Format::Json, &[("a", kind)], &[&[Some(text)]]);
+            let read = serde_json::from_str::<Vec<Value>>(&file);
+            let read = read.unwrap_or_else(|e| panic!("{kind} {text:?} becomes {file}: {e}"));
+            let value = &read[0]["a"];
+            // What is no value of the column's kind stays the text that was typed.
+            if let Some(kept) = value.as_str().filter(|_| !text.starts_with('"')) {
+                assert_eq!(kept, text, "{kind}");
+            }
+        }
+    }
+    let one = |kind, text| encode(Format::Json, &[("a", kind)], &[&[Some(text)]]);
+    for text in ["-0", "0", "10", "0.50", "1E+400", "2e-7"] {
+        assert_eq!(one("numeric", text), format!("[\n{{\"a\":{text}}}\n]\n"));
+    }
+    for (text, json) in [("t", "true"), ("true", "true"), ("f", "false"), ("false", "false")] {
+        assert_eq!(one("bool", text), format!("[\n{{\"a\":{json}}}\n]\n"));
+    }
+    for text in ["1,234", "007", "+5", "true"] {
+        assert_eq!(one("int4", text), format!("[\n{{\"a\":\"{text}\"}}\n]\n"));
+    }
+}
+
 #[test]
 fn json_names_are_unique() {
     let list = [("a", "int4"), ("a", "int4"), ("a_2", "int4")];

@@ -91,9 +91,9 @@ impl Encoder {
             out.extend(&column.head);
             match (column.kind, value) {
                 (_, None) => out.extend(b"null"),
-                (Kind::Number, Some(text)) if is_json_number(text) => out.extend(text.as_bytes()),
-                (Kind::Boolean, Some("t")) => out.extend(b"true"),
-                (Kind::Boolean, Some("f")) => out.extend(b"false"),
+                (Kind::Number, Some(text)) if is_number(text) => out.extend(text.as_bytes()),
+                (Kind::Boolean, Some("t" | "true")) => out.extend(b"true"),
+                (Kind::Boolean, Some("f" | "false")) => out.extend(b"false"),
                 (Kind::Json, Some(text)) if is_json(text) => out.extend(text.as_bytes()),
                 (_, Some(text)) => out.extend(json(text)),
             }
@@ -134,9 +134,30 @@ fn json(text: &str) -> Vec<u8> {
     serde_json::to_vec(text).unwrap_or_default()
 }
 
-/// Only NaN and the infinities are not numbers in JSON.
-fn is_json_number(text: &str) -> bool {
-    text.ends_with(|c: char| c.is_ascii_digit())
+/// Whether the text is a number in JSON and in SQL. NaN and the infinities are not, and neither is
+/// much of what can be typed into the grid.
+///
+/// Every number of an export comes here, so it looks at each byte once.
+fn is_number(text: &str) -> bool {
+    fn after_digits(bytes: &[u8]) -> Option<&[u8]> {
+        let digits = bytes.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        (digits > 0).then(|| &bytes[digits..])
+    }
+    let end = || {
+        let mut rest = match text.strip_prefix('-').unwrap_or(text).as_bytes() {
+            // JSON has no zeros in front of other digits.
+            [b'0', rest @ ..] => rest,
+            digits => after_digits(digits)?,
+        };
+        if let [b'.', fraction @ ..] = rest {
+            rest = after_digits(fraction)?;
+        }
+        if let [b'e' | b'E', b'+' | b'-', exponent @ ..] | [b'e' | b'E', exponent @ ..] = rest {
+            rest = after_digits(exponent)?;
+        }
+        Some(rest)
+    };
+    end().is_some_and(<[u8]>::is_empty)
 }
 
 /// Always true for whole values. The browser may hold only the start of a long one.
