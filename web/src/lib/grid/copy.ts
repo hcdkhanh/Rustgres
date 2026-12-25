@@ -1,8 +1,9 @@
 import type { Cell } from "../api";
 import { app } from "../app.svelte";
+import { copyText } from "../clipboard";
 import { range } from "./scroll";
 import type { GridState } from "./state.svelte";
-import { copyText, toTsv } from "./text";
+import { toTsv } from "./text";
 
 /** Copies the selected cells, or their whole rows. */
 export async function copy({ of, cells, selection }: GridState, { rows: whole = false, headers = false } = {}) {

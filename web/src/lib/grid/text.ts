@@ -39,16 +39,3 @@ export function toTsv(rows: Cell[][]): string {
   // Who pastes this ignores one line break at the end, which must not be the one before an empty line.
   return text.endsWith("\n") ? `${text}\n` : text;
 }
-
-export async function copyText(text: string) {
-  // The clipboard interface exists only on localhost and over HTTPS.
-  if (navigator.clipboard) return navigator.clipboard.writeText(text);
-  const focused = document.activeElement as HTMLElement | null;
-  const area = document.createElement("textarea");
-  area.value = text;
-  document.body.append(area);
-  area.select();
-  document.execCommand("copy");
-  area.remove();
-  focused?.focus();
-}

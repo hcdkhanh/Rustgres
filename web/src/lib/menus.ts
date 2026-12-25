@@ -1,7 +1,7 @@
 import { api } from "./api";
 import { app, ask, report } from "./app.svelte";
 import { catalog, type CatalogObject, type TreeRow } from "./catalog.svelte";
-import { copyText } from "./grid/text";
+import { copyText } from "./clipboard";
 import { openMenu, type MenuEntry } from "./menu.svelte";
 import { runOptions } from "./preferences.svelte";
 import { hasRows } from "./table.svelte";
