@@ -1,12 +1,15 @@
 //! Reaches Postgres through an SSH server.
 
 pub mod key;
+mod shared;
+
+pub use shared::SharedTunnel;
 
 use super::event::{FailKind, PgFail};
 use crate::secret::Secret;
 use russh::{
-    AlgorithmKind, Error, MethodKind, MethodSet, SshId,
-    client::{self, AuthResult, Config, Handle, KeyboardInteractiveAuthResponse},
+    AlgorithmKind, ChannelOpenFailure, ChannelStream, Error, MethodKind, MethodSet, SshId,
+    client::{self, AuthResult, Config, Handle, KeyboardInteractiveAuthResponse, Msg},
     kex,
     keys::{
         Algorithm, EcdsaCurve, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey,
@@ -16,12 +19,18 @@ use russh::{
 use std::{
     borrow::Cow,
     io::ErrorKind,
-    sync::{Arc, OnceLock},
+    pin::Pin,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{self, AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpStream, lookup_host},
+    sync::Semaphore,
     time::timeout,
 };
 
@@ -34,6 +43,10 @@ const MISSING: usize = 3;
 /// What a channel receives before its reader takes any of it. A tab that nobody reads costs about
 /// twice this much memory. More would make one tab faster on a slow line, and slower on a fast one.
 const WINDOW: u32 = 512 * 1024;
+/// How many channels may wait for the SSH server's answer at once.
+const OPENINGS: usize = 16;
+/// Longer than an SSH server tries to reach a database. Linux takes 130 seconds.
+const NO_ANSWER: Duration = Duration::from_secs(180);
 
 const KEY_EXCHANGES: &[kex::Name] = &[
     kex::MLKEM768X25519_SHA256,
@@ -198,6 +211,9 @@ pub struct Tunnel {
     handle: Handle<KeyCheck>,
     /// For messages.
     address: String,
+    openings: Arc<Semaphore>,
+    /// The server no longer says what became of a channel.
+    is_deaf: AtomicBool,
 }
 
 impl Tunnel {
@@ -259,7 +275,12 @@ impl Tunnel {
             Proof::Password(password) => with_password(&mut handle, &server.user, password).await,
             Proof::Key(key) => with_key(&mut handle, &server.user, key).await,
         };
-        let tunnel = Tunnel { handle, address: server.address() };
+        let tunnel = Tunnel {
+            handle,
+            address: server.address(),
+            openings: Arc::new(Semaphore::new(OPENINGS)),
+            is_deaf: AtomicBool::new(false),
+        };
         match result {
             Ok(Answer::Welcome) => Ok(Arc::new(tunnel)),
             Ok(Answer::MoreWanted) => Err(failed(
@@ -279,6 +300,58 @@ impl Tunnel {
 
     pub fn is_closed(&self) -> bool {
         self.handle.is_closed()
+    }
+
+    /// Whether new channels may be opened in it.
+    pub fn is_usable(&self) -> bool {
+        !self.is_closed() && !self.is_deaf.load(Ordering::Relaxed)
+    }
+
+    /// Opens a channel to a database, at its address as the SSH server sees it. The caller limits
+    /// the time.
+    ///
+    /// The library cannot take back a request for a channel. If the server agrees after the caller
+    /// has given up, somebody has to close that channel. So a task of its own waits for the answer,
+    /// and it keeps the tunnel open meanwhile. That cannot add up when a server never answers:
+    ///
+    /// - Only `OPENINGS` wait at once. Whoever comes later waits for a free place.
+    /// - After `NO_ANSWER` the tunnel gets no new channels. Whoever needs one gets a new tunnel, and
+    ///   this one closes with the last channel that works.
+    pub async fn stream(self: &Arc<Self>, host: &str, port: u16) -> Result<TunnelStream, PgFail> {
+        let place = self.openings.clone().acquire_owned().await.map_err(|_| self.lost())?;
+        let (tunnel, to) = (self.clone(), host.to_owned());
+        let opening = tokio::spawn(async move {
+            let _place = place;
+            // The server may want to know where the connection comes from. Nobody uses that.
+            let opened = tunnel.handle.channel_open_direct_tcpip(to, port.into(), "127.0.0.1", 0);
+            let Ok(opened) = timeout(NO_ANSWER, opened).await else {
+                tunnel.is_deaf.store(true, Ordering::Relaxed);
+                return None;
+            };
+            Some(
+                opened
+                    .map(|channel| TunnelStream { inner: channel.into_stream(), _tunnel: tunnel }),
+            )
+        });
+        let refused = match opening.await {
+            Ok(Some(Ok(stream))) => return Ok(stream),
+            Ok(Some(Err(Error::ChannelOpenFailure(reason)))) => reason,
+            _ => return Err(self.lost()),
+        };
+        Err(failed(match refused {
+            ChannelOpenFailure::AdministrativelyProhibited => {
+                format!("The SSH server does not allow connections to {host}:{port}.")
+            }
+            _ => format!(
+                "The SSH server could not reach {host}:{port}: the name is wrong, or nothing \
+                 answers there."
+            ),
+        }))
+    }
+
+    /// Names the tunnel as the reason, if it was lost. Postgres only sees that something ended.
+    pub fn explain(&self, fail: PgFail) -> PgFail {
+        if self.is_closed() && fail.sqlstate.is_none() { self.lost() } else { fail }
     }
 
     fn lost(&self) -> PgFail {
@@ -386,5 +459,39 @@ async fn with_password(
             _ => return Ok(Answer::MoreWanted),
         };
         reply = handle.authenticate_keyboard_interactive_respond(answers).await?;
+    }
+}
+
+/// A connection to a database through a tunnel, which stays open until the last one is dropped.
+pub struct TunnelStream {
+    inner: ChannelStream<Msg>,
+    _tunnel: Arc<Tunnel>,
+}
+
+impl AsyncRead for TunnelStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for TunnelStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

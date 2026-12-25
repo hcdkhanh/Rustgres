@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 axum = "0.8"
 chacha20poly1305 = "0.11"
-futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4"
 russh = { version = "0.67.1", default-features = false, features = ["aws-lc-rs", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-encryption", "key-rsa"] }
 rust-embed = "8"
@@ -29,5 +29,6 @@ webpki-roots = "1"
 [dev-dependencies]
 getrandom = "0.4"
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

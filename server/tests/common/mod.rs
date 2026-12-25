@@ -82,6 +82,7 @@ fn server(version: u32) -> ConnConfig {
         ca_cert: None,
         read_only: false,
         default_schema: None,
+        ssh: None,
     }
 }
 

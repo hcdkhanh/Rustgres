@@ -1,0 +1,487 @@
+//! Postgres behind an SSH server: channels, sharing, TLS, stopping, and what is said when the way
+//! is lost.
+
+mod common;
+
+use common::{
+    TestDb,
+    app::{running, until},
+    both, both_with_tls, collect,
+    importing::{NO_CONNECTION, begin, outcome, same},
+    run,
+    ssh::{Line, Network, Odd, PASSWORD, Reaction, Running, file, key, password, ssh, through},
+};
+use russh::MethodKind;
+use rustgres::{
+    pg::{
+        catalog,
+        connect::ConnConfig,
+        event::{FailKind, PgFail, Tx},
+        export::Format,
+        import::ImportFail,
+        registry::{Limits, Registry},
+        session::{Options, Parts, Session},
+        tunnel::{SharedTunnel, SshServer, Tunnel},
+    },
+    store::SslMode::*,
+};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::lookup_host,
+    sync::mpsc,
+    task::JoinSet,
+    time::{sleep, timeout},
+};
+
+const SOON: Duration = Duration::from_secs(10);
+
+/// Why it could not connect.
+async fn refused(db: &TestDb) -> PgFail {
+    let Err(fail) = db.config.connect().await else { panic!("it connected") };
+    fail
+}
+
+fn reason(output: &common::Output) -> &str {
+    output.one("failed")["error"]["message"].as_str().unwrap()
+}
+
+#[tokio::test]
+async fn a_statement_runs_behind_the_ssh_server() {
+    both(|db| async move {
+        let mut hosts = Vec::new();
+        for port in [22, 23, 24] {
+            hosts.extend(lookup_host(("ssh", port)).await.unwrap().map(|to| to.ip().to_string()));
+        }
+        for (port, login) in [(22, key()), (23, password(PASSWORD)), (24, password(PASSWORD))] {
+            let session = through(&db, ssh(port, login)).session().await;
+            let output = run(&session, "select host(inet_client_addr())").await.ok();
+            let from = output.rows()[0][0].as_str().unwrap().to_owned();
+            assert!(hosts.contains(&from), "Postgres was called by {from}, not by {hosts:?}");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn tls_works_as_without_a_tunnel() {
+    both_with_tls(|db| async move {
+        let mut db = through(&db, ssh(22, key()));
+        db.config.ca_cert = Some(file("pg/ca.crt"));
+        for (mode, encrypted) in [(Disable, "f"), (Prefer, "t"), (Require, "t"), (VerifyFull, "t")]
+        {
+            db.config.ssl_mode = mode;
+            let query = "select ssl from pg_stat_ssl where pid = pg_backend_pid()";
+            let session = db.session().await;
+            assert_eq!(run(&session, query).await.ok().rows()[0][0], encrypted, "{mode:?}");
+            assert_eq!(stop(&db, &session).await, "The statement was cancelled.", "{mode:?}");
+        }
+        // The certificate has to name the database's host, not the SSH server or the way there.
+        let address = lookup_host((db.config.host.as_str(), 5432)).await.unwrap().next().unwrap();
+        let other = ConnConfig { host: address.ip().to_string(), ..db.config.clone() };
+        let fail = refused(&TestDb { config: other, ..db.clone() }).await;
+        assert!(fail.message.contains("not valid for name"), "{}", fail.message);
+        db.config.ca_cert = None;
+        let fail = refused(&db).await;
+        assert!(fail.message.contains("UnknownIssuer"), "{}", fail.message);
+    })
+    .await;
+}
+
+/// Stops a statement of this session, and returns what the user reads.
+async fn stop(db: &TestDb, session: &Arc<Session>) -> String {
+    let started = Instant::now();
+    let (output, ()) = tokio::join!(run(session, "select pg_sleep(60)"), async {
+        until(&db.client().await, &running("FETCH 10 ")).await;
+        session.cancel().await.unwrap();
+    });
+    assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
+    reason(&output).to_owned()
+}
+
+#[tokio::test]
+async fn what_the_database_or_the_way_to_it_refuses() {
+    both(|db| async move {
+        let fail = refused(&through(&db, ssh(25, key()))).await;
+        let to = format!("{}:5432", db.config.host);
+        let expected = format!("The SSH server does not allow connections to {to}.");
+        assert_eq!((fail.kind, fail.message), (FailKind::Connection, expected));
+
+        let tunnelled = through(&db, ssh(22, key())).config;
+        for (host, port) in [("nowhere.invalid", 5432), (db.config.host.as_str(), 99)] {
+            let config = ConnConfig { host: host.into(), port, ..tunnelled.clone() };
+            let fail = refused(&TestDb { config, ..db.clone() }).await;
+            let expected = format!(
+                "The SSH server could not reach {host}:{port}: the name is wrong, or nothing \
+                 answers there."
+            );
+            assert_eq!((fail.kind, fail.message), (FailKind::Connection, expected));
+        }
+
+        let config = ConnConfig { password: Some("wrong-word".into()), ..tunnelled.clone() };
+        let fail = refused(&TestDb { config, ..db.clone() }).await;
+        assert_eq!(fail.sqlstate.as_deref(), Some("28P01"), "{}", fail.message);
+
+        // Nobody could ask the user about a key here.
+        let unknown = through(&db, SshServer { approved: None, ..ssh(22, key()) });
+        let expected = "The key of ssh:22 is not approved. No login was sent.";
+        assert_eq!(refused(&unknown).await.message, expected);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_time_limit_an_export_an_import_and_the_catalog() {
+    both(|db| async move {
+        let line = Line::new().await;
+        let db = through(&db, line.server());
+        let session = db.session().await;
+        let options = Options { timeout_ms: Some(300), ..Options::default() };
+        let output = collect(|out| session.run("select pg_sleep(60)", options, out)).await;
+        assert_eq!(reason(&output), "Stopped after 0.3 s, the time limit in Settings.");
+
+        run(&session, "create table t(a int primary key)").await.ok();
+        let import = begin(&db, same("csv", "t", &["a"])).await.unwrap();
+        let rows: String = (0..200_000).map(|n| format!("{n}\n")).collect();
+        import.part(0, format!("a\n{rows}").as_bytes()).await.unwrap();
+        assert_eq!(import.finish(1).await.unwrap(), outcome(200_000));
+
+        let output = run(&session, "select a from t order by a").await.ok();
+        let result = output.one("columns")["resultId"].as_u64().unwrap();
+        let (out, mut parts): (Parts, _) = mpsc::channel(4);
+        let read = async {
+            let mut file = Vec::new();
+            while let Some(part) = parts.recv().await {
+                file.extend(part.unwrap());
+            }
+            String::from_utf8(file).unwrap()
+        };
+        let export = session.export(result, Format::Csv, "key".into(), out);
+        let (file, ()) = tokio::join!(read, export);
+        assert_eq!(file.lines().count(), 200_001);
+
+        let client = catalog::open(&db.config).await.unwrap();
+        let objects = catalog::objects(&client, "public").await.unwrap();
+        assert_eq!(objects.len(), 1);
+
+        // An import that is stopped while Postgres works.
+        let again = begin(&db, same("csv", "t", &["a"])).await.unwrap();
+        again.part(0, b"a\n-1\n").await.unwrap();
+        run(&session, "begin; lock table t").await.ok();
+        let (finished, undone) = tokio::join!(again.finish(1), async {
+            sleep(Duration::from_millis(300)).await;
+            timeout(SOON, again.cancel()).await.expect("it goes on")
+        });
+        assert!(finished.is_err() && undone);
+        assert_eq!(line.made(), 1, "all of them share one tunnel");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_tunnel_ends_with_its_last_user() {
+    both(|db| async move {
+        let line = Line::new().await;
+        let far = through(&db, line.server());
+        let session = far.session().await;
+        let client = catalog::open(&far.config).await.unwrap();
+        run(&session, "create table t(a int)").await.ok();
+        let import = begin(&far, same("csv", "t", &["a"])).await.unwrap();
+        drop(session);
+        drop(import);
+        sleep(Duration::from_millis(500)).await;
+        assert_eq!(line.open(), 1, "the catalog still needs it");
+        client.simple_query("select 1").await.unwrap();
+        drop(client);
+        line.until_closed().await;
+        until(&db.client().await, NO_CONNECTION).await;
+
+        // Whoever comes next opens a new one. It also ends when nobody got to use it.
+        far.session().await;
+        assert_eq!(line.made(), 2);
+        line.until_closed().await;
+        drop(Tunnel::open(&line.server()).await.unwrap());
+        line.until_closed().await;
+    })
+    .await;
+}
+
+/// As when the program ends.
+#[test]
+fn all_tunnels_end_with_the_program() {
+    let runtime = || tokio::runtime::Runtime::new().unwrap();
+    let (outside, program) = (runtime(), runtime());
+    let line = outside.block_on(Line::new());
+    let sessions = ["pg15", "pg19"].map(|host| {
+        let ssh = Some(Arc::new(SharedTunnel::new(line.server())));
+        let url = format!("postgres://postgres:test@{host}/postgres?sslmode=disable");
+        let config = ConnConfig { ssh, ..ConnConfig::from_url(&url).unwrap() };
+        program.block_on(Session::open(&config)).unwrap()
+    });
+    assert_eq!(line.open(), 2);
+    drop(program);
+    outside.block_on(line.until_closed());
+    assert!(sessions.iter().all(Session::is_lost));
+}
+
+#[tokio::test]
+async fn many_tabs_make_one_login() {
+    both(|db| async move {
+        let line = Line::new().await;
+        let far = through(&db, line.server());
+        for logins in 1..=2 {
+            let mut opening = JoinSet::new();
+            for _ in 0..10 {
+                let config = far.config.clone();
+                opening.spawn(async move { Session::open(&config).await.unwrap() });
+            }
+            let sessions = opening.join_all().await;
+            assert_eq!(line.made(), logins);
+            // All of them come back at once after the line was cut.
+            line.set(Network::Cut);
+            line.until_closed().await;
+            line.set(Network::Works);
+            drop(sessions);
+        }
+    })
+    .await;
+}
+
+async fn refusing() -> Running {
+    // The library's server takes back a way that failed, and hangs up when none is left.
+    let methods = vec![MethodKind::Password, MethodKind::PublicKey];
+    Odd { methods, login: Reaction::Refuse, ..Odd::default() }.start().await
+}
+
+fn logins(odd: &Running) -> usize {
+    odd.heard().iter().filter(|heard| heard.starts_with("password")).count()
+}
+
+#[tokio::test]
+async fn a_failed_login_is_shared_and_the_next_one_tries_again() {
+    let odd = refusing().await;
+    let shared = Arc::new(SharedTunnel::new(odd.server(password("wrong-word"))));
+    for tries in 1..=2 {
+        let mut waiting = JoinSet::new();
+        for _ in 0..10 {
+            let shared = shared.clone();
+            waiting.spawn(async move { PgFail::from(shared.get().await.err().unwrap()).message });
+        }
+        for message in waiting.join_all().await {
+            let expected = "The SSH server refused the login of ana. It accepts: key.";
+            assert_eq!(message, expected);
+        }
+        assert_eq!(logins(&odd), tries);
+    }
+}
+
+#[tokio::test]
+async fn whoever_gives_up_does_not_stop_the_others() {
+    let line = Line::new().await;
+    line.set(Network::Silent);
+    let shared = Arc::new(SharedTunnel::new(line.server()));
+    let first = tokio::spawn({
+        let shared = shared.clone();
+        async move { shared.get().await.map(drop) }
+    });
+    sleep(Duration::from_millis(100)).await;
+    let second = tokio::spawn(async move { shared.get().await.map(drop) });
+    sleep(Duration::from_millis(100)).await;
+    first.abort();
+    line.set(Network::Works);
+    timeout(SOON, second).await.expect("it hangs").unwrap().unwrap();
+    assert_eq!(line.made(), 1);
+}
+
+/// The channel opens when nobody wants it any more. Without the task that waits for it, it would
+/// stay open as long as the tunnel.
+#[tokio::test]
+async fn a_channel_that_comes_too_late_is_closed() {
+    let answers_after = Some(Duration::from_millis(500));
+    let odd = Odd { answers_after, ..Odd::default() }.start().await;
+    let tunnel = Tunnel::open(&odd.server(key())).await.unwrap();
+    let opening = tunnel.stream("pg19", 5432);
+    assert!(timeout(Duration::from_millis(100), opening).await.is_err());
+    let heard = async |what: &str, how_many| {
+        for _ in 0..100 {
+            if odd.heard().iter().filter(|heard| *heard == what).count() == how_many {
+                return;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        panic!("not heard {how_many} times: {what}, but {:?}", odd.heard());
+    };
+    heard("a channel closed", 1).await;
+    // The tunnel still works, and it ends although somebody gave up.
+    drop(tunnel.stream("pg19", 5432).await.unwrap());
+    heard("a channel closed", 2).await;
+    let opening = tunnel.stream("pg19", 5432);
+    assert!(timeout(Duration::from_millis(100), opening).await.is_err());
+    drop(tunnel);
+    heard("gone", 1).await;
+}
+
+/// The way to the database is dead, but the SSH server does not say so. Each new try is given up.
+#[tokio::test]
+async fn openings_without_an_answer_do_not_pile_up() {
+    let odd = Odd { answers_after: None, ..Odd::default() }.start().await;
+    let shared = SharedTunnel::new(odd.server(key()));
+    for _ in 0..100 {
+        let tunnel = shared.get().await.unwrap();
+        let opening = tunnel.stream("pg19", 5432);
+        assert!(timeout(Duration::from_millis(20), opening).await.is_err());
+    }
+    let heard = odd.heard();
+    let count = |what: &str| heard.iter().filter(|heard| *heard == what).count();
+    assert_eq!(count("connected"), 1);
+    assert_eq!(count("open pg19:5432"), 16);
+}
+
+#[tokio::test]
+async fn a_lost_tunnel_is_named_in_every_tab() {
+    both(|db| async move {
+        let line = Line::new().await;
+        let far = through(&db, line.server());
+        let tabs = Registry::new(Limits::default());
+        let tab = async |id| tabs.get_or_open(id, &far.config).await;
+        let (one, two) = (tab("one").await.unwrap(), tab("two").await.unwrap());
+        run(&tab("three").await.unwrap(), "select 1").await.ok();
+        run(&two, "create table t(a int)").await.ok();
+        run(&two, "begin; insert into t values (1)").await.ok();
+
+        // The first runs a statement, the second is in a transaction, and the third does nothing.
+        let (output, ()) = tokio::join!(run(&one, "select pg_sleep(60)"), async {
+            until(&db.client().await, &running("FETCH 10 ")).await;
+            line.set(Network::Cut);
+        });
+        assert_eq!(output.one("failed")["error"]["kind"], "connection");
+        assert_eq!(reason(&output), line.lost());
+        line.until_closed().await;
+        line.set(Network::Works);
+
+        let Err(fail) = tab("two").await else { panic!("the loss was not reported") };
+        assert_eq!((fail.kind, fail.message), (FailKind::Connection, line.lost()));
+        for id in ["one", "two", "three"] {
+            let session = tab(id).await.unwrap();
+            assert_eq!(session.tx(), Tx::Auto);
+            let output = run(&session, "select count(*) from t").await.ok();
+            assert_eq!(output.rows()[0][0], "0", "nothing may be repeated");
+        }
+        assert_eq!(line.made(), 2);
+    })
+    .await;
+}
+
+const SLOW: &str = "create table t(a int);
+    create function slow() returns trigger language plpgsql
+        as $$ begin perform pg_sleep(60); return new; end $$;
+    create constraint trigger slow after insert on t deferrable initially deferred
+        for each row execute function slow()";
+
+/// Nobody can know how it ended, so nobody may claim to.
+#[tokio::test]
+async fn a_tunnel_lost_during_commit() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(SLOW).await.unwrap();
+        let line = Line::new().await;
+        let far = through(&db, line.server());
+
+        let session = far.session().await;
+        run(&session, "begin; insert into t values (1)").await.ok();
+        let (output, ()) = tokio::join!(run(&session, "commit"), async {
+            until(&client, &running("commit")).await;
+            line.set(Network::Cut);
+        });
+        assert_eq!(reason(&output), line.lost());
+        line.until_closed().await;
+        line.set(Network::Works);
+
+        let import = begin(&far, same("csv", "t", &["a"])).await.unwrap();
+        import.part(0, b"a\n1\n").await.unwrap();
+        let (finished, ()) = tokio::join!(import.finish(1), async {
+            until(&client, &running("COMMIT")).await;
+            line.set(Network::Cut);
+        });
+        let Err(ImportFail::Pg(fail)) = finished else { panic!("{finished:?}") };
+        let expected = format!(
+            "The connection was lost while Postgres was saving the rows, so they may be in the \
+             table or not. Look before you import them again. ({})",
+            line.lost()
+        );
+        assert_eq!(fail.message, expected);
+        assert!(!import.cancel().await, "it may not be called undone");
+    })
+    .await;
+}
+
+/// Sends rows until something goes wrong, and returns what the user reads.
+async fn send_until_it_fails(import: &rustgres::pg::import::Import) -> String {
+    let part = format!("{}\n", "x".repeat(1000)).repeat(1000);
+    import.part(0, format!("a\n{part}").as_bytes()).await.unwrap();
+    for number in 1.. {
+        match import.part(number, part.as_bytes()).await {
+            Ok(_) => {}
+            Err(ImportFail::Pg(fail)) => return fail.message,
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+    unreachable!()
+}
+
+/// Cut, it ends at once. A line that is only silent counts as lost after a minute, also while
+/// nothing more can be written to it.
+#[tokio::test]
+async fn a_tunnel_lost_during_an_import() {
+    both(|db| async move {
+        db.client().await.batch_execute("create table t(a text)").await.unwrap();
+        for (how, least, most) in [(Network::Cut, 0, 10), (Network::Silent, 40, 80)] {
+            let line = Line::new().await;
+            let far = through(&db, line.server());
+            let idle = far.session().await;
+            let import = begin(&far, same("csv", "t", &["a"])).await.unwrap();
+            let lose = async {
+                sleep(Duration::from_millis(500)).await;
+                line.set(how);
+                Instant::now()
+            };
+            let ended = async { (send_until_it_fails(&import).await, Instant::now()) };
+            let both = async { tokio::join!(ended, lose) };
+            let result = timeout(Duration::from_secs(100), both).await;
+            let ((message, end), start) = result.expect("the import hangs");
+            assert_eq!(message, line.lost());
+            let seconds = (end - start).as_secs();
+            assert!((least..most).contains(&seconds), "it took {seconds} seconds");
+            assert!(import.cancel().await, "nothing was written");
+            assert!(idle.is_lost());
+        }
+    })
+    .await;
+}
+
+#[test]
+fn a_connection_does_not_print_the_secrets_of_its_tunnel() {
+    let login = rustgres::pg::tunnel::Login::Key {
+        key: file("ed25519-openssh.locked").into(),
+        passphrase: Some("pass-secret".into()),
+    };
+    let make = |login| Some(Arc::new(SharedTunnel::new(ssh(22, login))));
+    let mut config = ConnConfig::from_url("postgres://ana:pg-secret@db/shop").unwrap();
+    config.ssh = make(login.clone());
+    let printed = format!("{config:?} {config:#?}");
+    assert!(printed.contains("host-a") || printed.contains("ssh"), "{printed}");
+    let body = file("ed25519-openssh.locked");
+    let line = body.lines().nth(1).unwrap();
+    for secret in ["pg-secret", "pass-secret", line] {
+        assert!(!printed.contains(secret), "{printed}");
+    }
+    // Other tabs may go on only when all of it is the same.
+    let mut same = config.clone();
+    same.ssh = make(login);
+    assert_eq!(same, config);
+    same.ssh = make(password("ssh-secret"));
+    assert_ne!(same, config);
+    assert!(!format!("{same:?}").contains("ssh-secret"));
+}

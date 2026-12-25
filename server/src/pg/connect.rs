@@ -1,6 +1,7 @@
 use super::{
     edit::quote,
     event::{Event, FailKind, PgFail},
+    tunnel::{SharedTunnel, Tunnel, TunnelStream},
 };
 use crate::{secret::Secret, store::SslMode};
 use rustls::{
@@ -12,11 +13,16 @@ use rustls::{
 use std::{
     future::poll_fn,
     str::FromStr,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, Weak},
     time::Duration,
 };
-use tokio::sync::mpsc;
-use tokio_postgres::{AsyncMessage, CancelToken, Client, config::Host};
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::mpsc,
+};
+use tokio_postgres::{
+    AsyncMessage, CancelToken, Client, Connection, config::Host, tls::MakeTlsConnect,
+};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -35,6 +41,8 @@ pub struct ConnConfig {
     pub read_only: bool,
     /// Searched first for names without a schema.
     pub default_schema: Option<String>,
+    /// The host and port are then as the SSH server sees them.
+    pub ssh: Option<Arc<SharedTunnel>>,
 }
 
 /// An open connection. `lost` holds the reason once Postgres has ended it.
@@ -49,7 +57,10 @@ pub struct Connected {
 pub struct Canceller {
     token: CancelToken,
     tls: MakeRustlsConnect,
-    address: String,
+    host: String,
+    port: u16,
+    /// The tunnel that the connection uses. It must not stay open for this.
+    tunnel: Option<Weak<Tunnel>>,
 }
 
 impl Canceller {
@@ -57,20 +68,44 @@ impl Canceller {
     /// say whether it did. Fails when the server does not answer in time, because the caller may
     /// hold a tab meanwhile.
     pub async fn cancel(&self) -> Result<(), PgFail> {
-        in_time(&self.address, self.token.cancel_query(self.tls.clone())).await
+        let address = address(&self.host, self.port);
+        let Some(tunnel) = &self.tunnel else {
+            return in_time(&address, self.token.cancel_query(self.tls.clone())).await;
+        };
+        // Without its tunnel the connection has ended, and what it was running too.
+        let Some(tunnel) = tunnel.upgrade() else { return Ok(()) };
+        let work = async {
+            let stream = tunnel.stream(&self.host, self.port).await?;
+            let tls = connector(&self.tls, &self.host);
+            Ok::<_, PgFail>(self.token.cancel_query_raw(stream, tls).await?)
+        };
+        in_time(&address, work).await.map_err(|fail| tunnel.explain(fail))
     }
+}
+
+fn address(host: &str, port: u16) -> String {
+    format!("{host}:{port}")
+}
+
+/// Prepares TLS for a stream that is already there. A certificate has to name `host`.
+fn connector(
+    tls: &MakeRustlsConnect,
+    host: &str,
+) -> <MakeRustlsConnect as MakeTlsConnect<TunnelStream>>::TlsConnect {
+    // Making it cannot fail.
+    let Ok(connector) = MakeTlsConnect::<TunnelStream>::make_tls_connect(&mut tls.clone(), host);
+    connector
 }
 
 /// Limits all of the work. The library's own limit covers only the TCP connection, and a server
 /// that accepts it can still be silent.
-async fn in_time<T>(
+async fn in_time<T, E: Into<PgFail>>(
     address: &str,
-    work: impl Future<Output = Result<T, tokio_postgres::Error>>,
+    work: impl Future<Output = Result<T, E>>,
 ) -> Result<T, PgFail> {
     let result = tokio::time::timeout(CONNECT_TIMEOUT, work).await;
-    Ok(result.map_err(|_| {
-        PgFail::new(FailKind::Connection, format!("{address} did not answer in 10 seconds."))
-    })??)
+    let late = || format!("{address} did not answer in 10 seconds.");
+    result.map_err(|_| PgFail::new(FailKind::Connection, late()))?.map_err(Into::into)
 }
 
 /// The options of a Postgres address whose values can have an `@`.
@@ -148,6 +183,7 @@ impl ConnConfig {
             ca_cert: None,
             read_only: false,
             default_schema: None,
+            ssh: None,
         })
     }
 
@@ -184,9 +220,40 @@ impl ConnConfig {
             config.options(options.join(" "));
         }
         let tls = MakeRustlsConnect::new(self.tls_config()?);
-        let address = format!("{}:{}", self.host, self.port);
-        let (client, mut connection) = in_time(&address, config.connect(tls.clone())).await?;
+        let address = address(&self.host, self.port);
+        let Some(shared) = &self.ssh else {
+            let (client, connection) = in_time(&address, config.connect(tls.clone())).await?;
+            return Ok(self.connected(client, connection, tls, None));
+        };
+        let tunnel = shared.get().await?;
+        let work = async {
+            let stream = tunnel.stream(&self.host, self.port).await?;
+            Ok::<_, PgFail>(config.connect_raw(stream, connector(&tls, &self.host)).await?)
+        };
+        let result = in_time(&address, work).await;
+        let (client, connection) = result.map_err(|fail| tunnel.explain(fail))?;
+        Ok(self.connected(client, connection, tls, Some(tunnel)))
+    }
 
+    /// Starts the work of a new connection.
+    fn connected<S, T>(
+        &self,
+        client: Client,
+        mut connection: Connection<S, T>,
+        tls: MakeRustlsConnect,
+        tunnel: Option<Arc<Tunnel>>,
+    ) -> Connected
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let canceller = Canceller {
+            token: client.cancel_token(),
+            tls,
+            host: self.host.clone(),
+            port: self.port,
+            tunnel: tunnel.as_ref().map(Arc::downgrade),
+        };
         let (sender, notices) = mpsc::channel(NOTICE_LIMIT);
         let lost = Arc::new(Mutex::new(None));
         let reason = lost.clone();
@@ -201,15 +268,18 @@ impl ConnConfig {
                     }
                     Ok(_) => {}
                     Err(e) => {
+                        let fail = match &tunnel {
+                            Some(tunnel) => tunnel.explain(e.into()),
+                            None => e.into(),
+                        };
                         // Record the reason before dropping the connection wakes any waiters.
-                        *reason.lock().unwrap_or_else(PoisonError::into_inner) = Some(e.into());
+                        *reason.lock().unwrap_or_else(PoisonError::into_inner) = Some(fail);
                         break;
                     }
                 }
             }
         });
-        let canceller = Canceller { token: client.cancel_token(), tls, address };
-        Ok(Connected { client, canceller, notices, lost })
+        Connected { client, canceller, notices, lost }
     }
 
     fn tls_config(&self) -> Result<ClientConfig, PgFail> {

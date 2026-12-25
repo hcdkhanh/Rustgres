@@ -1,21 +1,32 @@
 //! SSH servers for the tests: the way to the one in `compose.test.yaml`, and one that does odd
 //! things which that one cannot be told to do.
 
+use super::TestDb;
 use russh::{
     Channel, ChannelOpenFailure, Error, MethodKind, MethodSet, Preferred,
     keys::{PublicKey, load_secret_key},
     server::{self, Auth, ChannelOpenHandle, Config, Msg, Response, Session, VerifiedPublicKey},
 };
-use rustgres::pg::tunnel::{Login, SshServer};
+use rustgres::pg::{
+    connect::ConnConfig,
+    tunnel::{Login, SharedTunnel, SshServer},
+};
 use std::{
     borrow::Cow,
     fs,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
-    io::copy_bidirectional,
-    net::{TcpListener, TcpStream},
+    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
+    net::{
+        TcpListener, TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    sync::watch,
 };
 
 /// The password of the user `ana`.
@@ -50,6 +61,121 @@ pub fn ssh(port: u16, login: Login) -> SshServer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Network {
+    Works,
+    /// Nothing arrives any more, and nobody is told.
+    Silent,
+    /// Every connection is closed. New ones are refused until it works again.
+    Cut,
+}
+
+/// The network between Rustgres and the usual SSH server.
+pub struct Line {
+    port: u16,
+    network: watch::Sender<Network>,
+    open: Arc<AtomicUsize>,
+    made: Arc<AtomicUsize>,
+}
+
+impl Line {
+    pub async fn new() -> Line {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let network = watch::Sender::new(Network::Works);
+        let (open, made) = (Arc::<AtomicUsize>::default(), Arc::<AtomicUsize>::default());
+        let line = Line { port, network: network.clone(), open: open.clone(), made: made.clone() };
+        tokio::spawn(async move {
+            loop {
+                let (near, _) = listener.accept().await.unwrap();
+                if *network.borrow() == Network::Cut {
+                    continue;
+                }
+                let far = TcpStream::connect(("ssh", 22)).await.unwrap();
+                open.fetch_add(1, Ordering::SeqCst);
+                made.fetch_add(1, Ordering::SeqCst);
+                let (open, mut cut) = (open.clone(), network.subscribe());
+                let ((from_near, to_near), (from_far, to_far)) =
+                    (near.into_split(), far.into_split());
+                let there = pass_on(from_near, to_far, network.subscribe());
+                let back = pass_on(from_far, to_near, network.subscribe());
+                tokio::spawn(async move {
+                    tokio::select! {
+                        _ = async { tokio::join!(there, back) } => {}
+                        _ = cut.wait_for(|network| *network == Network::Cut) => {}
+                    }
+                    open.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        line
+    }
+
+    /// The way to the usual server through here.
+    pub fn server(&self) -> SshServer {
+        SshServer { host: "127.0.0.1".into(), port: self.port, ..ssh(22, key()) }
+    }
+
+    pub fn set(&self, network: Network) {
+        self.network.send_replace(network);
+    }
+
+    /// How many connections were made so far.
+    pub fn made(&self) -> usize {
+        self.made.load(Ordering::SeqCst)
+    }
+
+    pub fn open(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
+    }
+
+    pub async fn until_closed(&self) {
+        for _ in 0..200 {
+            if self.open() == 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("{} connections are still open after 10 seconds", self.open());
+    }
+
+    pub fn lost(&self) -> String {
+        format!("The SSH connection to 127.0.0.1:{} was lost.", self.port)
+    }
+}
+
+async fn pass_on(
+    mut from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
+    mut network: watch::Receiver<Network>,
+) {
+    let mut buffer = vec![0; 32 * 1024];
+    loop {
+        if network.wait_for(|network| *network != Network::Silent).await.is_err() {
+            return;
+        }
+        let read = tokio::select! {
+            read = from.read(&mut buffer) => read,
+            _ = network.changed() => continue,
+        };
+        match read {
+            Ok(length) if length > 0 => {
+                if to.write_all(&buffer[..length]).await.is_err() {
+                    return;
+                }
+            }
+            _ => break,
+        }
+    }
+    let _ = to.shutdown().await;
+}
+
+/// The same database, reached through this server.
+pub fn through(db: &TestDb, server: SshServer) -> TestDb {
+    let ssh = Some(Arc::new(SharedTunnel::new(server)));
+    TestDb { config: ConnConfig { ssh, ..db.config.clone() }, ..db.clone() }
+}
+
 /// How an odd server behaves. By default it lets everybody in and forwards every channel.
 #[derive(Clone)]
 pub struct Odd {
@@ -61,8 +187,8 @@ pub struct Odd {
     /// What it asks, and whether the answer is shown while it is typed.
     pub questions: &'static [(&'static str, bool)],
     pub login: Reaction,
-    /// Whether it says anything when a channel is opened.
-    pub answers_openings: bool,
+    /// What it waits before it answers when a channel is opened. None means for ever.
+    pub answers_after: Option<Duration>,
     /// Tries to open a channel to the client after the login.
     pub opens_channel: bool,
     /// What each channel after the first waits before it forwards anything.
@@ -87,7 +213,7 @@ impl Default for Odd {
             methods: Vec::new(),
             questions: &[],
             login: Reaction::Accept,
-            answers_openings: true,
+            answers_after: Some(Duration::ZERO),
             opens_channel: false,
             later: Duration::ZERO,
         }
@@ -133,9 +259,11 @@ impl Odd {
                 let visit = Visit { odd: self.clone(), heard: heard.clone(), channels: 0 };
                 let config = config.clone();
                 tokio::spawn(async move {
+                    let heard = visit.heard.clone();
                     if let Ok(session) = server::run_stream(config, stream, visit).await {
                         let _ = session.await;
                     }
+                    heard.lock().unwrap().push("gone".into());
                 });
             }
         });
@@ -231,23 +359,26 @@ impl server::Handler for Visit {
         _: &mut Session,
     ) -> Result<(), Error> {
         self.hear(format!("open {host}:{port}"));
-        if !self.odd.answers_openings {
+        let Some(answers_after) = self.odd.answers_after else {
             tokio::spawn(async move {
                 std::future::pending::<()>().await;
                 drop((channel, reply));
             });
             return Ok(());
-        }
+        };
+        let heard = self.heard.clone();
         let wait = if self.channels > 0 { self.odd.later } else { Duration::ZERO };
         self.channels += 1;
         let to = (host.to_owned(), port as u16);
         tokio::spawn(async move {
+            tokio::time::sleep(answers_after).await;
             let Ok(mut to) = TcpStream::connect(to).await else {
                 return reply.reject(ChannelOpenFailure::ConnectFailed).await;
             };
             reply.accept().await;
             tokio::time::sleep(wait).await;
             let _ = copy_bidirectional(&mut channel.into_stream(), &mut to).await;
+            heard.lock().unwrap().push("a channel closed".into());
         });
         Ok(())
     }
