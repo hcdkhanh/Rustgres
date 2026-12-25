@@ -1,3 +1,5 @@
+mod secrets;
+
 use super::tabs::to_the_end;
 use crate::{
     AppState,
@@ -101,19 +103,7 @@ pub async fn resolve(app: &AppState, id: &str) -> Result<ConnConfig> {
     app.with_store(move |store| {
         let saved = store.connection(&id)?.ok_or_else(unknown)?;
         let password = saved.password()?;
-        let c = saved.settings;
-        Ok(ConnConfig {
-            password,
-            host: c.host,
-            port: c.port,
-            database: c.database,
-            user: c.user,
-            ssl_mode: c.ssl_mode,
-            ca_cert: c.ca_cert,
-            read_only: c.read_only,
-            default_schema: c.default_schema,
-            ssh: None,
-        })
+        Ok(config(saved.settings, password))
     })
     .await
 }
@@ -122,14 +112,20 @@ fn unknown() -> ApiError {
     ApiError::not_found("The connection")
 }
 
-/// A saved password must not reach another server just because someone is logged in.
-fn check_same_server(saved: &SavedConnection, form: &Form) -> Result<()> {
-    let is_kept = saved.has_password && form.password.is_none();
-    if !is_kept || (&saved.host, saved.port) == (&form.host, form.port) {
-        return Ok(());
+/// How to reach the database of a connection.
+fn config(c: SavedConnection, password: Option<Secret>) -> ConnConfig {
+    ConnConfig {
+        host: c.host,
+        port: c.port,
+        database: c.database,
+        user: c.user,
+        password,
+        ssl_mode: c.ssl_mode,
+        ca_cert: c.ca_cert,
+        read_only: c.read_only,
+        default_schema: c.default_schema,
+        ssh: None,
     }
-    let message = "Enter the password again. The saved one is only for the previous host and port.";
-    Err(ApiError::invalid(message))
 }
 
 /// `main` has already checked that the address is valid.
@@ -196,8 +192,9 @@ pub async fn update(
     let form = form.check()?;
     app.with_store(move |store| {
         let change = |saved: &SavedConnection| -> Result<_> {
-            check_same_server(saved, &form)?;
-            Ok(form.into_saved(saved.id.clone()))
+            let (settings, secrets) = form.into_saved(saved.id.clone());
+            secrets::check(saved, &settings, &secrets)?;
+            Ok((settings, secrets))
         };
         Ok(Json(store.change_connection(&id, change)?.ok_or_else(unknown)?))
     })
@@ -232,22 +229,13 @@ pub async fn delete(State(app): State<AppState>, Path(id): Path<String>) -> Resu
 
 pub async fn test(State(app): State<AppState>, Json(form): Json<Form>) -> Result<Json<Value>> {
     let form = form.check()?;
-    let password = match (&form.password, &form.id) {
-        (None, Some(id)) => saved_password(&app, id, &form).await?,
-        (password, _) => password.clone(),
-    };
-    let config = ConnConfig {
-        host: form.host,
-        port: form.port,
-        database: form.database,
-        user: form.user,
-        password: password.filter(|p| !p.expose().is_empty()),
-        ssl_mode: form.ssl_mode,
-        ca_cert: form.ca_cert,
-        read_only: form.read_only,
-        default_schema: form.default_schema,
-        ssh: None,
-    };
+    let id = form.id.clone();
+    let (settings, mut secrets) = form.into_saved(id.clone().unwrap_or_default());
+    if let Some(id) = id {
+        secrets = with_saved(&app, id, &settings, secrets).await?;
+    }
+    let password = secrets.password.filter(|password| !password.expose().is_empty());
+    let config = config(settings, password);
     let connected = config.connect().await?;
     let row = connected.client.query_one("SHOW server_version", &[]).await;
     let version: String =
@@ -255,18 +243,28 @@ pub async fn test(State(app): State<AppState>, Json(form): Json<Form>) -> Result
     Ok(Json(json!({ "version": version })))
 }
 
-/// The password to test a changed connection with.
-async fn saved_password(app: &AppState, id: &str, form: &Form) -> Result<Option<Secret>> {
+/// The secrets to test a changed connection with: the given ones, and for the others the saved ones
+/// as far as they may be used.
+async fn with_saved(
+    app: &AppState,
+    id: String,
+    new: &SavedConnection,
+    given: Secrets,
+) -> Result<Secrets> {
     if id == ENV_ID
         && let Some(config) = env_connection(app)
     {
-        check_same_server(&env_settings(&config), form)?;
-        return Ok(config.password);
+        secrets::check(&env_settings(&config), new, &given)?;
+        return Ok(Secrets { password: given.password.or(config.password), ..given });
     }
-    let id = id.to_owned();
     let saved = app.with_store(move |store| store.connection(&id)?.ok_or_else(unknown)).await?;
-    check_same_server(&saved.settings, form)?;
-    Ok(saved.password()?)
+    secrets::check(&saved.settings, new, &given)?;
+    // Only what is needed is decrypted. The encryption key may have been lost.
+    let password = match given.password {
+        None => saved.password()?,
+        given => given,
+    };
+    Ok(Secrets { password, ..given })
 }
 
 #[derive(Deserialize)]
