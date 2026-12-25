@@ -25,10 +25,19 @@ export function displayText(cell: Cell, typeName: string, how: Pick<Preferences,
 export const mixedLineEndings = (value: string | null) =>
   !!value?.includes("\r") && /\r|\n/.test(value.replaceAll("\r\n", ""));
 
-/** Tab-separated text, as spreadsheets read it. */
+/**
+ * Tab-separated text, as spreadsheets read it. NULL is an empty field, and an empty text is `""`, as
+ * in exported files.
+ */
 export function toTsv(rows: Cell[][]): string {
-  const quote = (text: string) => (/[\t\n\r"]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text);
-  return rows.map((row) => row.map((cell) => quote(cellText(cell))).join("\t")).join("\n");
+  const field = (cell: Cell) => {
+    if (cell === null) return "";
+    const text = cellText(cell);
+    return !text || /[\t\n\r"]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+  };
+  const text = rows.map((row) => row.map(field).join("\t")).join("\n");
+  // Who pastes this ignores one line break at the end, which must not be the one before an empty line.
+  return text.endsWith("\n") ? `${text}\n` : text;
 }
 
 export async function copyText(text: string) {
