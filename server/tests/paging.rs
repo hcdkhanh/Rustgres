@@ -172,6 +172,36 @@ async fn cells_keeps_an_open_transaction() {
     .await;
 }
 
+/// The values may be further than any row so far, so reading them can take long and can fail.
+#[tokio::test]
+async fn cells_that_cannot_be_read_leave_the_tab_usable() {
+    both(|db| async move {
+        let s = db.session().await;
+        let slow =
+            "select g, case when g > 500 then pg_sleep(30) end from generate_series(1,600) g";
+        let id = result_id(&run(&s, slow).await.ok());
+        let last = wanted(&[(599, &[0])]);
+        let (read, ()) = tokio::join!(s.cells(id, &last), async {
+            sleep(Duration::from_millis(200)).await;
+            s.cancel().await.unwrap();
+        });
+        assert_eq!(read.unwrap_err().kind, FailKind::Cancelled);
+        assert_eq!(s.tx(), Tx::Auto);
+        assert_eq!(failure(&rows(&s, id, 0).await), "expired");
+        run(&s, "select 1").await.ok();
+
+        run(&s, "begin").await.ok();
+        let id =
+            result_id(&run(&s, "select 1 / (g - 550) from generate_series(1,600) g").await.ok());
+        assert_eq!(s.cells(id, &last).await.unwrap_err().sqlstate.as_deref(), Some("22012"));
+        assert_eq!(s.tx(), Tx::Failed);
+        assert_eq!(s.cells(id, &last).await.unwrap_err().kind, FailKind::Expired);
+        run(&s, "rollback").await.ok();
+        run(&s, "select 1").await.ok();
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn new_run_expires_old_result() {
     both(|db| async move {

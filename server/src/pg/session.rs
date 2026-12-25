@@ -1068,9 +1068,7 @@ impl Session {
             }
             let mut values = Vec::with_capacity(columns.len());
             for column in columns {
-                let value = row.try_get(*column)?;
-                bytes += value.map_or(0, str::len);
-                values.push(value.filter(|_| bytes <= FULL_BYTES).map(str::to_owned));
+                values.push(keep(row.try_get(*column)?, &mut bytes));
             }
             rows.push(values);
         }
@@ -1260,6 +1258,12 @@ fn no_cell() -> PgFail {
     rejected("The result has no such cell.")
 }
 
+/// Counts a value, and keeps it only while all together have no more than [`FULL_BYTES`].
+fn keep(value: Option<&str>, bytes: &mut usize) -> Option<String> {
+    *bytes += value.map_or(0, str::len);
+    value.filter(|_| *bytes <= FULL_BYTES).map(str::to_owned)
+}
+
 /// What has been read of a result or page.
 struct Page {
     /// The count Postgres reports, which may exceed the rows sent.
@@ -1296,4 +1300,22 @@ async fn forward_notices(state: &mut State, out: &Out) -> Result<(), Stop> {
         send(out, notice).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_past_the_limit_are_counted_but_not_kept() {
+        let half = "x".repeat(FULL_BYTES / 2);
+        let mut bytes = 0;
+        for _ in 0..2 {
+            assert_eq!(keep(Some(&half), &mut bytes).as_ref(), Some(&half));
+        }
+        assert_eq!(keep(None, &mut bytes), None);
+        assert_eq!(keep(Some("y"), &mut bytes), None);
+        assert_eq!(keep(Some(&half), &mut bytes), None);
+        assert_eq!(bytes, FULL_BYTES / 2 * 3 + 1);
+    }
 }
