@@ -259,7 +259,7 @@ mod tests {
 
             silent.notify_one();
             tunnel.handle.rekey_soon().await.unwrap();
-            let tunnel = Some(tunnel).filter(|_| is_in_use);
+            let tunnel = is_in_use.then_some(tunnel);
             let ended = timeout(Duration::from_secs(300), serving).await;
             assert!(ended.is_ok(), "it is still open, in use: {is_in_use}");
             assert!(timeout(Duration::from_secs(1), user).await.is_ok());
