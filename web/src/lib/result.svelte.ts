@@ -2,6 +2,7 @@ import { api, ApiFail, errorText, readEvents, request, type Cell, type Column, t
 import { app } from "./app.svelte";
 import type { CopyFormat } from "./grid/copy";
 import { PAGE, PageCache } from "./grid/pages";
+import { newId } from "./ids";
 import type { Tab } from "./tab.svelte";
 
 /** What the grid on screen can do, for buttons and commands outside it. */
@@ -38,7 +39,7 @@ export interface Place {
 
 /** One statement's rows. */
 export class Result {
-  readonly key = crypto.randomUUID();
+  readonly key = newId();
   columns = $state.raw<Column[]>([]);
   /** The rows the run sent. Later pages come from `pages`. */
   rows = $state.raw<Cell[][]>([]);
