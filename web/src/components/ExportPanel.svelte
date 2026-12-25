@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { flushSync } from "svelte";
   import { ApiFail, errorText } from "../lib/api";
   import { app, report } from "../lib/app.svelte";
   import { closing } from "../lib/dialog";
@@ -39,7 +40,18 @@
     closed.abort();
     if (work === "reading") report(tab.cancel());
     app.exportPanel = null;
+    focusRows();
   });
+
+  /**
+   * Gives the focus to the rows when closing left it nowhere: rows that were read again have a new grid, and
+   * "Export…" cannot be used while a query runs or a file is written.
+   */
+  function focusRows() {
+    const now = document.activeElement;
+    if (!now || now === document.body || now.matches(":disabled") || dialog?.contains(now)) tab.shown?.grid?.focus();
+  }
+
   $effect(() => {
     dialog.showModal();
     dialog.querySelector<HTMLInputElement>("input:checked")!.focus();
@@ -91,6 +103,9 @@
       localStorage.setItem(LAST, format);
       close();
       report(save());
+      // Only now "Export…" is disabled.
+      flushSync();
+      focusRows();
     } catch (e) {
       // That the result is closed is said with what can be done about it.
       if (!(e instanceof ApiFail && e.code === "expired")) error = errorText(e);
