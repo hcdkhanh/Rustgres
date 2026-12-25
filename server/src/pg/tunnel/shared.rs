@@ -94,14 +94,18 @@ mod tests {
     };
     use std::time::Duration;
     use tokio::{
-        io,
-        time::{sleep, timeout},
+        io::{self, AsyncWriteExt},
+        sync::Notify,
+        time::{Instant, sleep, timeout},
     };
 
-    /// Lets everybody in, and never says what became of a channel.
-    struct Deaf(Vec<ChannelOpenHandle>);
+    /// Lets everybody in. Unless it answers, it never says what became of a channel.
+    struct Server {
+        answers: bool,
+        asked: Vec<ChannelOpenHandle>,
+    }
 
-    impl server::Handler for Deaf {
+    impl server::Handler for Server {
         type Error = Error;
 
         async fn auth_none(&mut self, _: &str) -> Result<Auth, Error> {
@@ -118,15 +122,20 @@ mod tests {
             reply: ChannelOpenHandle,
             _: &mut Session,
         ) -> Result<(), Error> {
-            self.0.push(reply);
+            if self.answers {
+                reply.accept().await;
+            } else {
+                self.asked.push(reply);
+            }
             Ok(())
         }
     }
 
-    /// The other tests are in `server/tests`. This one would take three minutes there, but here the
-    /// clock jumps ahead whenever everybody waits.
-    #[tokio::test(start_paused = true)]
-    async fn a_tunnel_without_answers_is_replaced_and_ends() {
+    /// A tunnel in memory. After the notice, nothing arrives any more on either side.
+    async fn tunnel(
+        answers: bool,
+        silent: Arc<Notify>,
+    ) -> (SshServer, Arc<Tunnel>, impl Future<Output = Result<(), Error>>) {
         let mut seed = [0; 32];
         getrandom::fill(&mut seed).unwrap();
         let key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
@@ -139,13 +148,29 @@ mod tests {
         };
         let mut config = server::Config::default();
         config.keys = vec![key];
-        let (near, far) = io::duplex(64 * 1024);
-        let serving = server::run_stream(Arc::new(config), far, Deaf(Vec::new()));
+        let (near, mut here) = io::duplex(64 * 1024);
+        let (mut there, far) = io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = io::copy_bidirectional(&mut here, &mut there) => {}
+                _ = silent.notified() => std::future::pending().await,
+            }
+        });
+        let handler = Server { answers, asked: Vec::new() };
+        let serving = server::run_stream(Arc::new(config), far, handler);
         let (serving, handle) = tokio::join!(serving, server.greet(near, KEY_KINDS.to_vec()));
         let Ok(handle) = handle else { panic!("the server was not accepted") };
         let password = Secret::from("secret");
         let tunnel = Tunnel::log_in(&server, handle, Proof::Password(&password)).await.unwrap();
+        (server, tunnel, serving.unwrap())
+    }
 
+    // The other tests are in `server/tests`. These would take minutes there, but here the clock
+    // jumps ahead whenever everybody waits.
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tunnel_without_answers_is_replaced_and_ends() {
+        let (server, tunnel, serving) = tunnel(false, Arc::default()).await;
         assert!(timeout(LOGIN_TIMEOUT, tunnel.stream("db", 5432)).await.is_err());
         let shared = SharedTunnel::new(server);
         lock(&shared.state).open = Arc::downgrade(&tunnel);
@@ -155,7 +180,33 @@ mod tests {
         assert!(shared.get().await.is_err());
         assert!(!tunnel.is_closed(), "other channels still work");
         drop(tunnel);
-        let ended = timeout(Duration::from_secs(1), serving.unwrap()).await;
+        let ended = timeout(Duration::from_secs(1), serving).await;
         assert!(ended.is_ok(), "nobody uses it any more");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_quiet_tunnel_stays_and_a_silent_one_ends() {
+        for is_writing in [false, true] {
+            let silent = Arc::new(Notify::new());
+            let (_, tunnel, _serving) = tunnel(true, silent.clone()).await;
+            let mut stream = tunnel.stream("db", 5432).await.unwrap();
+            sleep(Duration::from_secs(600)).await;
+            assert!(tunnel.is_usable(), "nobody used it, but the server is there");
+
+            silent.notify_one();
+            let start = Instant::now();
+            if is_writing {
+                // More than the line takes, so that the tunnel is stuck in the middle of a write.
+                let _ = timeout(Duration::from_secs(1), stream.write_all(&[0; 1 << 20])).await;
+            }
+            let ended = async {
+                while !tunnel.is_closed() {
+                    sleep(Duration::from_secs(1)).await;
+                }
+            };
+            timeout(Duration::from_secs(100), ended).await.expect("the loss is not noticed");
+            let seconds = start.elapsed().as_secs();
+            assert!((40..80).contains(&seconds), "it took {seconds} seconds");
+        }
     }
 }

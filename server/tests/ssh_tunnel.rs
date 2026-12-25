@@ -454,8 +454,7 @@ async fn send_until_it_fails(import: &rustgres::pg::import::Import) -> String {
     unreachable!()
 }
 
-/// Cut, it ends at once. A line that is only silent counts as lost after a minute, also while
-/// nothing more can be written to it.
+/// Cut, it ends at once. A line that is only silent counts as lost after a minute.
 #[tokio::test]
 async fn a_tunnel_lost_during_an_import() {
     both(|db| async move {
