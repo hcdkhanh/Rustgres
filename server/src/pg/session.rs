@@ -1013,11 +1013,6 @@ impl Session {
         self.exports.begin(key)
     }
 
-    /// The page of 0.2 sends everything with the download, and chooses the key.
-    pub fn begin_unprepared(&self, key: &str, order: Order) -> Result<Download, NotBegun> {
-        self.exports.begin_unprepared(key, order)
-    }
-
     /// Writes a whole open result to `out`, from its first row. The result stays open.
     ///
     /// `out` closes at the end in any case. Only `Download::ending` tells whether the file is whole.

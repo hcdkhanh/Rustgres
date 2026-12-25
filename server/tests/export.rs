@@ -794,35 +794,6 @@ async fn a_prepared_export_is_downloaded() {
     .await;
 }
 
-/// Goes with the routes of that page.
-#[tokio::test]
-async fn the_page_of_0_2_goes_on() {
-    both(|db| async move {
-        let (app, id) = connected(&db).await;
-        let result = open(&app, &id, MANY).await;
-        // It asks for the end first, now and then.
-        for (key, first) in [("k1", Duration::ZERO), ("k2", Duration::from_millis(200))] {
-            let path = format!("/api/tabs/t/results/{result}/export?format=csv&key={key}&name=x");
-            let file = async {
-                tokio::time::sleep(first).await;
-                app.get(&path).await
-            };
-            let end = format!("/api/tabs/t/exports/{key}");
-            let (file, end) = tokio::join!(file, app.get(&end));
-            let file = file.ok();
-            assert!(file.header("content-disposition").unwrap().contains("filename=\"x.csv\""));
-            assert_eq!(file.body.split(|byte| *byte == b'\n').count(), 1202);
-            assert_eq!(end.ok().json(), json!({ "rows": 1200, "error": null }));
-        }
-        open(&app, &id, MANY).await;
-        let path = format!("/api/tabs/t/results/{result}/export?format=json&key=k3&name=x");
-        let (file, end) = tokio::join!(app.get(&path), app.get("/api/tabs/t/exports/k3"));
-        assert_eq!(file.status, 422);
-        assert!(end.ok().json()["error"].as_str().unwrap().contains("closed"));
-    })
-    .await;
-}
-
 #[tokio::test]
 async fn a_closed_result_is_told_before_the_download() {
     both(|db| async move {
@@ -920,8 +891,6 @@ async fn a_download_that_never_begins_ends() {
         let (path, _) = prepared(&app, &result, csv.clone()).await;
         tokio::time::sleep(Duration::from_millis(1100)).await;
         assert_eq!(app.get(&path).await.json()["error"]["message"], late);
-        // The page of 0.2 may ask for an export that never comes.
-        assert_eq!(app.get("/api/tabs/t/exports/mine").await.ok().json()["error"], late);
 
         // One that has begun may take as long as it likes.
         let slow =
@@ -993,30 +962,22 @@ async fn hanging_up_stops_postgres() {
         far["port"] = json!(slow_to_connect(&db).await);
         let id = app.post("/api/connections", far).await.ok().json()["id"].clone();
         let id = id.as_str().unwrap();
-        for old in [false, true] {
-            let result = open(&app, id, SLOW).await;
-            let (path, end) = match old {
-                false => prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await,
-                true => (
-                    format!("/api/tabs/t/results/{result}/export?format=csv&key=k&name=x"),
-                    "/api/tabs/t/exports/k".into(),
-                ),
-            };
-            let waiting = tokio::spawn({
-                let app = app.clone();
-                async move { app.get(&path).await.status }
-            });
-            until(&db.client().await, &running("FETCH 2000")).await;
-            waiting.abort();
-            let next = async {
-                let end = app.get(&end).await.ok().json();
-                assert_eq!(end["error"], "The download was stopped.");
-                let body = json!({ "connectionId": id, "script": "select pg_sleep(0.6)" });
-                app.post("/api/tabs/t/run", body).await.ok().lines().ok();
-            };
-            let limit = Duration::from_secs(6);
-            tokio::time::timeout(limit, next).await.expect("Postgres works on for nobody");
-        }
+        let result = open(&app, id, SLOW).await;
+        let (path, end) = prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await;
+        let waiting = tokio::spawn({
+            let app = app.clone();
+            async move { app.get(&path).await.status }
+        });
+        until(&db.client().await, &running("FETCH 2000")).await;
+        waiting.abort();
+        let next = async {
+            let end = app.get(&end).await.ok().json();
+            assert_eq!(end["error"], "The download was stopped.");
+            let body = json!({ "connectionId": id, "script": "select pg_sleep(0.6)" });
+            app.post("/api/tabs/t/run", body).await.ok().lines().ok();
+        };
+        let limit = Duration::from_secs(6);
+        tokio::time::timeout(limit, next).await.expect("Postgres works on for nobody");
 
         // While the rows arrive there is nothing to stop, and the result stays open.
         let result = open(&app, id, LONG).await;
@@ -1083,16 +1044,11 @@ async fn hanging_up_leaves_the_transaction_of_the_user_alone() {
             app.post("/api/tabs/t/run", body).await.ok().lines().ok()
         };
         // Begins a transaction, writes a row, and hangs up while Postgres works on a `FETCH`.
-        let hang_up = async |old: bool, sql: &str, row: u32| {
+        let hang_up = async |sql: &str, row: u32| {
             run(&format!("begin; insert into kept values ({row})")).await;
             let result = open(&app, &id, sql).await;
-            let (path, end) = match old {
-                false => prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await,
-                true => (
-                    format!("/api/tabs/t/results/{result}/export?format=csv&key=k{row}&name=x"),
-                    format!("/api/tabs/t/exports/k{row}"),
-                ),
-            };
+            let (path, end) =
+                prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await;
             let waiting = tokio::spawn({
                 let app = app.clone();
                 async move { app.get(&path).await.status }
@@ -1105,29 +1061,25 @@ async fn hanging_up_leaves_the_transaction_of_the_user_alone() {
             (result, end)
         };
         let short = SLOW.replace("0.01", "0.001");
-        for (old, row) in [(false, 1), (true, 2)] {
-            let (result, end) = hang_up(old, &short, row).await;
-            assert_eq!(app.get(&end).await.ok().json()["error"], "The download was stopped.");
-            let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=500")).await;
-            assert_eq!(page.ok().lines().ok().rows().len(), 500);
-            run("commit").await;
-            let count = client.query_one("select count(*) from kept", &[]).await.unwrap();
-            assert_eq!(count.get::<_, i64>(0), i64::from(row));
-        }
-        // Stop is another matter: it works at once, and fails the transaction as always.
-        for (old, row) in [(false, 3), (true, 4)] {
-            let (_, end) = hang_up(old, SLOW, row).await;
-            let stopped = async {
-                app.post("/api/tabs/t/cancel", json!({})).await.ok();
-                app.get(&end).await.ok().json()
-            };
-            let limit = Duration::from_secs(5);
-            let end = tokio::time::timeout(limit, stopped).await.expect("Stop does nothing");
-            assert_eq!(end["error"], "The statement was cancelled.");
-            assert_eq!(run("rollback").await.one("tx")["state"], "auto");
-        }
+        let (result, end) = hang_up(&short, 1).await;
+        assert_eq!(app.get(&end).await.ok().json()["error"], "The download was stopped.");
+        let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=500")).await;
+        assert_eq!(page.ok().lines().ok().rows().len(), 500);
+        run("commit").await;
         let count = client.query_one("select count(*) from kept", &[]).await.unwrap();
-        assert_eq!(count.get::<_, i64>(0), 2);
+        assert_eq!(count.get::<_, i64>(0), 1);
+        // Stop is another matter: it works at once, and fails the transaction as always.
+        let (_, end) = hang_up(SLOW, 2).await;
+        let stopped = async {
+            app.post("/api/tabs/t/cancel", json!({})).await.ok();
+            app.get(&end).await.ok().json()
+        };
+        let limit = Duration::from_secs(5);
+        let end = tokio::time::timeout(limit, stopped).await.expect("Stop does nothing");
+        assert_eq!(end["error"], "The statement was cancelled.");
+        assert_eq!(run("rollback").await.one("tx")["state"], "auto");
+        let count = client.query_one("select count(*) from kept", &[]).await.unwrap();
+        assert_eq!(count.get::<_, i64>(0), 1);
     })
     .await;
 }
@@ -1140,21 +1092,18 @@ async fn one_stop_ends_every_export_of_a_tab() {
         let csv = json!({ "format": "csv", "name": "x" });
         let (running, end) = prepared(&app, &result, csv.clone()).await;
         let (waiting, end_of_waiting) = prepared(&app, &result, csv.clone()).await;
-        let old = format!("/api/tabs/t/results/{result}/export?format=csv&key=k&name=x");
-        // The browser takes little of the first, so that the others wait for it.
+        // The browser takes little of the first, so that the other waits for it.
         let _running = app.start("GET", &running, None, &[]).await;
         let stop = async {
             tokio::time::sleep(Duration::from_millis(300)).await;
             app.post("/api/tabs/t/cancel", json!({})).await.ok();
         };
-        let all = async { tokio::join!(app.get(&waiting), app.get(&old), stop) };
+        let all = async { tokio::join!(app.get(&waiting), stop) };
         let limit = Duration::from_secs(10);
-        let (waiting, old, ()) = tokio::time::timeout(limit, all).await.expect("one runs on");
-        for file in [waiting, old] {
-            assert_eq!(file.status, 422);
-            assert_eq!(file.json()["error"]["message"], "The export was cancelled.");
-        }
-        for end in [end.as_str(), &end_of_waiting, "/api/tabs/t/exports/k"] {
+        let (waiting, ()) = tokio::time::timeout(limit, all).await.expect("one runs on");
+        assert_eq!(waiting.status, 422);
+        assert_eq!(waiting.json()["error"]["message"], "The export was cancelled.");
+        for end in [&end, &end_of_waiting] {
             assert_eq!(app.get(end).await.ok().json()["error"], "The export was cancelled.");
         }
         // One that is asked for later runs.
@@ -1187,8 +1136,12 @@ async fn the_ends_of_exports_are_kept_for_a_while() {
                 let whole = json!({ "rows": 1200, "error": null });
                 assert_eq!(app.get(end).await.ok().json(), whole);
             }
-            let never = format!("/api/tabs/t/exports/e{}", "0".repeat(32));
-            assert_eq!(app.get(&never).await.status, 404);
+            // A page of 0.2 that is still open chooses its keys itself. It then says this message.
+            for never in [format!("e{}", "0".repeat(32)), "0b0c9d1e-51a5".into()] {
+                let reply = app.get(&format!("/api/tabs/t/exports/{never}")).await;
+                assert_eq!(reply.status, 404);
+                assert_eq!(reply.json()["error"]["message"], "The export was not found.");
+            }
         };
         let limit = Duration::from_secs(5);
         tokio::time::timeout(limit, asked).await.expect("an unknown key is waited for");
@@ -1236,8 +1189,8 @@ async fn a_stalled_download_can_be_cancelled() {
             let body = json!({ "connectionId": id, "script": script });
             app.post("/api/tabs/t/run", body).await.ok().lines().ok()
         };
-        // In a transaction of Rustgres and in one of the user, by the new route and the old one.
-        for (own, old) in [(false, false), (true, false), (false, true), (true, true)] {
+        // In a transaction of Rustgres and in one of the user.
+        for own in [false, true] {
             let result = match own {
                 false => open(&app, &id, wide).await,
                 true => {
@@ -1245,15 +1198,8 @@ async fn a_stalled_download_can_be_cancelled() {
                     open(&app, &id, wide).await
                 }
             };
-            let body = json!({ "format": "csv", "name": "x" });
-            let (path, end) = match old {
-                false => prepared(&app, &result, body).await,
-                true => {
-                    let key = format!("old{own}");
-                    let path = format!("/api/tabs/t/results/{result}/export?format=csv");
-                    (format!("{path}&key={key}&name=x"), format!("/api/tabs/t/exports/{key}"))
-                }
-            };
+            let (path, end) =
+                prepared(&app, &result, json!({ "format": "csv", "name": "x" })).await;
             // The browser takes the start of the file and then nothing more.
             let response = app.start("GET", &path, None, &[]).await;
             assert_eq!(response.status(), 200);
@@ -1298,16 +1244,11 @@ async fn asking_for_headers_does_not_use_up_a_download() {
         let result = open(&app, &id, MANY).await;
         let body = json!({ "format": "csv", "name": "x" });
         let (path, end) = prepared(&app, &result, body).await;
-        let old = format!("/api/tabs/t/results/{result}/export?format=csv&key=k&name=x");
-        for path in [&path, &old] {
-            let head = app.send("HEAD", path, None, &[]).await;
-            assert_eq!((head.status.as_u16(), head.header("allow")), (405, Some("GET".into())));
-        }
-        for (path, end) in [(&path, end.as_str()), (&old, "/api/tabs/t/exports/k")] {
-            assert_eq!(app.get(path).await.ok().body.split(|byte| *byte == b'\n').count(), 1202);
-            let end = app.get(end).await.ok().json();
-            assert_eq!(end, json!({ "rows": 1200, "error": null }));
-        }
+        let head = app.send("HEAD", &path, None, &[]).await;
+        assert_eq!((head.status.as_u16(), head.header("allow")), (405, Some("GET".into())));
+        assert_eq!(app.get(&path).await.ok().body.split(|byte| *byte == b'\n').count(), 1202);
+        let end = app.get(&end).await.ok().json();
+        assert_eq!(end, json!({ "rows": 1200, "error": null }));
     })
     .await;
 }

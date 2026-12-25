@@ -413,28 +413,6 @@ pub async fn export_file(
     send_file(session, download).await
 }
 
-#[derive(Deserialize)]
-pub struct Export {
-    format: Format,
-    /// Chosen by the browser, to ask how the export ended.
-    key: String,
-    /// The file name, without its extension.
-    name: String,
-}
-
-/// The page of 0.2 exports with this one request.
-pub async fn export(
-    State(app): State<AppState>,
-    Path((id, result_id)): Path<(String, u64)>,
-    Query(query): Query<Export>,
-) -> Result<Response> {
-    let session = session(&app, &id)?;
-    let choices = Choices { format: query.format, table: None, harmless_formulas: false };
-    let order = Order { result_id, name: query.name, choices };
-    let download = session.begin_unprepared(&query.key, order).map_err(not_begun)?;
-    send_file(session, download).await
-}
-
 fn not_begun(why: NotBegun) -> ApiError {
     match why {
         NotBegun::Unknown => ApiError::not_found("The export"),
