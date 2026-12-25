@@ -204,14 +204,15 @@ async fn old_methods_are_refused() {
         ..Preferred::default()
     };
     let rsa = Login::Key { key: file("rsa-openssh.plain").into(), passphrase: None };
-    for (preferred, own) in [
-        (exchange, "ed25519-openssh.plain"),
-        (own_key, "rsa-openssh.plain"),
-        (login, "ed25519-openssh.plain"),
+    // With a password, only the server's own signature can be the reason.
+    for (preferred, own, method, with) in [
+        (exchange, "ed25519-openssh.plain", Password, password(PASSWORD)),
+        (own_key, "rsa-openssh.plain", Password, password(PASSWORD)),
+        (login, "ed25519-openssh.plain", PublicKey, rsa),
     ] {
-        let odd = Odd { key: own, preferred, methods: vec![PublicKey], ..Odd::default() };
+        let odd = Odd { key: own, preferred, methods: vec![method], ..Odd::default() };
         let odd = odd.start().await;
-        assert_eq!(message(&odd.server(rsa.clone())).await, OLD);
+        assert_eq!(message(&odd.server(with)).await, OLD);
         assert!(odd.heard().iter().all(|heard| heard == "connected"), "{:?}", odd.heard());
     }
 }
