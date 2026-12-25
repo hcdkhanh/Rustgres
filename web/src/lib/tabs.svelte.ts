@@ -123,12 +123,15 @@ class Tabs {
   async close(tab: Tab) {
     if (tab.table && !(await tab.table.mayDiscard("Closing the tab"))) return;
     if (tab.importing && !(await tab.importing.mayLeave("Closing the tab"))) return;
-    if (tab.running || tab.tx !== "auto") {
+    if (tab.running || tab.exporting || tab.tx !== "auto") {
+      const text = tab.running
+        ? "Its query is still running. Closing the tab stops it and rolls back any open transaction."
+        : tab.exporting
+          ? "Its export is still going on. Closing the tab stops it, which leaves the file incomplete, and rolls back any open transaction."
+          : "It has an open transaction. Closing the tab will roll back its changes.";
       const sure = await ask({
         title: `Close ${tab.title}?`,
-        text: tab.running
-          ? "Its query is still running. Closing the tab stops it and rolls back any open transaction."
-          : "It has an open transaction. Closing the tab will roll back its changes.",
+        text,
         confirm: "Close tab",
       });
       if (!sure) return;
@@ -141,6 +144,7 @@ class Tabs {
     if (tab.sql.trim()) this.closed.push(tab);
     this.ensure();
     void tab.importing?.leave();
+    tab.stopExport?.();
     await tab.stopSaving();
     await api("DELETE", `/tabs/${tab.id}`);
   }
@@ -191,8 +195,8 @@ addEventListener("pagehide", () => {
   for (const tab of tabs.list) void tab.importing?.leave(true);
 });
 addEventListener("beforeunload", (event) => {
-  // Text is saved while the page closes, if it can be. Changes to rows are not.
-  if (tabs.list.some((tab) => tab.table?.count || tab.atRisk || tab.importing?.busy)) event.preventDefault();
+  // Text is saved while the page closes, if it can be. Changes to rows are not. After an export, nobody would tell how it ended.
+  if (tabs.list.some((tab) => tab.table?.count || tab.atRisk || tab.exporting || tab.importing?.busy)) event.preventDefault();
 });
 addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") tabs.saveAll();

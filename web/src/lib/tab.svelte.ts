@@ -67,6 +67,8 @@ export class Tab {
   /** Whether the last run was stopped by the user. */
   cancelled = $state(false);
   exporting = $state(false);
+  /** Set while the server checks an export whose download would follow. */
+  stopExport?: () => void;
   /** Whether more of a result is taking a while to load. */
   loading = $state(false);
   private waiting = 0;
@@ -279,6 +281,7 @@ export class Tab {
             result = this.results.at(-1)!;
             // An editable table's last column holds the version of each row, which is not shown.
             result.columns = this.table?.editable ? event.columns.slice(0, -1) : event.columns;
+            result.styles = event.styles;
             result.resultId = event.resultId;
             result.limit = event.limit;
             this.shown = result;
@@ -345,7 +348,7 @@ export class Tab {
       for await (const event of readEvents(reply)) {
         if (Array.isArray(event)) rows.push(event);
         else if (event.type === "columns") {
-          Object.assign(fresh, { columns: event.columns, resultId: event.resultId, limit: event.limit });
+          Object.assign(fresh, { columns: event.columns, styles: event.styles, resultId: event.resultId, limit: event.limit });
         } else if (event.type === "done") {
           fresh.finish(rows, event.end, event.rows, event.ms, event.open);
           this.results[this.results.indexOf(old)] = fresh;
@@ -390,7 +393,10 @@ export class Tab {
 
   async cancel() {
     if (this.importing?.busy) return this.importing.cancel();
-    if (this.exporting) await api("POST", `/tabs/${this.id}/cancel`);
+    if (this.exporting) {
+      this.stopExport?.();
+      await api("POST", `/tabs/${this.id}/cancel`);
+    }
     // A request that arrives before the statement starts has no effect, so repeat it.
     while (this.running || this.waiting) {
       await api("POST", `/tabs/${this.id}/cancel`);

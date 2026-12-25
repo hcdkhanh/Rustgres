@@ -40,6 +40,26 @@ test("Settings that cannot be loaded say so, and open once Rustgres is back", as
   await setting(page, "Editor", (dialog) => dialog.getByLabel("Font size").fill("18"));
 });
 
+test("the export panel is loaded when it is opened, and says so when that fails", async ({ workspace: page }) => {
+  await run(page, "select 1 as a");
+  await expect(cell(page, "1")).toBeVisible();
+  expect(await styled(page, "ExportPanel")).toBe(false);
+  await page.route(LATER, (route) => route.abort());
+  await button(page, "Export…").click();
+  await expect(page.getByRole("alert")).toContainText("could not be loaded");
+  // Exports that need no panel go on, and so do the shortcuts.
+  const file = page.waitForEvent("download");
+  await button(page, "Export CSV").click();
+  expect((await file).suggestedFilename()).toBe("query1.csv");
+  await page.keyboard.press("Alt+n");
+  await expect(query2(page)).toBeVisible();
+  await page.keyboard.press("Alt+w");
+  await page.unroute(LATER);
+  await command(page, "Export…");
+  await expect(page.getByRole("dialog", { name: "Export query1" })).toBeVisible();
+  expect(await styled(page, "ExportPanel")).toBe(true);
+});
+
 /** Keeps later parts back until the returned function is called. */
 async function hold(page: Page) {
   let arrive = () => {};

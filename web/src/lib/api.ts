@@ -17,12 +17,22 @@ export interface PgFail {
 export interface Column {
   name: string;
   typeName: string;
+  /** Only in a table tab: what gives a new row its value. */
+  fill?: "generated" | "identity" | "sequence";
+  /** Why another Postgres could misread its values in a script. */
+  depends?: "money" | "names" | "floats";
+}
+
+/** How the session writes dates and intervals, where another Postgres could misread them. */
+export interface Styles {
+  date?: string;
+  interval?: string;
 }
 
 export type StreamEvent =
   | { type: "table"; editable: boolean; reason: string | null; meta: TableMeta }
   | { type: "statement"; index: number; start: number; end: number; sql: string; ddl: boolean }
-  | { type: "columns"; index: number; resultId?: number; limit?: number; columns: Column[] }
+  | { type: "columns"; index: number; resultId?: number; limit?: number; columns: Column[]; styles?: Styles }
   | { type: "done"; index: number; rows: number; ms: number; end: End; open: boolean }
   | { type: "notice"; severity: string; message: string }
   | { type: "failed"; index: number; error: PgFail; ms: number }

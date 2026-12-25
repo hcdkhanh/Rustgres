@@ -1,5 +1,5 @@
 import type { Locator, Page } from "@playwright/test";
-import { expect } from "./fixtures";
+import { expect, type Backend } from "./fixtures";
 
 export const editor = (page: Page) => page.getByRole("textbox", { name: "SQL" });
 export const status = (page: Page) => page.getByRole("status", { name: "Tab status" });
@@ -17,6 +17,24 @@ export async function run(page: Page, sql: string) {
   await page.keyboard.press("Control+Shift+Enter");
   await (await reply).finished();
   await expect(status(page)).toContainText(" ms");
+}
+
+/** Has the server close the result of the first tab, as it does after five minutes without use. The page is not told. */
+export async function expire(backend: Backend) {
+  let tab: { id: string; connectionId: string } | undefined;
+  // A new tab is saved after a short pause.
+  await expect.poll(async () => ([tab] = await (await backend.api.get("/api/tabs")).json())).not.toHaveLength(0);
+  const { id, connectionId } = tab!;
+  const reply = await backend.api.post(`/api/tabs/${id}/run`, { data: { connectionId, script: "select 'something else'" } });
+  expect(await reply.text()).toContain("something else");
+}
+
+/** Opens the panel for exports. */
+export async function exportPanel(page: Page) {
+  await button(page, "Export…").click();
+  const panel = page.getByRole("dialog", { name: /^Export / });
+  await expect(panel).toBeVisible();
+  return panel;
 }
 
 /** Waits until reviewed changes are saved and the rows are back. The button that opened the review is gone long before. */

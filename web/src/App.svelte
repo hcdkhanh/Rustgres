@@ -29,6 +29,16 @@
       app.notice = errorText(e);
     }
   }
+
+  /** As above. */
+  async function loadExportPanel() {
+    try {
+      return (await load(() => import("./components/ExportPanel.svelte"))).default;
+    } catch (e) {
+      app.exportPanel = null;
+      app.notice = errorText(e);
+    }
+  }
 </script>
 
 <svelte:window onkeydowncapture={handleShortcut} ondragover={dragFile} ondragleave={dragFile} ondrop={dragFile} />
@@ -66,6 +76,11 @@
 {#if app.settings}
   {#await loadSettings() then Settings}
     <Settings />
+  {/await}
+{/if}
+{#if app.exportPanel}
+  {#await loadExportPanel() then ExportPanel}
+    <ExportPanel {...app.exportPanel} />
   {/await}
 {/if}
 {#if menu.open}

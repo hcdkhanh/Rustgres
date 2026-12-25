@@ -1,4 +1,4 @@
-import { api, ApiFail, errorText, readEvents, request, type Cell, type Column, type End } from "./api";
+import { api, ApiFail, errorText, readEvents, request, type Cell, type Column, type End, type Styles } from "./api";
 import { app } from "./app.svelte";
 import { PAGE, PageCache } from "./grid/pages";
 import { newId } from "./ids";
@@ -39,6 +39,8 @@ export interface Place {
 export class Result {
   readonly key = newId();
   columns = $state.raw<Column[]>([]);
+  /** How dates and intervals are written, when that is not the usual way. */
+  styles: Styles | undefined;
   /** The rows the run sent. Later pages come from `pages`. */
   rows = $state.raw<Cell[][]>([]);
   resultId = $state<number>();

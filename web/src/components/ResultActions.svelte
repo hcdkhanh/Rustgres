@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { report } from "../lib/app.svelte";
+  import { app, report } from "../lib/app.svelte";
   import { exportResult } from "../lib/export";
   import type { Result } from "../lib/result.svelte";
   import type { Tab } from "../lib/tab.svelte";
@@ -21,6 +21,7 @@
 {#if result.end}
   <button class="quiet" aria-label="Export CSV" title="Export as CSV" disabled={busy} onclick={() => report(exportResult(tab, "csv"))}><Icon name="download" />CSV</button>
   <button class="quiet" aria-label="Export JSON" title="Export as JSON" disabled={busy} onclick={() => report(exportResult(tab, "json"))}><Icon name="download" />JSON</button>
+  <button class="quiet" title="Export in another format" aria-haspopup="dialog" disabled={busy} onclick={() => (app.exportPanel = { tab, result })}>Export…</button>
 {/if}
 
 <style>

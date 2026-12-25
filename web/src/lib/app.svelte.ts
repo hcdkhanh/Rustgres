@@ -1,5 +1,8 @@
 import type { CatalogObject } from "./catalog.svelte";
 import { api, ApiFail, errorText, whenLoggedOut, type Connection } from "./api";
+import type { Format } from "./export";
+import type { Result } from "./result.svelte";
+import type { Tab } from "./tab.svelte";
 
 export type Theme = "system" | "dark" | "light";
 const THEMES: Theme[] = ["system", "dark", "light"];
@@ -29,6 +32,8 @@ export const app = $state({
   properties: null as null | CatalogObject | { schema: string },
   /** The settings, when they are open. */
   settings: null as Category | null,
+  /** What the export panel is about, when it is open. */
+  exportPanel: null as null | { tab: Tab; result: Result; format?: Format },
   theme: readTheme(),
   /** A message about something that needs attention. */
   notice: null as string | null,

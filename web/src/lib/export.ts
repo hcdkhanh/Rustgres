@@ -1,48 +1,150 @@
-import { api, request } from "./api";
+import { api, ApiFail, errorText, request, wordless } from "./api";
 import { app, ask } from "./app.svelte";
-import { newId } from "./ids";
 import type { Result } from "./result.svelte";
 import type { Tab } from "./tab.svelte";
 
-export type Format = "csv" | "json";
+/** What each format ends its files with. */
+const EXTENSIONS = { csv: "csv", tsv: "tsv", json: "json", jsonl: "jsonl", markdown: "md", insert: "sql", copy: "sql" };
+export type Format = keyof typeof EXTENSIONS;
 
-/** Saves the result on screen as a file. */
+export interface Choice {
+  format: Format;
+  /** The table that a script writes to. */
+  table?: { schema: string; name: string };
+  /** Only for CSV and TSV. */
+  harmlessFormulas?: boolean;
+}
+
+/** How long to wait before asking again how an export ended, and how often without an answer. */
+const ASK_AGAIN = 1_000;
+const ASK_TIMES = 5;
+
+const nameOf = (tab: Tab) => tab.object?.name ?? tab.title;
+const fileOf = (tab: Tab, format: Format) => `${nameOf(tab)}.${EXTENSIONS[format]}`;
+
+/** Exports the result on screen, without the panel unless there is something to decide. */
 export async function exportResult(tab: Tab, format: Format) {
   const result = tab.shown;
   if (!result || tab.running || tab.exporting) return;
-  const name = tab.object?.name ?? tab.title;
-  if (!result.canOpenCells) {
-    const missing = incomplete(result);
-    if (missing && !(await ask({ title: "Export an incomplete result?", text: missing, confirm: "Export anyway" }))) return;
-    const rows = result.held().map((row) => row.slice(0, result.columns.length));
-    const file = await request("POST", "/export", { format, name, columns: result.columns, rows });
-    return saveBlob(await file.blob(), `${name}.${format}`);
+  const openPanel = () => (app.exportPanel = { tab, result, format });
+  const missing = incomplete(result);
+  if (missing && result.expired) return void openPanel();
+  if (missing && !(await ask({ title: "Export an incomplete result?", text: missing.text, confirm: "Export anyway" }))) return;
+
+  const stop = new AbortController();
+  const wentOn = nextAct();
+  tab.exporting = true;
+  tab.stopExport = () => stop.abort();
+  let save: () => Promise<void>;
+  try {
+    save = await prepare(tab, result, { format }, stop.signal);
+  } catch (e) {
+    if (stop.signal.aborted) return;
+    if (!result.expired) throw e;
+    // The panel must not open over what the user does by now.
+    if (wentOn.aborted) return tell(`${fileOf(tab, format)} was not exported. ${errorText(e)}`);
+    return void openPanel();
+  } finally {
+    tab.exporting = false;
+    tab.stopExport = undefined;
   }
-  const key = newId();
+  await save();
+}
+
+/**
+ * Has the server check an export. What this returns saves the file, and tells the user when that did
+ * not end well.
+ */
+export async function prepare(tab: Tab, result: Result, choice: Choice, signal?: AbortSignal): Promise<() => Promise<void>> {
+  const name = nameOf(tab);
+  const file = fileOf(tab, choice.format);
+  if (result.canOpenCells) {
+    try {
+      const path = `/tabs/${tab.id}/results/${result.resultId}/exports`;
+      const { key } = await api<{ key: string }>("POST", path, { ...choice, name }, { signal });
+      return () => download(tab, key, file);
+    } catch (e) {
+      if (e instanceof ApiFail && (e.code === "expired" || e.pg?.kind === "connection")) result.expired = true;
+      throw e;
+    }
+  }
+  const { columns, styles } = result;
+  const rows = result.held().map((row) => row.slice(0, columns.length));
+  const reply = await request("POST", "/export", { ...choice, name, columns, styles, rows }, { signal });
+  const blob = await reply.blob().catch((e) => {
+    throw signal?.aborted ? e : wordless(reply.status);
+  });
+  return async () => saveBlob(blob, file);
+}
+
+/**
+ * Lets the browser download a file, and asks the server how it ended. The browser cannot tell: behind
+ * some proxies a part of a file looks like the whole.
+ */
+async function download(tab: Tab, key: string, file: string) {
   tab.exporting = true;
   try {
-    saveLink(`/api/tabs/${tab.id}/results/${result.resultId}/export?${new URLSearchParams({ format, name, key })}`);
-    const end = await api<{ rows: number; error: string | null } | null>("GET", `/tabs/${tab.id}/exports/${key}`);
-    if (end?.error) app.notice = `The export is incomplete: ${end.error}`;
+    saveLink(`/api/tabs/${tab.id}/exports/${key}/file`);
+    const { error } = await end(`/tabs/${tab.id}/exports/${key}`);
+    if (error) tell(`${file} is incomplete: ${error}\nIf the browser kept the file, delete it.`);
+  } catch (e) {
+    tell(`${file} may be incomplete, because Rustgres did not say how the export ended: ${errorText(e)}\nExport it again to be sure.`);
   } finally {
     tab.exporting = false;
   }
 }
 
-/** What an export of rows held by the browser would lack, or `null`. */
-function incomplete(result: Result): string | null {
-  const rows = result.held();
-  const count = rows.length.toLocaleString("en");
+/** Waits for the end of an export. A proxy can give up waiting long before, so this asks again. */
+async function end(path: string): Promise<{ error: string | null }> {
+  for (let tries = 1; ; tries++) {
+    const asked = Date.now();
+    try {
+      return await api("GET", path);
+    } catch (e) {
+      // What Rustgres itself says is final.
+      if (!(e instanceof ApiFail && (e.code === "offline" || e.code === "unknown"))) throw e;
+      if (Date.now() - asked > ASK_AGAIN) tries = 1;
+      if (tries >= ASK_TIMES) throw e;
+      await new Promise((resolve) => setTimeout(resolve, ASK_AGAIN));
+    }
+  }
+}
+
+/**
+ * What an export lacks when only the browser holds the rows, or `null`. `again` says whether reading
+ * them again could help.
+ */
+export function incomplete(result: Result): { text: string; rows: number; again: boolean } | null {
+  if (result.canOpenCells) return null;
+  const held = result.held();
+  const rows = held.length;
+  const first = `first ${rows === 1 ? "row" : `${rows.toLocaleString("en")} rows`}`;
+  const short = held.flat().filter((cell) => cell !== null && typeof cell === "object").length;
+  const texts: string[] = [];
   if (result.end === "firstPage") {
-    return `Only the first ${count} rows were loaded, because other statements follow this one. Run it alone to export every row.`;
+    texts.push(`Only the ${first} were loaded, because other statements follow this one. Run it alone to export every row.`);
+  } else if (result.end === "discarded") {
+    texts.push(`Only the ${first} were kept, because this statement cannot be read in pages.`);
+  } else if (result.end === "more" && rows !== result.total) {
+    texts.push(`This result is closed. ${rows ? `Only its ${first} are still here.` : "The page has none of its first rows any more."}`);
   }
-  if (result.end === "discarded") {
-    return `Only the first ${count} rows were kept, because this statement cannot be read in pages.`;
+  if (short) {
+    const values = short === 1 ? "1 long value was" : `${short.toLocaleString("en")} long values were`;
+    texts.push(`${values} loaded only in part, and would be cut off in the file.`);
   }
-  if (result.expired) return `This result is closed. Only the first ${count} rows are still available. Run it again to export every row.`;
-  const short = rows.flat().filter((cell) => cell !== null && typeof cell === "object").length;
-  if (short) return `${short.toLocaleString("en")} long values were loaded only in part, and would be cut off in the file.`;
-  return null;
+  return texts.length ? { text: texts.join(" "), rows, again: result.end !== "discarded" } : null;
+}
+
+/** Aborted as soon as the user presses a key or clicks. */
+function nextAct(): AbortSignal {
+  const act = new AbortController();
+  for (const type of ["keydown", "pointerdown"]) addEventListener(type, () => act.abort(), { capture: true, signal: act.signal });
+  return act.signal;
+}
+
+/** Adds to a message that is still there, because that can be about another file. */
+function tell(text: string) {
+  app.notice = app.notice ? `${app.notice}\n\n${text}` : text;
 }
 
 /** Lets the browser download a file straight from the server. */

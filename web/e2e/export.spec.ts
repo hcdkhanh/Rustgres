@@ -1,21 +1,45 @@
 import { readFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
+import { button, cell, editor, exportPanel, expire, run, status, treeItem } from "./helpers";
 
-const status = (page: Page) => page.getByRole("status", { name: "Tab status" });
-
-async function run(page: Page, sql: string) {
-  await page.getByRole("textbox", { name: "SQL" }).fill(sql);
-  await page.keyboard.press("Control+Shift+Enter");
-  await expect(status(page)).toContainText(" ms");
-}
-
-async function save(page: Page, format: string) {
+/** What the browser saves when this is done. */
+async function saved(page: Page, act: () => Promise<unknown>) {
   const waiting = page.waitForEvent("download");
-  await page.getByRole("button", { name: `Export ${format}` }).click();
+  await act();
   const download = await waiting;
   return { name: download.suggestedFilename(), text: await readFile(await download.path(), "utf8") };
 }
+
+const save = (page: Page, format: string) => saved(page, () => button(page, `Export ${format}`).click());
+
+/** The files that the page has the browser save. */
+function watchFiles(page: Page) {
+  const files: string[] = [];
+  page.on("request", (request) => /exports\/[^/]+\/file$/.test(request.url()) && files.push(request.url()));
+  page.on("download", (download) => files.push(download.url()));
+  return files;
+}
+
+/** Holds back what the server says about an export, and returns what lets it go. */
+async function holdCheck(page: Page) {
+  let arrive = () => {};
+  const held = new Promise<void>((resolve) => (arrive = resolve));
+  let asked = () => {};
+  const waiting = new Promise<void>((resolve) => (asked = resolve));
+  await page.route("**/results/*/exports", async (route) => {
+    const response = await route.fetch();
+    asked();
+    await held;
+    // The page may have dropped the request.
+    await route.fulfill({ response }).catch(() => {});
+  });
+  return { arrive, waiting };
+}
+
+const MANY = "select g as n, 'row ' || g as label from generate_series(1, 3000) g";
+/** Sends some rows, then nothing for a long time. */
+const SLOW = "select g, case when g > 1500 then pg_sleep(20) end from generate_series(1, 3000) g";
 
 test("a large result is exported whole", async ({ workspace: page }) => {
   await run(page, "select g as id, 'row ' || g as label from generate_series(1, 200000) g");
@@ -45,11 +69,282 @@ test("an incomplete export asks first", async ({ workspace: page }) => {
 });
 
 test("a running export shows and can be cancelled", async ({ workspace: page }) => {
-  await run(page, "select g, case when g > 1500 then pg_sleep(20) end from generate_series(1, 3000) g");
+  await run(page, SLOW);
   await page.getByRole("button", { name: "Export CSV" }).click();
   await expect(status(page)).toContainText("Exporting");
   await page.waitForTimeout(300);
   await page.keyboard.press("Escape");
   await expect(status(page)).not.toContainText("Exporting");
   await expect(page.getByRole("alert")).toContainText("statement was cancelled");
+});
+
+test("a format is chosen and exported by keyboard, and offered first the next time", async ({ workspace: page }) => {
+  await run(page, "select 1 as id, 'a|b' as note, null as nothing");
+  const files: [keys: string, name: string, text: string][] = [
+    ["", "query1.csv", "id,note,nothing\r\n1,a|b,\r\n"],
+    ["ArrowRight", "query1.tsv", "id\tnote\tnothing\r\n1\ta|b\t\r\n"],
+    ["ArrowDown", "query1.json", ""],
+    ["ArrowRight", "query1.jsonl", '{"id":1,"note":"a|b","nothing":null}\n'],
+    ["ArrowRight", "query1.md", ""],
+  ];
+  for (const [key, name, text] of files) {
+    await button(page, "Export…").focus();
+    await page.keyboard.press("Enter");
+    // It starts with the format of the last time, which has the focus.
+    const panel = page.getByRole("dialog", { name: "Export query1" });
+    await expect(panel.getByRole("radio", { checked: true })).toBeFocused();
+    if (key) await page.keyboard.press(key);
+    const file = await saved(page, () => page.keyboard.press("Enter"));
+    expect(file.name).toBe(name);
+    if (text) expect(file.text).toBe(text);
+    await expect(panel).toHaveCount(0);
+  }
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("Escape closes the panel and gives the focus back", async ({ workspace: page }) => {
+  const files = watchFiles(page);
+  await run(page, "select 1 as a");
+  const panel = await exportPanel(page);
+  // Shortcuts do not act on the page behind it.
+  await page.keyboard.press("Alt+n");
+  await expect(page.getByRole("tab", { name: "query2" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  await expect(button(page, "Export…")).toBeFocused();
+  expect(files).toEqual([]);
+});
+
+test("a table is exported as a script that writes to it", async ({ workspace: page, backend }) => {
+  await backend.sql("create table orders(id int primary key generated always as identity, note text); insert into orders(note) values ('it''s'), (null)");
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "orders").click();
+  await cell(page, "it's").dblclick();
+  await page.getByLabel("Edit value").fill("not applied");
+  await page.keyboard.press("Enter");
+  const panel = await exportPanel(page);
+  await panel.getByRole("radio", { name: "INSERT" }).check();
+  await expect(panel.getByLabel("Schema")).toHaveValue("public");
+  await expect(panel.getByLabel("Table")).toHaveValue("orders");
+  await expect(panel).toContainText("The sequence of “id” is not moved");
+  await expect(panel).toContainText("1 change that you have not applied is not in the file");
+  const file = await saved(page, () => button(page, "Export").click());
+  expect(file.name).toBe("orders.sql");
+  expect(file.text).toContain(`INSERT INTO "public"."orders" ("id", "note") OVERRIDING SYSTEM VALUE VALUES\n(1, 'it''s'),\n(2, NULL);`);
+  await expect(button(page, "Review 1 change")).toBeVisible();
+});
+
+test("a script of a query needs the name of a table", async ({ workspace: page }) => {
+  const files = watchFiles(page);
+  await run(page, "select 1 as id");
+  const panel = await exportPanel(page);
+  await panel.getByRole("radio", { name: "COPY" }).check();
+  await page.keyboard.press("Enter");
+  await expect(panel.getByLabel("Schema")).toBeFocused();
+  await expect(panel.getByLabel("Schema")).toHaveAccessibleDescription("Enter the schema and the table that the script writes to.");
+  await page.keyboard.type("Shop");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByLabel("Table")).toBeFocused();
+  expect(files).toEqual([]);
+  await page.keyboard.type("Users");
+  const file = await saved(page, () => page.keyboard.press("Enter"));
+  expect(file.text).toContain('COPY "Shop"."Users" ("id") FROM stdin');
+});
+
+test("a script that another Postgres could misread is refused with a way out, and nothing is saved", async ({ workspace: page }) => {
+  const files = watchFiles(page);
+  await run(page, "select 12.5::numeric::money as price");
+  const panel = await exportPanel(page);
+  await panel.getByRole("radio", { name: "INSERT" }).check();
+  await expect(panel).toContainText("Use a query that casts it to ::numeric");
+  await panel.getByLabel("Schema").fill("public");
+  await panel.getByLabel("Table").fill("orders");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByRole("alert")).toContainText('The column "price" has money');
+  // The reason is said once, and the choices stay.
+  await expect(panel).not.toContainText("Use a query that casts it");
+  await expect(panel.getByLabel("Table")).toHaveValue("orders");
+  expect(files).toEqual([]);
+  await panel.getByRole("radio", { name: "CSV" }).check();
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+  expect((await saved(page, () => button(page, "Export").click())).text).toContain("12.50");
+});
+
+test("dates in another style are refused in a script, also when only the browser holds them", async ({ workspace: page }) => {
+  await run(page, "set datestyle to german; select date '2026-12-25' as day");
+  const panel = await exportPanel(page);
+  await panel.getByRole("radio", { name: "INSERT" }).check();
+  await expect(panel).toContainText("Run SET DateStyle = 'ISO'; in a query tab");
+  await panel.getByLabel("Schema").fill("public");
+  await panel.getByLabel("Table").fill("days");
+  await page.keyboard.press("Enter");
+  await expect(panel.getByRole("alert")).toContainText("Another Postgres could misread the dates");
+});
+
+test("formulas are made harmless only when that is chosen", async ({ workspace: page }) => {
+  await run(page, "select '=1+1' as a");
+  let panel = await exportPanel(page);
+  await panel.getByLabel("Make formulas harmless").check();
+  expect((await saved(page, () => page.keyboard.press("Enter"))).text).toBe("\"a\"\r\n\"'=1+1\"\r\n");
+  // It changes the data, so it has to be chosen each time.
+  panel = await exportPanel(page);
+  await expect(panel.getByLabel("Make formulas harmless")).not.toBeChecked();
+  expect((await saved(page, () => page.keyboard.press("Enter"))).text).toBe("a\r\n=1+1\r\n");
+  // It stays checked while another format is looked at, and is not sent with that.
+  panel = await exportPanel(page);
+  await panel.getByLabel("Make formulas harmless").check();
+  await panel.getByRole("radio", { name: "JSONL" }).check();
+  expect((await saved(page, () => page.keyboard.press("Enter"))).text).toBe('{"a":"=1+1"}\n');
+});
+
+test("a result that expired is read again, or its loaded rows are exported", async ({ workspace: page, backend }) => {
+  await run(page, MANY);
+  await expire(backend);
+  const files = watchFiles(page);
+  await button(page, "Export CSV").click();
+  const panel = page.getByRole("dialog", { name: "Export query1" });
+  await expect(panel).toContainText("This result is closed. Only its first 500 rows are still here.");
+  await expect(panel.getByRole("radio", { name: "CSV" })).toBeChecked();
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+  expect(files).toEqual([]);
+  const loaded = await saved(page, () => button(page, "Export the 500 loaded rows").click());
+  expect(loaded.text.split("\r\n")).toHaveLength(502);
+
+  await exportPanel(page);
+  const whole = await saved(page, () => button(page, "Read again and export").click());
+  expect(whole.text.split("\r\n")).toHaveLength(3002);
+  // The rows on screen are the new ones, so the next export needs no question.
+  expect((await save(page, "CSV")).text).toBe(whole.text);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("rows are not read again when that could change data", async ({ workspace: page, backend }) => {
+  await run(page, "create table t(a int); with new as (insert into t select generate_series(1, 2000) returning a) select a, repeat('x', 5000) as long from new");
+  await expire(backend);
+  const files = watchFiles(page);
+  const panel = await exportPanel(page);
+  await expect(panel).toContainText("would be cut off in the file");
+  await button(page, "Read again and export").click();
+  await expect(panel.getByRole("alert")).toBeVisible();
+  // It is said once, and not behind the panel as well.
+  await expect(page.getByRole("alert")).toHaveCount(1);
+  expect(files).toEqual([]);
+  expect(await backend.sql("select count(*) from t")).toEqual([["2000"]]);
+});
+
+test("a file that breaks off is reported with its name and the reason", async ({ workspace: page }) => {
+  await run(page, "select 1 / (2500 - g) as n from generate_series(1, 3000) g");
+  await button(page, "Export CSV").click();
+  await expect(page.getByRole("alert")).toContainText("query1.csv is incomplete: division by zero");
+  await expect(page.getByRole("alert")).toContainText("If the browser kept the file, delete it.");
+  await expect(status(page)).not.toContainText("Exporting");
+});
+
+test("Stop while the server checks an export saves nothing, however late the answer is", async ({ workspace: page }) => {
+  await run(page, MANY);
+  const files = watchFiles(page);
+  const { arrive, waiting } = await holdCheck(page);
+  await button(page, "Export CSV").click();
+  await waiting;
+  await expect(status(page)).toContainText("Exporting");
+  await page.keyboard.press("Escape");
+  await expect(status(page)).not.toContainText("Exporting");
+  arrive();
+  await page.waitForTimeout(300);
+  expect(files).toEqual([]);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("a tab that is closed while the server checks saves nothing", async ({ workspace: page }) => {
+  await run(page, MANY);
+  const files = watchFiles(page);
+  const { arrive, waiting } = await holdCheck(page);
+  await button(page, "Export CSV").click();
+  await waiting;
+  await page.keyboard.press("Alt+w");
+  await button(page, "Close tab").click();
+  await expect(cell(page, "row 1")).toHaveCount(0);
+  arrive();
+  await page.waitForTimeout(300);
+  expect(files).toEqual([]);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("a panel that was closed saves nothing, however late the answer is", async ({ workspace: page }) => {
+  await run(page, MANY);
+  const files = watchFiles(page);
+  const { arrive, waiting } = await holdCheck(page);
+  const panel = await exportPanel(page);
+  await page.keyboard.press("Enter");
+  await waiting;
+  await expect(panel.getByRole("status")).toHaveText("Asking the server…");
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  arrive();
+  await page.waitForTimeout(300);
+  expect(files).toEqual([]);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("closing the panel stops reading the rows again", async ({ workspace: page, backend }) => {
+  await run(page, "select g, case when g > 400 then pg_sleep(0.01) end from generate_series(1, 3000) g");
+  await expire(backend);
+  const files = watchFiles(page);
+  await button(page, "Export CSV").click();
+  await button(page, "Read again and export").click();
+  await expect(status(page)).toContainText("Running");
+  await page.keyboard.press("Escape");
+  await expect(status(page)).toContainText("Cancelled");
+  // The rows from before are still there.
+  await expect(cell(page, "1")).toBeVisible();
+  expect(files).toEqual([]);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+});
+
+test("a result that turns out to be closed does not disturb who went on", async ({ workspace: page, backend }) => {
+  await run(page, MANY);
+  await expire(backend);
+  const { arrive, waiting } = await holdCheck(page);
+  await button(page, "Export JSON").click();
+  await waiting;
+  await editor(page).press("Control+End");
+  await page.keyboard.type(" -- more");
+  arrive();
+  await expect(page.getByRole("alert")).toContainText("query1.json was not exported. This result is closed.");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.keyboard.type(" text");
+  await expect(editor(page)).toHaveText(`${MANY} -- more text`);
+});
+
+test("two tabs export at once, and both failures are told", async ({ workspace: page }) => {
+  const failing = "select g, case when g = 1600 then pg_sleep(2)::text when g = 1700 then (1 / (g - 1700))::text end from generate_series(1, 3000) g";
+  await run(page, failing);
+  await button(page, "Export CSV").click();
+  await expect(status(page)).toContainText("Exporting");
+  await page.keyboard.press("Alt+n");
+  await run(page, failing);
+  await button(page, "Export JSON").click();
+  await expect(status(page)).toContainText("Exporting");
+  await expect(page.getByRole("alert")).toContainText("query1.csv is incomplete: division by zero");
+  await expect(page.getByRole("alert")).toContainText("query2.json is incomplete: division by zero");
+  await expect(page.getByRole("alert")).toContainText("query1.csv is incomplete: division by zero");
+});
+
+test("a tab and a page that still export are not closed without a question", async ({ workspace: page }) => {
+  await run(page, SLOW);
+  await button(page, "Export CSV").click();
+  await expect(status(page)).toContainText("Exporting");
+  const leaving = page.waitForEvent("dialog");
+  void page.close({ runBeforeUnload: true });
+  const question = await leaving;
+  expect(question.type()).toBe("beforeunload");
+  await question.dismiss();
+
+  await page.keyboard.press("Alt+w");
+  await expect(page.getByRole("dialog")).toContainText("Its export is still going on.");
+  await button(page, "Cancel").click();
+  await expect(status(page)).toContainText("Exporting");
+  await page.keyboard.press("Alt+w");
+  await button(page, "Close tab").click();
+  await expect(page.getByRole("alert")).toContainText("query1.csv");
 });
