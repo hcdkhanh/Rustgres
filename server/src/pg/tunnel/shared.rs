@@ -99,10 +99,20 @@ mod tests {
         time::{Instant, sleep, timeout},
     };
 
-    /// Lets everybody in. Unless it answers, it never says what became of a channel.
+    /// Lets everybody in.
     struct Server {
-        answers: bool,
+        manner: Manner,
         asked: Vec<ChannelOpenHandle>,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Manner {
+        /// It never says what became of a channel.
+        Mute,
+        /// It opens every channel, and says nothing in it.
+        Quiet,
+        /// It says something in each channel now and then, and does not listen.
+        Talking,
     }
 
     impl server::Handler for Server {
@@ -114,7 +124,7 @@ mod tests {
 
         async fn channel_open_direct_tcpip(
             &mut self,
-            _: Channel<server::Msg>,
+            channel: Channel<server::Msg>,
             _: &str,
             _: u32,
             _: &str,
@@ -122,19 +132,26 @@ mod tests {
             reply: ChannelOpenHandle,
             _: &mut Session,
         ) -> Result<(), Error> {
-            if self.answers {
-                reply.accept().await;
-            } else {
-                self.asked.push(reply);
+            match self.manner {
+                Manner::Mute => self.asked.push(reply),
+                Manner::Quiet => reply.accept().await,
+                Manner::Talking => {
+                    reply.accept().await;
+                    tokio::spawn(async move {
+                        while channel.data(&b"x"[..]).await.is_ok() {
+                            sleep(Duration::from_secs(5)).await;
+                        }
+                    });
+                }
             }
             Ok(())
         }
     }
 
     /// A tunnel in memory. After the notice, nothing arrives any more on either side, but the
-    /// server learns when Rustgres closes the connection.
+    /// server learns when Rustgres closes the connection. What a talking server says still arrives.
     async fn tunnel(
-        answers: bool,
+        manner: Manner,
         silent: Arc<Notify>,
     ) -> (SshServer, Arc<Tunnel>, impl Future<Output = Result<(), Error>>) {
         let mut seed = [0; 32];
@@ -149,9 +166,26 @@ mod tests {
         };
         let mut config = server::Config::default();
         config.keys = vec![key];
+        config.inactivity_timeout = None;
         let (near, mut here) = io::duplex(64 * 1024);
         let (mut there, far) = io::duplex(64 * 1024);
         tokio::spawn(async move {
+            if manner == Manner::Talking {
+                let (mut from_near, mut to_near) = io::split(here);
+                let (mut from_far, mut to_far) = io::split(there);
+                let said = async {
+                    tokio::select! {
+                        _ = io::copy(&mut from_near, &mut to_far) => {}
+                        _ = silent.notified() => {}
+                    }
+                    io::copy(&mut from_near, &mut io::sink()).await
+                };
+                tokio::select! {
+                    _ = said => {}
+                    _ = io::copy(&mut from_far, &mut to_near) => {}
+                }
+                return;
+            }
             tokio::select! {
                 _ = io::copy_bidirectional(&mut here, &mut there) => {}
                 _ = silent.notified() => {}
@@ -161,7 +195,7 @@ mod tests {
                 sleep(Duration::from_millis(100)).await;
             }
         });
-        let handler = Server { answers, asked: Vec::new() };
+        let handler = Server { manner, asked: Vec::new() };
         let serving = server::run_stream(Arc::new(config), far, handler);
         let (serving, handle) = tokio::join!(serving, server.greet(near, KEY_KINDS.to_vec()));
         let Ok((handle, cut)) = handle else { panic!("the server was not accepted") };
@@ -176,7 +210,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_tunnel_without_answers_is_replaced_and_ends() {
-        let (server, tunnel, serving) = tunnel(false, Arc::default()).await;
+        let (server, tunnel, serving) = tunnel(Manner::Mute, Arc::default()).await;
         assert!(timeout(LOGIN_TIMEOUT, tunnel.stream("db", 5432)).await.is_err());
         let shared = SharedTunnel::new(server);
         lock(&shared.state).open = Arc::downgrade(&tunnel);
@@ -194,7 +228,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_unfinished_exchange_of_keys_does_not_keep_a_tunnel_open() {
         let silent = Arc::new(Notify::new());
-        let (_, tunnel, serving) = tunnel(true, silent.clone()).await;
+        let (_, tunnel, serving) = tunnel(Manner::Quiet, silent.clone()).await;
         silent.notify_one();
         tunnel.handle.rekey_soon().await.unwrap();
         sleep(Duration::from_secs(1)).await;
@@ -203,11 +237,41 @@ mod tests {
         assert!(timeout(Duration::from_secs(10), serving).await.is_ok(), "it is still open");
     }
 
+    /// The library takes a server for alive as long as anything arrives.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_talks_but_never_answers_is_cut() {
+        for is_in_use in [false, true] {
+            let silent = Arc::new(Notify::new());
+            let (_, tunnel, serving) = tunnel(Manner::Talking, silent.clone()).await;
+            let (mut from, mut to) = io::split(tunnel.stream("db", 5432).await.unwrap());
+            // Like `tokio-postgres`, which reads in the same task. The library does not wake one
+            // that only writes.
+            let user = tokio::spawn(async move {
+                let mut nowhere = io::sink();
+                tokio::select! {
+                    _ = io::copy(&mut from, &mut nowhere) => {}
+                    _ = to.write_all(&[0; 1 << 24]) => {}
+                }
+            });
+            // As long as the server answers, a channel that takes nothing does not matter.
+            sleep(Duration::from_secs(3600)).await;
+            assert!(tunnel.is_usable() && !user.is_finished());
+
+            silent.notify_one();
+            tunnel.handle.rekey_soon().await.unwrap();
+            let tunnel = Some(tunnel).filter(|_| is_in_use);
+            let ended = timeout(Duration::from_secs(300), serving).await;
+            assert!(ended.is_ok(), "it is still open, in use: {is_in_use}");
+            assert!(timeout(Duration::from_secs(1), user).await.is_ok());
+            assert!(tunnel.is_none_or(|tunnel| tunnel.is_closed()));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_quiet_tunnel_stays_and_a_silent_one_ends() {
         for is_writing in [false, true] {
             let silent = Arc::new(Notify::new());
-            let (_, tunnel, _serving) = tunnel(true, silent.clone()).await;
+            let (_, tunnel, _serving) = tunnel(Manner::Quiet, silent.clone()).await;
             let mut stream = tunnel.stream("db", 5432).await.unwrap();
             sleep(Duration::from_secs(600)).await;
             assert!(tunnel.is_usable(), "nobody used it, but the server is there");

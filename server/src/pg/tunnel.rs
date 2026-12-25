@@ -32,9 +32,8 @@ use std::{
 use tokio::{
     io::{self, AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpStream, lookup_host},
-    runtime,
     sync::{Semaphore, oneshot},
-    time::timeout,
+    time::{sleep, timeout},
 };
 use wire::{Cut, wire};
 
@@ -48,12 +47,15 @@ const GOODBYE: Duration = Duration::from_secs(5);
 const SILENCE: Duration = Duration::from_secs(15);
 /// How many signs of life may be missing.
 const MISSING: usize = 3;
+/// How often the server has to answer, even if it is not silent.
+const CHECK: Duration = Duration::from_secs(60);
 /// What a channel receives before its reader takes any of it. A tab that nobody reads costs about
 /// twice this much memory. More would make one tab faster on a slow line, and slower on a fast one.
 const WINDOW: u32 = 512 * 1024;
 /// How many channels may wait for the SSH server's answer at once.
 const OPENINGS: usize = 16;
-/// Longer than an SSH server tries to reach a database. Linux takes 130 seconds.
+/// Longer than an SSH server tries to reach a database, even if it does nothing else meanwhile. Linux
+/// takes 130 seconds.
 const NO_ANSWER: Duration = Duration::from_secs(180);
 
 /// Private keys that may be opened at once. Each can take all of the memory in `key.rs`.
@@ -222,9 +224,9 @@ impl client::Handler for KeyCheck {
 
 /// An open SSH connection. It closes when the last user is gone.
 pub struct Tunnel {
-    handle: Handle<KeyCheck>,
-    /// There until the tunnel is dropped.
-    cut: Option<Cut>,
+    handle: Arc<Handle<KeyCheck>>,
+    /// Tells `watch` when nobody uses the tunnel any more.
+    _in_use: oneshot::Sender<()>,
     /// For messages.
     address: String,
     openings: Arc<Semaphore>,
@@ -297,9 +299,11 @@ impl Tunnel {
             }
             _ => true,
         };
+        let (handle, (in_use, unused)) = (Arc::new(handle), oneshot::channel());
+        tokio::spawn(watch(handle.clone(), cut, unused));
         let tunnel = Tunnel {
             handle,
-            cut: Some(cut),
+            _in_use: in_use,
             address: server.address(),
             openings: Arc::new(Semaphore::new(OPENINGS)),
             is_deaf: AtomicBool::new(false),
@@ -379,17 +383,25 @@ impl Tunnel {
     }
 }
 
-impl Drop for Tunnel {
-    /// The library sends what is left and closes the connection. A server that never finishes an
-    /// exchange of keys could keep it from that.
-    fn drop(&mut self) {
-        // Without a runtime, the library's task has ended too.
-        if let (Some(mut cut), Ok(runtime)) = (self.cut.take(), runtime::Handle::try_current()) {
-            runtime.spawn(async move {
-                let _ = timeout(GOODBYE, cut.ended()).await;
-            });
+/// Closes the connection when the library cannot. A server that never finishes an exchange of keys
+/// gets nothing from us any more. But the library takes it for alive as long as anything arrives, and
+/// would wait for ever.
+async fn watch(handle: Arc<Handle<KeyCheck>>, mut cut: Cut, unused: oneshot::Receiver<()>) {
+    let silent = async move {
+        loop {
+            sleep(CHECK).await;
+            if timeout(NO_ANSWER, handle.send_ping()).await.is_err() {
+                break;
+            }
         }
+    };
+    tokio::select! {
+        _ = cut.ended() => return,
+        _ = silent => return,
+        _ = unused => {}
     }
+    // Without a handle, the library sends what is left and closes the connection.
+    let _ = timeout(GOODBYE, cut.ended()).await;
 }
 
 /// Opens a private key, which is slow on purpose for some.
