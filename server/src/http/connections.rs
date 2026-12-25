@@ -4,7 +4,7 @@ use crate::{
     error::ApiError,
     pg::connect::ConnConfig,
     secret::Secret,
-    store::{SavedConnection, SslMode},
+    store::{SavedConnection, Secrets, SslMode},
 };
 use axum::{
     Json,
@@ -70,7 +70,7 @@ impl Form {
         Ok(self)
     }
 
-    fn into_saved(self, id: String) -> (SavedConnection, Option<Secret>) {
+    fn into_saved(self, id: String) -> (SavedConnection, Secrets) {
         let settings = SavedConnection {
             id,
             name: self.name,
@@ -84,8 +84,9 @@ impl Form {
             color: self.color,
             default_schema: self.default_schema,
             has_password: false,
+            ssh: None,
         };
-        (settings, self.password)
+        (settings, Secrets { password: self.password, ..Secrets::default() })
     }
 }
 
@@ -150,6 +151,7 @@ fn env_settings(c: &ConnConfig) -> SavedConnection {
         color: None,
         default_schema: None,
         has_password: c.password.is_some(),
+        ssh: None,
     }
 }
 
@@ -178,9 +180,8 @@ pub async fn create(
     let id = format!("c{:016x}", u64::from_be_bytes(bytes));
     let form = form.check()?;
     app.with_store(move |store| {
-        let (settings, password) = form.into_saved(id);
-        let password = password.as_ref().map(|password| password.expose().as_str());
-        store.save_connection(&settings, password)?;
+        let (settings, secrets) = form.into_saved(id);
+        store.save_connection(&settings, &secrets)?;
         Ok(Json(store.connection(&settings.id)?.ok_or_else(unknown)?.settings))
     })
     .await

@@ -8,7 +8,7 @@ mod history;
 mod saved;
 mod upgrade;
 
-pub use connections::{SavedConnection, SslMode, Stored};
+pub use connections::{SavedConnection, SavedSsh, Secrets, SshLogin, SslMode, Stored};
 pub(crate) use crypto::Cipher;
 pub use history::{HistoryFilter, HistoryItem, HistoryStatus, NewHistory, QueryStatistics};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -22,7 +22,7 @@ use std::{
 
 #[derive(Debug)]
 pub enum StoreError {
-    /// The key does not match the one that encrypted a password.
+    /// The key does not match the one that encrypted a secret.
     WrongKey,
     Other(String),
 }
@@ -31,8 +31,8 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             StoreError::WrongKey => f.write_str(
-                "The saved password cannot be decrypted, because the encryption key has changed. \
-                 Restore the original key, or enter the password again.",
+                "The saved secrets cannot be decrypted, because the encryption key has changed. \
+                 Restore the original key, or enter them again.",
             ),
             StoreError::Other(message) => f.write_str(message),
         }

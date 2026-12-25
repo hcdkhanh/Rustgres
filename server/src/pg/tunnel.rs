@@ -1,5 +1,6 @@
 //! Reaches Postgres through an SSH server.
 
+pub mod host_key;
 pub mod key;
 mod shared;
 mod wire;

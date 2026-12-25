@@ -4,7 +4,7 @@ use axum::http::StatusCode;
 use common::app::{App, PASSWORD, Response};
 use rustgres::{
     secret::Secret,
-    store::{SavedConnection, SslMode, Store, StoreError},
+    store::{SavedConnection, Secrets, SslMode, Store, StoreError},
 };
 use serde_json::json;
 use std::{path::Path, time::Duration};
@@ -296,9 +296,11 @@ async fn device_cookies_and_saved_passwords_cannot_be_exchanged() {
         color: None,
         default_schema: None,
         has_password: false,
+        ssh: None,
     };
     let store = Store::open(dir.path(), None).unwrap();
-    store.save_connection(&connection, Some("secret")).unwrap();
+    let secrets = Secrets { password: Some("secret".into()), ..Secrets::default() };
+    store.save_connection(&connection, &secrets).unwrap();
     drop(store);
 
     let db = rusqlite::Connection::open(dir.path().join("rustgres.db")).unwrap();
