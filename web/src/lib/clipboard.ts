@@ -31,9 +31,8 @@ export async function write(text: string) {
   const give = (event: ClipboardEvent) => {
     // A text field would turn every line ending into LF.
     event.clipboardData!.setData("text/plain", text);
+    // Then the browser, and the SQL editor when it has the focus, leave that text there.
     event.preventDefault();
-    // Whatever has the focus would put its own text there.
-    event.stopPropagation();
     given = true;
   };
   // This tells the browser that there is something to copy, also when nothing is selected.
