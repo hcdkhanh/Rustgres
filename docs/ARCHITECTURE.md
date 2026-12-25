@@ -96,7 +96,12 @@ what Postgres said, as received.
   covers the workspace.
 - `lib/grid/` holds what the grid knows and does, without any markup.
   `Grid.svelte` draws only the visible cells.
-- `lib/export.ts` saves a result as a file.
+- `lib/export.ts` saves a result as a file. `prepare` has the server check an
+  export and returns what starts the download, so that whoever stops or closes the
+  panel meanwhile gets no file. The page then always asks how the export ended,
+  because the browser cannot tell a part of a file from the whole.
+  `ExportPanel.svelte` is downloaded when it is opened. `lib/export-notes.ts` says
+  beforehand what the server would refuse, but only the server decides.
 
 **The grid.** `GridState` puts its parts together: `Cells` reads values, stored or
 staged, `Columns` knows where each column stands, `Viewport` what is in view,

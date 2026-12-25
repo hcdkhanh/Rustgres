@@ -57,9 +57,9 @@ styles: Styles | undefined;
 
 ## Tasks
 
-- [ ] **1. The two requests** (`lib/export.ts`, `api.ts`, `result.svelte.ts`, `tab.svelte.ts`, `tabs.svelte.ts`; `lib/export.test.ts`). CSV and JSON use the new routes.
-- [ ] **2. What a file lacks** (`lib/export-notes.ts` and its test).
-- [ ] **3. The panel** (`ExportPanel.svelte`, `App.svelte`, `ResultActions.svelte`, `commands.ts`; `e2e/export.spec.ts`). Radio buttons for the format, so the arrow keys choose and Enter exports. `Results.svelte`, `TableView.svelte` and `menus.ts`, which other branches change, stay as they are.
-- [ ] **4. Accessibility** (`e2e/a11y.spec.ts`): the panel with a query, with a refused script, and with an expired result, in both themes.
-- [ ] **5. Documents:** `README.md`, `docs/ARCHITECTURE.md`.
+- [x] **1. The two requests** (`lib/export.ts`, `api.ts`, `result.svelte.ts`, `tab.svelte.ts`, `tabs.svelte.ts`; `lib/export.test.ts`). CSV and JSON use the new routes.
+- [x] **2. What a file lacks** (`lib/export-notes.ts` and its test).
+- [x] **3. The panel** (`ExportPanel.svelte`, `App.svelte`, `ResultActions.svelte`, `commands.ts`; `e2e/export.spec.ts`). Radio buttons for the format, so the arrow keys choose and Enter exports. `Results.svelte`, `TableView.svelte` and `menus.ts`, which other branches change, stay as they are.
+- [x] **4. Accessibility** (`e2e/a11y.spec.ts`): the panel with a query, with a refused script, and with an expired result, in both themes.
+- [x] **5. Documents:** `README.md`, `docs/ARCHITECTURE.md`.
 - [ ] **6. Checks:** `npm run check`, `npm test`, `npm run build`, the first load, then the browser tests against the server. Break each rule above on purpose, and see a test notice it.
