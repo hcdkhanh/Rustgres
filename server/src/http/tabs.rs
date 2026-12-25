@@ -9,7 +9,7 @@ use crate::{
         event::{Cell, ColumnInfo, End, Event, FailKind, Tx},
         export::{Encoder, Format},
         refine::Refinement,
-        session::{Exported, Options, Session},
+        session::{Exported, Options, RowCells, Session},
     },
     sql,
     store::{EditorTab, HistoryStatus, NewHistory, SaveTab, Store},
@@ -365,6 +365,22 @@ pub async fn cell(
     let session = session(&app, &id)?;
     let value = to_the_end(async move { session.cell(result, at.row, at.column).await }).await??;
     Ok(Json(json!({ "value": value })))
+}
+
+#[derive(Deserialize)]
+pub struct CellsAt {
+    cells: Vec<RowCells>,
+}
+
+/// Several values in full, for a copy.
+pub async fn cells(
+    State(app): State<AppState>,
+    Path((id, result)): Path<(String, u64)>,
+    Json(at): Json<CellsAt>,
+) -> Result<Json<Value>> {
+    let session = session(&app, &id)?;
+    let values = to_the_end(async move { session.cells(result, &at.cells).await }).await??;
+    Ok(Json(json!({ "values": values })))
 }
 
 #[derive(Deserialize)]
