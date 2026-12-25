@@ -131,6 +131,16 @@ test("a long value of a closed result is not copied in part", async ({ workspace
   await expect.poll(() => copied(page)).toBe("y");
 });
 
+test("rows that do not arrive are not copied as empty ones", async ({ workspace: page }) => {
+  await run(page, "select g as n from generate_series(1, 2000) g");
+  // Only the page in the middle, which nobody has looked at, comes without its rows.
+  await page.route(/\/rows\?offset=500$/, (route) => route.fulfill({ contentType: "application/x-ndjson", body: '{"type":"tx","state":"auto"}\n' }));
+  await selectAll(page, 2000);
+  await page.keyboard.press("Control+c");
+  await expect(alert(page)).toContainText("Nothing was copied, because some of the selected rows could not be loaded.");
+  expect(await copied(page)).toBe("before");
+});
+
 test("too much is not copied, and nothing is read for it", async ({ workspace: page }) => {
   let asked = 0;
   page.on("request", (request) => void (request.url().endsWith("/cells") && asked++));
