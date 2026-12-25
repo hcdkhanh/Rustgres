@@ -19,6 +19,12 @@ export interface Choice {
 const ASK_AGAIN = 1_000;
 const ASK_TIMES = 5;
 
+/** The most that the server takes back of rows that only the browser holds: `EXPORT_BODY_LIMIT` in `http/tabs.rs`. */
+const BODY_LIMIT = 64 * 1024 * 1024;
+const TOO_LARGE =
+  "These rows are too large to export this way. Only this page has them and must send them back, but Rustgres takes at most 64 MB, "
+  + "and a proxy in front of it often less. Read them with a single SELECT, which has no such limit, or with fewer columns.";
+
 const nameOf = (tab: Tab) => tab.object?.name ?? tab.title;
 const fileOf = (tab: Tab, format: Format) => `${nameOf(tab)}.${EXTENSIONS[format]}`;
 
@@ -70,7 +76,12 @@ export async function prepare(tab: Tab, result: Result, choice: Choice, signal?:
   }
   const { columns, styles } = result;
   const rows = result.held().map((row) => row.slice(0, columns.length));
-  const reply = await request("POST", "/export", { ...choice, name, columns, styles, rows }, { signal });
+  const body = { ...choice, name, columns, styles, rows };
+  // The server would hang up in the middle of a larger one, which looks as if it were gone.
+  if (new Blob([JSON.stringify(body)]).size > BODY_LIMIT) throw new Error(TOO_LARGE);
+  const reply = await request("POST", "/export", body, { signal }).catch((e) => {
+    throw e instanceof ApiFail && e.status === 413 ? new Error(TOO_LARGE) : e;
+  });
   const blob = await reply.blob().catch((e) => {
     throw signal?.aborted ? e : wordless(reply.status);
   });

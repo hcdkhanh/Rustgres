@@ -193,6 +193,19 @@ test("rows that only the browser holds go back with all that came with them", as
   expect(log).toEqual(["POST /api/export", "save blob:1"]);
 });
 
+test("rows that are too large to send back are told in plain words", async () => {
+  const { tab, result } = open([["1"]], "all", false);
+  const what = "POST /api/export";
+  // A proxy often takes less than Rustgres.
+  answers[what] = [proxy(413)];
+  await expect(prepare(tab, result, { format: "csv" })).rejects.toThrow(/too large to export this way[^]*single SELECT/);
+  expect(log).toEqual([what]);
+  // Two bytes in UTF-8 for each character.
+  result.draw(Array.from({ length: 40 }, () => ["é".repeat(1024 * 1024)]));
+  await expect(prepare(tab, result, { format: "csv" })).rejects.toThrow("too large to export this way");
+  expect(log).toEqual([what]);
+});
+
 test("what the browser lacks is said, and whether reading again can help", () => {
   const of = (end: End, rows?: Cell[][], expired = false) => {
     const { result } = open(rows, end, false);
