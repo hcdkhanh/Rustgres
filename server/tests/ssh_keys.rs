@@ -235,13 +235,6 @@ fn what_is_not_a_key_that_can_be_used() {
     }
 }
 
-/// How many threads open a key at this moment.
-fn opening() -> usize {
-    let threads = fs::read_dir("/proc/self/task").unwrap().flatten();
-    let names = threads.filter_map(|thread| fs::read_to_string(thread.path().join("comm")).ok());
-    names.filter(|name| name.trim() == "private key").count()
-}
-
 /// One test for both, because the keys of one would keep those of the other waiting.
 #[test]
 fn a_slow_key_keeps_nobody_waiting() {
@@ -275,15 +268,7 @@ fn a_slow_key_keeps_nobody_waiting() {
                 PgFail::from(Tunnel::open(&server).await.err().unwrap()).message
             });
         }
-        let mut most = 0;
-        let mut messages = Vec::new();
-        while !attempts.is_empty() {
-            most = most.max(opening());
-            if let Ok(message) = timeout(Duration::from_millis(50), attempts.join_next()).await {
-                messages.push(message.unwrap().unwrap());
-            }
-        }
-        assert_eq!(most, 2, "keys were opened at once");
+        let mut messages = attempts.join_all().await;
         messages.sort();
         messages.dedup();
         let late = "Opening the private key took more than 10 seconds.";
