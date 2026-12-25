@@ -414,15 +414,29 @@ test("INSERT is for tables, and says why it cannot be written", async ({ workspa
   await expect.poll(() => copied(page)).toMatch(/^day\r?\n01\/02\/2026\r?\n$/);
 });
 
-test("INSERT does not hold dates that another session could misread", async ({ workspace: page, backend }) => {
-  await backend.sql(`create table days(id int primary key, day date); insert into days values (1, '2026-02-01');
-    alter database "${backend.database}" set datestyle = 'SQL, DMY'`);
+for (const [setting, value, shown, said] of [
+  ["datestyle", "'SQL, DMY'", "01/02/2026", "SET DateStyle = 'ISO';"],
+  ["extra_float_digits", "0", "0.3", "SET extra_float_digits = 1;"],
+] as const) {
+  test(`INSERT does not hold what another session could misread, because of ${setting}`, async ({ workspace: page, backend }) => {
+    await backend.sql(`create table days(id int primary key, day date, ratio float8); insert into days values (1, '2026-02-01', 0.1::float8 + 0.2);
+      alter database "${backend.database}" set ${setting} = ${value}`);
+    await button(page, "Refresh all schemas").click();
+    await treeItem(page, "days").click();
+    await cell(page, shown).click();
+    await command(page, "copy as insert");
+    await expect(alert(page)).toContainText(said);
+    expect(await copied(page)).not.toContain("INSERT");
+  });
+}
+
+test("INSERT needs rows", async ({ workspace: page, backend }) => {
+  await backend.sql("create table none(id int primary key)");
   await button(page, "Refresh all schemas").click();
-  await treeItem(page, "days").click();
-  await cell(page, "01/02/2026").click();
+  await treeItem(page, "none").click();
+  await grid(page).focus();
   await command(page, "copy as insert");
-  await expect(alert(page)).toContainText("SET DateStyle = 'ISO';");
-  expect(await copied(page)).not.toContain("INSERT");
+  await expect(alert(page)).toContainText("There are no rows to copy.");
 });
 
 test("the newest copy counts, also one that the browser makes itself", async ({ workspace: page }) => {
