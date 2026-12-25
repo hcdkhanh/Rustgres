@@ -14,15 +14,28 @@ export interface PgFail {
   position: number | null;
 }
 
+/** The page looks at some of this. All of it goes back to the server with the rows of a copy or a file. */
 export interface Column {
   name: string;
   typeName: string;
+  /** What gives it a value in a new row that has none. Known only in a table tab, as is `dates`. */
+  fill?: "generated" | "identity" | "sequence";
+  /** Why another session could misread its values. */
+  depends?: string;
+  /** Whether it holds dates or times. */
+  dates?: boolean;
+}
+
+/** How the tab wrote dates and intervals, when that is not the usual way. It goes back to the server too. */
+export interface Styles {
+  date?: string;
+  interval?: string;
 }
 
 export type StreamEvent =
   | { type: "table"; editable: boolean; reason: string | null; meta: TableMeta }
   | { type: "statement"; index: number; start: number; end: number; sql: string; ddl: boolean }
-  | { type: "columns"; index: number; resultId?: number; limit?: number; columns: Column[] }
+  | { type: "columns"; index: number; resultId?: number; limit?: number; columns: Column[]; styles?: Styles }
   | { type: "done"; index: number; rows: number; ms: number; end: End; open: boolean }
   | { type: "notice"; severity: string; message: string }
   | { type: "failed"; index: number; error: PgFail; ms: number }

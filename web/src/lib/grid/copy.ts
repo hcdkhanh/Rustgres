@@ -1,6 +1,7 @@
 import { api, request, type Cell, type Column } from "../api";
 import type { Shown } from "./cells.svelte";
 import { copyLater } from "./clipboard";
+import { isPlainDate } from "./dates";
 import { range } from "./scroll";
 import type { GridState } from "./state.svelte";
 import { sizeInCopy, toTsv } from "./text";
@@ -10,7 +11,7 @@ const MOST_ROWS = 10_000;
 const MOST_LONG = 500;
 const MOST_BYTES = 10 * 1024 * 1024;
 
-export type CopyFormat = "csv" | "json";
+export type CopyFormat = "csv" | "json" | "insert";
 
 interface How {
   /** Tab-separated when it is not given. */
@@ -33,7 +34,7 @@ async function collect({ of, cells, selection }: GridState, { as, rows: whole, h
   const { result, table } = of;
   if (!cells.total) {
     if (result.end === undefined) throw new Error("Nothing was copied, because no rows are here yet.");
-    if (!as) throw new Error("There are no rows to copy.");
+    if (!as || as === "insert") throw new Error("There are no rows to copy.");
     return encode(as, result.columns, [], signal);
   }
   const { top, bottom } = selection.range;
@@ -43,9 +44,16 @@ async function collect({ of, cells, selection }: GridState, { as, rows: whole, h
   const changes = table?.changes;
   await cells.load(top, bottom, "Nothing was copied");
   signal.throwIfAborted();
-  const places = range(left, right + 1);
+  // More rows can be added while long values are read.
+  const { lead } = cells;
+  // Postgres takes no value for these from an `INSERT`, or only when it insists.
+  const filled = (column: number) => /generated|identity/.test(result.columns[column]!.fill ?? "");
+  const places = range(left, right + 1).filter((column) => as !== "insert" || !filled(column));
+  if (!places.length) throw new Error("Nothing was copied, because Postgres itself fills all of the selected columns.");
   const columns = places.map((column) => result.columns[column]!);
-  const names = columns.map(({ name }) => (as === "json" ? name : undefined));
+  const names = columns.map(({ name }) => (as === "json" ? name : as && as !== "csv" ? "" : undefined));
+  /** Of the copied cells, counted from 0. */
+  const staged = (row: number, column: number) => table?.value(result, top + row, places[column]!, changes);
   let size = 0;
   const shown = range(top, bottom + 1).map((row) => {
     const values = places.map((column) => cells.current(row, column, changes));
@@ -53,7 +61,15 @@ async function collect({ of, cells, selection }: GridState, { as, rows: whole, h
     if (size > MOST_BYTES) throw new Error("Copy up to 10 MB at a time, or export the result.");
     return values;
   });
-  const rows = await inFull(of, shown, top - cells.lead, left, signal);
+  if (as === "insert") checkDates(columns, shown, staged);
+  const rows = await inFull(of, shown, top - lead, places, signal);
+  if (as === "insert") {
+    // A cell of a new row that has no value yet is not NULL.
+    const open = (row: number, column: number) => top + row < lead && staged(row, column) === undefined;
+    const given = rows.map((row, i) => row.map((value, j) => (open(i, j) ? { default: true } : value)));
+    const { schema, name } = table!.object;
+    return encode(as, columns, given, signal, { table: { schema, name }, styles: result.styles, bare: true });
+  }
   if (as) return encode(as, columns, rows, signal);
   // A single value mostly goes to other programs, which want it without quotes.
   if (rows.length === 1 && columns.length === 1 && !headers) return rows[0]![0] ?? "";
@@ -61,16 +77,29 @@ async function collect({ of, cells, selection }: GridState, { as, rows: whole, h
 }
 
 /** The text of a file with these rows. */
-async function encode(format: CopyFormat, columns: Column[], rows: (string | null)[][], signal: AbortSignal) {
-  const reply = await request("POST", "/export", { format, name: "copy", columns, rows }, { signal });
+async function encode(format: CopyFormat, columns: Column[], rows: unknown[][], signal: AbortSignal, more = {}) {
+  const reply = await request("POST", "/export", { format, name: "copy", columns, rows, ...more }, { signal });
   return reply.text();
 }
 
-/** Reads the values that are here only in part. `top` and `left` are the place of the first cell in the result. */
-async function inFull({ tab, result }: Shown, rows: Cell[][], top: number, left: number, signal: AbortSignal): Promise<(string | null)[][]> {
+/** Refuses dates that a user has typed in a way that could mean another day where they are pasted. */
+function checkDates(columns: Column[], rows: Cell[][], staged: (row: number, column: number) => string | null | undefined) {
+  columns.forEach(({ name, typeName, dates }, column) => {
+    if (!dates) return;
+    for (const row of rows.keys()) {
+      const text = staged(row, column);
+      if (text == null || isPlainDate(text, typeName)) continue;
+      const short = text.length > 40 ? `${text.slice(0, 40)}…` : text;
+      throw new Error(`Nothing was copied, because "${short}" in the column "${name}" could mean something else in another session. Apply the change first.`);
+    }
+  });
+}
+
+/** Reads the values that are here only in part. `top` is the first row in the result, and `places` are the columns there. */
+async function inFull({ tab, result }: Shown, rows: Cell[][], top: number, places: number[], signal: AbortSignal): Promise<(string | null)[][]> {
   const isLong = (cell: Cell) => cell !== null && typeof cell === "object";
   const wanted = rows
-    .map((row, i) => ({ row: top + i, columns: row.flatMap((cell, column) => (isLong(cell) ? [left + column] : [])) }))
+    .map((row, i) => ({ row: top + i, columns: row.flatMap((cell, column) => (isLong(cell) ? [places[column]!] : [])) }))
     .filter(({ columns }) => columns.length);
   if (wanted.length) {
     const count = wanted.reduce((sum, { columns }) => sum + columns.length, 0);
@@ -80,7 +109,7 @@ async function inFull({ tab, result }: Shown, rows: Cell[][], top: number, left:
     }
     const path = `/tabs/${tab.id}/results/${result.resultId}/cells`;
     const { values } = await api<{ values: (string | null)[][] }>("POST", path, { cells: wanted }, { signal });
-    wanted.forEach(({ row, columns }, i) => columns.forEach((column, j) => (rows[row - top]![column - left] = values[i]![j]!)));
+    wanted.forEach(({ row, columns }, i) => columns.forEach((column, j) => (rows[row - top]![places.indexOf(column)] = values[i]![j]!)));
   }
   return rows as (string | null)[][];
 }

@@ -22,6 +22,8 @@ export type RowState = "added" | "changed" | "removed" | undefined;
 /** Kinds of objects that have rows. */
 const ROWS = ["table", "foreign table", "view", "materialized view"];
 export const hasRows = (object: CatalogObject) => ROWS.includes(object.kind);
+/** Whether an `INSERT` can name it. */
+export const takesRows = (object: CatalogObject) => object.kind === "table" || object.kind === "foreign table";
 
 /** The rows of one table, with changes that are not yet written. */
 export class Table {

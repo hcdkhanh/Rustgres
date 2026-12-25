@@ -1,4 +1,4 @@
-import { api, ApiFail, errorText, readEvents, request, type Cell, type Column, type End } from "./api";
+import { api, ApiFail, errorText, readEvents, request, type Cell, type Column, type End, type Styles } from "./api";
 import { app } from "./app.svelte";
 import type { CopyFormat } from "./grid/copy";
 import { PAGE, PageCache } from "./grid/pages";
@@ -52,6 +52,7 @@ export class Result {
   expired = $state(false);
   /** Whether Postgres still holds the result. */
   private open = $state(false);
+  styles?: Styles;
   /** How many rows are known to exist. */
   known = $state(0);
   /** Changes when rows arrive. */

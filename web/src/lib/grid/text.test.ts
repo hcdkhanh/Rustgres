@@ -40,6 +40,7 @@ test("the size of a copy counts what stands between the values", () => {
   expect(sizeInCopy("abc")).toBe("abc,".length);
   expect(sizeInCopy(null)).toBe(",".length);
   expect(sizeInCopy({ short: "a", bytes: 9000 })).toBe(9001);
+  expect(sizeInCopy("12", "")).toBe("'12', ".length);
   expect(sizeInCopy("12", "name")).toBe('"name":12,'.length);
   expect(sizeInCopy(null, "name")).toBe('"name":null,'.length);
 });

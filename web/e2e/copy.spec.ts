@@ -320,6 +320,111 @@ test("CSV and JSON have the selected cells, staged values and new rows", async (
   await expect(grid(page)).toBeFocused();
 });
 
+const ALL = `create table kinds(id int generated always as identity primary key, s serial, n numeric, twice numeric generated always as (n * 2) stored,
+    word text default 'by default', "Odd "" name" text, day date, days date[], body text, sure bool);
+  insert into kinds(n, word, "Odd "" name", day, days, body, sure) values
+    (1.50, null, E'it''s\\n\\\\.\\n:x; --', '0044-03-15 BC', '{2026-01-02,null}', repeat('é', ${LONG}) || '''', true),
+    ('NaN', '', '', null, null, 'short', null)`;
+
+test("INSERT writes the same rows again", async ({ workspace: page, backend }) => {
+  await backend.sql(ALL);
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "kinds").click();
+  await expect(cell(page, "short")).toBeVisible();
+  const at = (row: number, column: number) => page.locator(`[role=row][aria-rowindex="${row + 1}"] [aria-colindex="${column + 1}"]`);
+  // A date as Postgres writes it, a number that Postgres has not seen, and a new row with only one value.
+  for (const [column, text] of [[7, "2026-12-31"], [3, "007"]] as const) {
+    await at(2, column).click();
+    await page.keyboard.type(text);
+    await page.keyboard.press("Enter");
+  }
+  await button(page, "Add row").click();
+  await at(1, 6).click();
+  await page.keyboard.type("new; 'one'");
+  await page.keyboard.press("Enter");
+  await selectAll(page, 3);
+  await page.keyboard.press("Shift+F10");
+  await expect(menuItem(page, "Copy cells")).toBeFocused();
+  for (let i = 0; i < 5; i++) await page.keyboard.press("ArrowDown");
+  await expect(menuItem(page, "Copy as INSERT")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => copied(page)).toMatch(/;\n$/);
+  const sql = await copied(page);
+  // No statement gets much longer than a megabyte, so the long value is in one of its own.
+  const start = 'INSERT INTO "public"."kinds" ("s", "n", "word", "Odd "" name", "day", "days", "body", "sure") VALUES';
+  const lines = sql.split("\n");
+  expect([lines[0], lines[2], lines[4], lines[6]]).toEqual([start, start, start, ""]);
+  expect(lines[1]).toBe("(DEFAULT, DEFAULT, DEFAULT, 'new; ''one''', DEFAULT, DEFAULT, DEFAULT, DEFAULT);");
+  expect(lines[3]).toContain("(1, 1.50, NULL, E'it''s\\n\\\\.\\n:x; --', '0044-03-15 BC', '{2026-01-02,NULL}', 'ééé");
+  expect(lines[3]!.endsWith("é''', true);")).toBe(true);
+  expect(lines[5]).toBe("(2, '007', '', '', '2026-12-31', NULL, 'short', NULL);");
+  expect(lines).toHaveLength(7);
+  await expect(grid(page)).toBeFocused();
+
+  await backend.sql("truncate kinds");
+  await page.keyboard.press("Alt+n");
+  await editor(page).fill(sql);
+  await page.keyboard.press("Control+Shift+Enter");
+  await expect(status(page)).toContainText(/\d m?s ·/);
+  await run(page, `select string_agg(concat_ws('|', n, twice, word, "Odd "" name", day, days, length(body), sure), ' / ' order by id) as same from kinds`);
+  await expect(cells(page).first()).toHaveText(new RegExp(`^by default\\|new; 'one' / 1\\.50\\|3\\.00\\|it's[^/]*0044-03-15 BC\\|\\{2026-01-02,NULL\\}\\|${LONG + 1}\\|t / 7\\|14\\|\\|\\|2026-12-31\\|5$`));
+});
+
+test("INSERT is for tables, and says why it cannot be written", async ({ workspace: page, backend }) => {
+  await backend.sql(`${ALL}; create view seen as select 1 as a; create table plain(a int, "a day" date); insert into plain values (1, '2026-01-02')`);
+  await button(page, "Refresh all schemas").click();
+  const entry = async () => {
+    await cells(page).first().click({ button: "right" });
+    await expect(menuItem(page, "Copy as JSON")).toBeVisible();
+    const count = await menuItem(page, "Copy as INSERT").count();
+    await page.keyboard.press("Escape");
+    return count;
+  };
+  await run(page, "select 1 as a");
+  await expect(cell(page, "1")).toBeVisible();
+  expect(await entry()).toBe(0);
+  await treeItem(page, "Views").click();
+  await treeItem(page, "seen").click();
+  await expect(cell(page, "1")).toBeVisible();
+  expect(await entry()).toBe(0);
+
+  // Its rows cannot be edited, for want of a key.
+  await treeItem(page, "plain").click();
+  await expect(cell(page, "2026-01-02")).toBeVisible();
+  expect(await entry()).toBe(1);
+  await selectAll(page, 1);
+  await command(page, "copy as insert");
+  await expect.poll(() => copied(page)).toBe(`INSERT INTO "public"."plain" ("a", "a day") VALUES\n(1, '2026-01-02');\n`);
+
+  await treeItem(page, "kinds").click();
+  await expect(cell(page, "short")).toBeVisible();
+  await cells(page).first().click();
+  await command(page, "copy as insert");
+  await expect(alert(page)).toContainText("Nothing was copied, because Postgres itself fills all of the selected columns.");
+  await button(page, "Dismiss").click();
+  await cell(page, "0044-03-15 BC").click();
+  await page.keyboard.type("01/02/2026");
+  await page.keyboard.press("Enter");
+  await cell(page, "01/02/2026").click();
+  await command(page, "copy as insert");
+  await expect(alert(page)).toContainText('Nothing was copied, because "01/02/2026" in the column "day" could mean something else in another session. Apply the change first.');
+  expect(await copied(page)).toMatch(/^INSERT INTO "public"."plain"/);
+  // The other formats take what is on screen.
+  await command(page, "copy as csv");
+  await expect.poll(() => copied(page)).toMatch(/^day\r?\n01\/02\/2026\r?\n$/);
+});
+
+test("INSERT does not hold dates that another session could misread", async ({ workspace: page, backend }) => {
+  await backend.sql(`create table days(id int primary key, day date); insert into days values (1, '2026-02-01');
+    alter database "${backend.database}" set datestyle = 'SQL, DMY'`);
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "days").click();
+  await cell(page, "01/02/2026").click();
+  await command(page, "copy as insert");
+  await expect(alert(page)).toContainText("SET DateStyle = 'ISO';");
+  expect(await copied(page)).not.toContain("INSERT");
+});
+
 test("the newest copy counts, also one that the browser makes itself", async ({ workspace: page }) => {
   await run(page, `select 'short' as a, repeat('x', ${LONG}) as body from generate_series(1, 2) g`);
   for (const newer of ["cell", "text"]) {

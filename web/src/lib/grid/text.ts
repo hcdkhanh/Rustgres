@@ -27,11 +27,11 @@ export const mixedLineEndings = (value: string | null) =>
 
 /**
  * How much a cell adds to a copy, with what separates it from the next. `name` is that of its column when
- * every row repeats it. Counting characters is enough to bound the memory.
+ * every row repeats it, or empty when only NULL is a word. Counting characters is enough to bound the memory.
  */
 export function sizeInCopy(cell: Cell, name?: string): number {
   const size = cell === null ? 0 : typeof cell === "string" ? cell.length : cell.bytes;
-  // There, NULL is a word, and the name has two quotes and a colon.
+  // The name has two quotes and a colon. In an `INSERT`, two quotes and a space take their place.
   return size + 1 + (name === undefined ? 0 : name.length + 3 + (cell === null ? 4 : 0));
 }
 
