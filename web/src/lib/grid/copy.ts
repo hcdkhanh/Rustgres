@@ -3,7 +3,7 @@ import type { Shown } from "./cells.svelte";
 import { copyLater } from "./clipboard";
 import { range } from "./scroll";
 import type { GridState } from "./state.svelte";
-import { toTsv } from "./text";
+import { sizeInCopy, toTsv } from "./text";
 
 const MOST_ROWS = 10_000;
 /** What the server reads in full at a time. */
@@ -40,7 +40,14 @@ async function collect({ of, cells, selection }: GridState, { as, rows: whole, h
   signal.throwIfAborted();
   const places = range(left, right + 1);
   const columns = places.map((column) => of.result.columns[column]!);
-  const shown = range(top, bottom + 1).map((row) => places.map((column) => cells.current(row, column, changes)));
+  const names = columns.map(({ name }) => (as === "json" ? name : undefined));
+  let size = 0;
+  const shown = range(top, bottom + 1).map((row) => {
+    const values = places.map((column) => cells.current(row, column, changes));
+    values.forEach((cell, i) => (size += sizeInCopy(cell, names[i])));
+    if (size > MOST_BYTES) throw new Error("Copy up to 10 MB at a time, or export the result.");
+    return values;
+  });
   const rows = await inFull(of, shown, top - cells.lead, left, signal);
   if (as) {
     const reply = await request("POST", "/export", { format: as, name: "copy", columns, rows }, { signal });
@@ -55,12 +62,6 @@ async function collect({ of, cells, selection }: GridState, { as, rows: whole, h
 /** Reads the values that are here only in part. `top` and `left` are the place of the first cell in the result. */
 async function inFull({ tab, result }: Shown, rows: Cell[][], top: number, left: number, signal: AbortSignal): Promise<(string | null)[][]> {
   const isLong = (cell: Cell) => cell !== null && typeof cell === "object";
-  let bytes = 0;
-  for (const cell of rows.flat()) {
-    // Counting characters is enough to bound the memory.
-    if (cell !== null) bytes += typeof cell === "string" ? cell.length : cell.bytes;
-  }
-  if (bytes > MOST_BYTES) throw new Error("Copy up to 10 MB at a time, or export the result.");
   const wanted = rows
     .map((row, i) => ({ row: top + i, columns: row.flatMap((cell, column) => (isLong(cell) ? [left + column] : [])) }))
     .filter(({ columns }) => columns.length);

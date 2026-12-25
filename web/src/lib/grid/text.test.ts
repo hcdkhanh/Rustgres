@@ -1,5 +1,5 @@
 import { expect, test } from "vitest";
-import { displayText, toTsv } from "./text";
+import { displayText, sizeInCopy, toTsv } from "./text";
 
 const plain = { nullText: "NULL", booleans: "postgres" as const, groupDigits: false };
 const nice = { nullText: "∅", booleans: "words" as const, groupDigits: true };
@@ -34,4 +34,12 @@ test("a last line that is empty is not taken for the end of the one before", () 
   expect(toTsv([[null], [null]])).toBe("\n\n");
   expect(toTsv([["a"], [""]])).toBe('a\n""');
   expect(toTsv([["a", null], [null, null]])).toBe("a\t\n\t");
+});
+
+test("the size of a copy counts what stands between the values", () => {
+  expect(sizeInCopy("abc")).toBe("abc,".length);
+  expect(sizeInCopy(null)).toBe(",".length);
+  expect(sizeInCopy({ short: "a", bytes: 9000 })).toBe(9001);
+  expect(sizeInCopy("12", "name")).toBe('"name":12,'.length);
+  expect(sizeInCopy(null, "name")).toBe('"name":null,'.length);
 });

@@ -232,6 +232,26 @@ test("too much is not copied, and nothing is read for it", async ({ workspace: p
   expect(asked).toBe(1);
 });
 
+test("the names that JSON repeats count too, and short values as much as long ones", async ({ workspace: page }) => {
+  let asked = 0;
+  page.on("request", (request) => void (/\/(cells|export)$/.test(request.url()) && asked++));
+  const names = Array.from({ length: 200 }, (_, i) => `null as ${"n".repeat(55)}_${i}`);
+  await run(page, `select ${names.join()} from generate_series(1, 1000)`);
+  await selectAll(page, 1000);
+  await command(page, "copy as json");
+  await expect(alert(page)).toContainText("Copy up to 10 MB at a time, or export the result.");
+  expect(asked).toBe(0);
+  await command(page, "copy as csv");
+  await expect.poll(async () => (await copied(page)).split("\n").length).toBe(1002);
+
+  await run(page, "select repeat('x', 4000) as a, repeat('y', 4000) as b from generate_series(1, 1400) g");
+  await selectAll(page, 1400);
+  asked = 0;
+  await page.keyboard.press("Control+c");
+  await expect(alert(page)).toContainText("Copy up to 10 MB at a time, or export the result.");
+  expect(asked).toBe(0);
+});
+
 test("CSV and JSON are the text of the exported file", async ({ workspace: page }) => {
   const odd = `'say "hi", ' || chr(9) || chr(10) || 'é'`;
   await run(page, `select g as n, ${odd} as a, repeat('é', 6000) || g as a, null::int as nothing, '' as empty, g = 1 as yes, 'NaN'::float8 as f, '{"k": [1.0]}'::jsonb as j

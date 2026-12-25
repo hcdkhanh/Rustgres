@@ -26,6 +26,16 @@ export const mixedLineEndings = (value: string | null) =>
   !!value?.includes("\r") && /\r|\n/.test(value.replaceAll("\r\n", ""));
 
 /**
+ * How much a cell adds to a copy, with what separates it from the next. `name` is that of its column when
+ * every row repeats it. Counting characters is enough to bound the memory.
+ */
+export function sizeInCopy(cell: Cell, name?: string): number {
+  const size = cell === null ? 0 : typeof cell === "string" ? cell.length : cell.bytes;
+  // There, NULL is a word, and the name has two quotes and a colon.
+  return size + 1 + (name === undefined ? 0 : name.length + 3 + (cell === null ? 4 : 0));
+}
+
+/**
  * Tab-separated text, as spreadsheets read it. NULL is an empty field, and an empty text is `""`, as
  * in exported files.
  */
