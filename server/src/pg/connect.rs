@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{self, AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream},
     sync::mpsc,
 };
 use tokio_postgres::{
@@ -28,6 +28,8 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Notices beyond this many unread ones are dropped, so a noisy loop cannot use up memory.
 const NOTICE_LIMIT: usize = 1000;
+/// Enough for a TLS handshake. More would only wait a moment.
+const PIPE: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnConfig {
@@ -67,6 +69,10 @@ impl Canceller {
     /// Asks Postgres to stop the running statement. That may come too late, and Postgres does not
     /// say whether it did. Fails when the server does not answer in time, because the caller may
     /// hold a tab meanwhile.
+    ///
+    /// Through a tunnel, Postgres has acted on the request when this returns, so it cannot stop
+    /// what runs next. Without one it may still be on its way: the library drops the connection as
+    /// soon as it has written to it, and keeps to itself which address it was.
     pub async fn cancel(&self) -> Result<(), PgFail> {
         let address = address(&self.host, self.port);
         let Some(tunnel) = &self.tunnel else {
@@ -76,10 +82,31 @@ impl Canceller {
         let Some(tunnel) = tunnel.upgrade() else { return Ok(()) };
         let work = async {
             let stream = tunnel.stream(&self.host, self.port).await?;
-            let tls = connector(&self.tls, &self.host);
-            Ok::<_, PgFail>(self.token.cancel_query_raw(stream, tls).await?)
+            Ok::<_, PgFail>(self.ask(stream).await?)
         };
         in_time(&address, work).await.map_err(|fail| tunnel.explain(fail))
+    }
+
+    /// Sends the request, and waits until Postgres closes the connection. It does that after it has
+    /// passed the request on.
+    async fn ask(&self, stream: TunnelStream) -> Result<(), tokio_postgres::Error> {
+        // The library gets one end of a pipe, because it would close the stream too early.
+        let (near, far) = io::duplex(PIPE);
+        let (mut from_library, mut to_library) = io::split(far);
+        let (mut from_postgres, mut to_postgres) = io::split(stream);
+        let there = async {
+            let _ = io::copy(&mut from_library, &mut to_postgres).await;
+            let _ = to_postgres.shutdown().await;
+        };
+        let back = async {
+            let _ = io::copy(&mut from_postgres, &mut to_library).await;
+            let _ = to_library.shutdown().await;
+            // The library has gone if this has not ended yet. With TLS, more can follow.
+            let _ = io::copy(&mut from_postgres, &mut io::sink()).await;
+        };
+        let request =
+            self.token.cancel_query_raw(near, connector::<DuplexStream>(&self.tls, &self.host));
+        tokio::join!(request, there, back).0
     }
 }
 
@@ -88,12 +115,12 @@ fn address(host: &str, port: u16) -> String {
 }
 
 /// Prepares TLS for a stream that is already there. A certificate has to name `host`.
-fn connector(
+fn connector<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     tls: &MakeRustlsConnect,
     host: &str,
-) -> <MakeRustlsConnect as MakeTlsConnect<TunnelStream>>::TlsConnect {
+) -> <MakeRustlsConnect as MakeTlsConnect<S>>::TlsConnect {
     // Making it cannot fail.
-    let Ok(connector) = MakeTlsConnect::<TunnelStream>::make_tls_connect(&mut tls.clone(), host);
+    let Ok(connector) = MakeTlsConnect::<S>::make_tls_connect(&mut tls.clone(), host);
     connector
 }
 
@@ -228,7 +255,9 @@ impl ConnConfig {
         let tunnel = shared.get().await?;
         let work = async {
             let stream = tunnel.stream(&self.host, self.port).await?;
-            Ok::<_, PgFail>(config.connect_raw(stream, connector(&tls, &self.host)).await?)
+            Ok::<_, PgFail>(
+                config.connect_raw(stream, connector::<TunnelStream>(&tls, &self.host)).await?,
+            )
         };
         let result = in_time(&address, work).await;
         let (client, connection) = result.map_err(|fail| tunnel.explain(fail))?;

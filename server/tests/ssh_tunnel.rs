@@ -101,6 +101,27 @@ async fn stop(db: &TestDb, session: &Arc<Session>) -> String {
     reason(&output).to_owned()
 }
 
+/// Postgres stops whatever runs when it gets the request. So `cancel` may not return before that,
+/// or it stops what the tab runs next.
+#[tokio::test]
+async fn a_late_request_does_not_stop_the_next_statement() {
+    both_with_tls(|db| async move {
+        // The request reaches Postgres long after it was sent.
+        let odd = Odd { later: Duration::from_millis(500), ..Odd::default() }.start().await;
+        let mut db = through(&db, odd.server(key()));
+        for mode in [Disable, Require] {
+            db.config.ssl_mode = mode;
+            let connected = db.config.connect().await.unwrap();
+            let started = Instant::now();
+            timeout(SOON, connected.canceller.cancel()).await.expect("it hangs").unwrap();
+            let waited = started.elapsed();
+            connected.client.simple_query("select pg_sleep(1)").await.unwrap();
+            assert!(waited > Duration::from_millis(400), "{waited:?}");
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn what_the_database_or_the_way_to_it_refuses() {
     both(|db| async move {
