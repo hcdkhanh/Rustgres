@@ -34,8 +34,8 @@ fn try_read(text: &str, passphrase: Option<&str>) -> Result<(), &'static str> {
 #[test]
 fn a_key_without_a_passphrase() {
     let names = files(".plain");
-    // Five kinds in OpenSSH's format and two of PuTTY, and nine PEM files.
-    assert_eq!(names.len(), 5 * 3 + 9, "{names:?}");
+    // Five kinds in OpenSSH's format and two of PuTTY, and ten PEM files.
+    assert_eq!(names.len(), 5 * 3 + 10, "{names:?}");
     for name in names {
         let text = file(&name);
         assert_eq!(try_read(&text, None), Ok(()), "{name}");
@@ -48,7 +48,7 @@ fn a_key_without_a_passphrase() {
 #[test]
 fn a_key_with_a_passphrase() {
     let names = files(".locked");
-    assert_eq!(names.len(), 5 * 3 + 6, "{names:?}");
+    assert_eq!(names.len(), 5 * 3 + 7, "{names:?}");
     std::thread::scope(|scope| {
         for name in &names {
             scope.spawn(move || {

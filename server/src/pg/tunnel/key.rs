@@ -41,6 +41,9 @@ fn lock(text: &str) -> Lock {
     if first.starts_with("PuTTY-User-Key-File-") {
         return locked(!text.lines().any(|line| line == "Encryption: none"));
     }
+    // Some programs write certificates and other text before the key.
+    let is_begin = |line: &&str| line.starts_with("-----BEGIN ") && line.ends_with("KEY-----");
+    let first = text.lines().find(is_begin).unwrap_or(first);
     let old = text.lines().find_map(|line| line.strip_prefix("DEK-Info: "));
     match first {
         "-----BEGIN OPENSSH PRIVATE KEY-----" => {

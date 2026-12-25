@@ -48,6 +48,12 @@ openssl pkcs8 -topk8 -in ed25519-pkcs8.plain -out ed25519-pkcs8.locked \
   -passout file:/tmp/passphrase
 openssl rsa -in rsa-pkcs1.plain -traditional -aes256 -out rsa-aes256.locked \
   -passout file:/tmp/passphrase
+# Text around the key, as from a file with a certificate.
+openssl req -x509 -key rsa-pkcs1.plain -days 3650 -subj /CN=ana -out /tmp/ana.crt
+openssl pkcs12 -export -inkey rsa-pkcs1.plain -in /tmp/ana.crt -passout file:/tmp/passphrase \
+  -out /tmp/ana.p12
+openssl pkcs12 -in /tmp/ana.p12 -passin file:/tmp/passphrase -nodes -out rsa-bag.plain
+openssl pkcs12 -in /tmp/ana.p12 -passin pass:right -passout pass:right -out rsa-bag.locked
 openssl dsaparam -genkey -noout -out dsa.plain 2048
 {
   printf 'ssh-ed25519 '
