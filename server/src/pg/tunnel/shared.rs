@@ -88,20 +88,32 @@ mod tests {
         secret::Secret,
     };
     use russh::{
-        Channel, Error,
+        Channel, ChannelId, Error,
         keys::{PrivateKey, ssh_key::private::Ed25519Keypair},
         server::{self, Auth, ChannelOpenHandle, Session},
     };
-    use std::time::Duration;
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
     use tokio::{
         io::{self, AsyncWriteExt},
         sync::Notify,
         time::{Instant, sleep, timeout},
     };
 
+    /// The network between a tunnel and its server, in memory.
+    #[derive(Default)]
+    struct Line {
+        silent: Notify,
+        /// How many bytes the server got in its channels.
+        arrived: AtomicUsize,
+    }
+
     /// Lets everybody in.
     struct Server {
         manner: Manner,
+        line: Arc<Line>,
         asked: Vec<ChannelOpenHandle>,
     }
 
@@ -146,13 +158,18 @@ mod tests {
             }
             Ok(())
         }
+
+        async fn data(&mut self, _: ChannelId, data: &[u8], _: &mut Session) -> Result<(), Error> {
+            self.line.arrived.fetch_add(data.len(), Ordering::Relaxed);
+            Ok(())
+        }
     }
 
     /// A tunnel in memory. After the notice, nothing arrives any more on either side, but the
     /// server learns when Rustgres closes the connection. What a talking server says still arrives.
     async fn tunnel(
         manner: Manner,
-        silent: Arc<Notify>,
+        line: Arc<Line>,
     ) -> (SshServer, Arc<Tunnel>, impl Future<Output = Result<(), Error>>) {
         let mut seed = [0; 32];
         getrandom::fill(&mut seed).unwrap();
@@ -169,6 +186,7 @@ mod tests {
         config.inactivity_timeout = None;
         let (near, mut here) = io::duplex(64 * 1024);
         let (mut there, far) = io::duplex(64 * 1024);
+        let handler = Server { manner, line: line.clone(), asked: Vec::new() };
         tokio::spawn(async move {
             if manner == Manner::Talking {
                 let (mut from_near, mut to_near) = io::split(here);
@@ -176,7 +194,7 @@ mod tests {
                 let said = async {
                     tokio::select! {
                         _ = io::copy(&mut from_near, &mut to_far) => {}
-                        _ = silent.notified() => {}
+                        _ = line.silent.notified() => {}
                     }
                     io::copy(&mut from_near, &mut io::sink()).await
                 };
@@ -188,14 +206,13 @@ mod tests {
             }
             tokio::select! {
                 _ = io::copy_bidirectional(&mut here, &mut there) => {}
-                _ = silent.notified() => {}
+                _ = line.silent.notified() => {}
             }
             // This says whether the other end is still there.
             while here.write(&[]).await.is_ok() {
                 sleep(Duration::from_millis(100)).await;
             }
         });
-        let handler = Server { manner, asked: Vec::new() };
         let serving = server::run_stream(Arc::new(config), far, handler);
         let (serving, handle) = tokio::join!(serving, server.greet(near, KEY_KINDS.to_vec()));
         let Ok((handle, cut)) = handle else { panic!("the server was not accepted") };
@@ -224,12 +241,27 @@ mod tests {
         assert!(ended.is_ok(), "nobody uses it any more");
     }
 
+    /// Whoever leaves does not wait until the last of it is on its way.
+    #[tokio::test(start_paused = true)]
+    async fn what_was_written_last_arrives() {
+        let line = Arc::<Line>::default();
+        let (_, tunnel, serving) = tunnel(Manner::Quiet, line.clone()).await;
+        let mut stream = tunnel.stream("db", 5432).await.unwrap();
+        // More than is on the line at once.
+        stream.write_all(&[1; 1 << 20]).await.unwrap();
+        assert!(line.arrived.load(Ordering::Relaxed) < 1 << 20, "too little for this test");
+        stream.shutdown().await.unwrap();
+        drop((stream, tunnel));
+        assert!(timeout(Duration::from_secs(1), serving).await.is_ok(), "it is still open");
+        assert_eq!(line.arrived.load(Ordering::Relaxed), 1 << 20);
+    }
+
     /// The library sends nothing else until the keys are exchanged, not even a goodbye.
     #[tokio::test(start_paused = true)]
     async fn an_unfinished_exchange_of_keys_does_not_keep_a_tunnel_open() {
-        let silent = Arc::new(Notify::new());
-        let (_, tunnel, serving) = tunnel(Manner::Quiet, silent.clone()).await;
-        silent.notify_one();
+        let line = Arc::<Line>::default();
+        let (_, tunnel, serving) = tunnel(Manner::Quiet, line.clone()).await;
+        line.silent.notify_one();
         tunnel.handle.rekey_soon().await.unwrap();
         sleep(Duration::from_secs(1)).await;
         assert!(!tunnel.is_closed());
@@ -241,8 +273,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_server_that_talks_but_never_answers_is_cut() {
         for is_in_use in [false, true] {
-            let silent = Arc::new(Notify::new());
-            let (_, tunnel, serving) = tunnel(Manner::Talking, silent.clone()).await;
+            let line = Arc::<Line>::default();
+            let (_, tunnel, serving) = tunnel(Manner::Talking, line.clone()).await;
             let (mut from, mut to) = io::split(tunnel.stream("db", 5432).await.unwrap());
             // Like `tokio-postgres`, which reads in the same task. The library does not wake one
             // that only writes.
@@ -257,7 +289,7 @@ mod tests {
             sleep(Duration::from_secs(3600)).await;
             assert!(tunnel.is_usable() && !user.is_finished());
 
-            silent.notify_one();
+            line.silent.notify_one();
             tunnel.handle.rekey_soon().await.unwrap();
             let tunnel = is_in_use.then_some(tunnel);
             let ended = timeout(Duration::from_secs(300), serving).await;
@@ -270,13 +302,13 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_quiet_tunnel_stays_and_a_silent_one_ends() {
         for is_writing in [false, true] {
-            let silent = Arc::new(Notify::new());
-            let (_, tunnel, _serving) = tunnel(Manner::Quiet, silent.clone()).await;
+            let line = Arc::<Line>::default();
+            let (_, tunnel, _serving) = tunnel(Manner::Quiet, line.clone()).await;
             let mut stream = tunnel.stream("db", 5432).await.unwrap();
             sleep(Duration::from_secs(600)).await;
             assert!(tunnel.is_usable(), "nobody used it, but the server is there");
 
-            silent.notify_one();
+            line.silent.notify_one();
             let start = Instant::now();
             if is_writing {
                 // More than the line takes, so that the tunnel is stuck in the middle of a write.
