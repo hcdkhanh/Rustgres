@@ -252,6 +252,27 @@ test("the names that JSON repeats count too, and short values as much as long on
   expect(asked).toBe(0);
 });
 
+test("a result without rows gives its names, as its file does", async ({ workspace: page }) => {
+  await run(page, 'select 1 as a, 2 as "b,c" where false');
+  await grid(page).focus();
+  await command(page, "copy as csv");
+  await expect.poll(() => copied(page)).toBe('a,"b,c"\n');
+  await command(page, "copy as json");
+  await expect.poll(() => copied(page)).toBe("[\n]\n");
+  await expect(alert(page)).toHaveCount(0);
+  await command(page, "copy selected cells");
+  await expect(alert(page)).toContainText("There are no rows to copy.");
+  expect(await copied(page)).toBe("[\n]\n");
+
+  // These have some, which are not here yet.
+  await editor(page).fill("select g as late, pg_sleep(1) from generate_series(1, 3) g");
+  await page.keyboard.press("Control+Enter");
+  await expect(page.getByRole("columnheader", { name: /^late/ })).toBeVisible();
+  await command(page, "copy as csv");
+  await expect(alert(page)).toContainText("Nothing was copied, because no rows are here yet.");
+  expect(await copied(page)).toBe("[\n]\n");
+});
+
 test("CSV and JSON are the text of the exported file", async ({ workspace: page }) => {
   const odd = `'say "hi", ' || chr(9) || chr(10) || 'é'`;
   await run(page, `select g as n, ${odd} as a, repeat('é', 6000) || g as a, null::int as nothing, '' as empty, g = 1 as yes, 'NaN'::float8 as f, '{"k": [1.0]}'::jsonb as j

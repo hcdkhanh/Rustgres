@@ -1,4 +1,4 @@
-import { api, request, type Cell } from "../api";
+import { api, request, type Cell, type Column } from "../api";
 import type { Shown } from "./cells.svelte";
 import { copyLater } from "./clipboard";
 import { range } from "./scroll";
@@ -22,7 +22,6 @@ interface How {
 
 /** Copies the selected cells as they are on screen, staged values included. Copies all of them or nothing. */
 export async function copy(grid: GridState, how: How = {}) {
-  if (!grid.cells.total) return;
   const stop = new AbortController();
   const text = collect(grid, how, stop.signal).catch((e) => {
     throw stop.signal.aborted ? new Error("Nothing was copied, because it was stopped.") : e;
@@ -31,15 +30,21 @@ export async function copy(grid: GridState, how: How = {}) {
 }
 
 async function collect({ of, cells, selection }: GridState, { as, rows: whole, headers }: How, signal: AbortSignal): Promise<string> {
+  const { result, table } = of;
+  if (!cells.total) {
+    if (result.end === undefined) throw new Error("Nothing was copied, because no rows are here yet.");
+    if (!as) throw new Error("There are no rows to copy.");
+    return encode(as, result.columns, [], signal);
+  }
   const { top, bottom } = selection.range;
-  const [left, right] = whole ? [0, of.result.columns.length - 1] : [selection.range.left, selection.range.right];
+  const [left, right] = whole ? [0, result.columns.length - 1] : [selection.range.left, selection.range.right];
   if (bottom - top >= MOST_ROWS) throw new Error("Copy up to 10,000 rows at a time, or export the result.");
   // These changes are in the copy, whatever is staged or shown while it waits.
-  const changes = of.table?.changes;
+  const changes = table?.changes;
   await cells.load(top, bottom, "Nothing was copied");
   signal.throwIfAborted();
   const places = range(left, right + 1);
-  const columns = places.map((column) => of.result.columns[column]!);
+  const columns = places.map((column) => result.columns[column]!);
   const names = columns.map(({ name }) => (as === "json" ? name : undefined));
   let size = 0;
   const shown = range(top, bottom + 1).map((row) => {
@@ -49,14 +54,16 @@ async function collect({ of, cells, selection }: GridState, { as, rows: whole, h
     return values;
   });
   const rows = await inFull(of, shown, top - cells.lead, left, signal);
-  if (as) {
-    const reply = await request("POST", "/export", { format: as, name: "copy", columns, rows }, { signal });
-    // `text()` would drop a byte order mark that belongs to the first name.
-    return new TextDecoder("utf-8", { ignoreBOM: true }).decode(await reply.arrayBuffer());
-  }
+  if (as) return encode(as, columns, rows, signal);
   // A single value mostly goes to other programs, which want it without quotes.
   if (rows.length === 1 && columns.length === 1 && !headers) return rows[0]![0] ?? "";
   return toTsv(headers ? [columns.map(({ name }) => name), ...rows] : rows);
+}
+
+/** The text of a file with these rows. */
+async function encode(format: CopyFormat, columns: Column[], rows: (string | null)[][], signal: AbortSignal) {
+  const reply = await request("POST", "/export", { format, name: "copy", columns, rows }, { signal });
+  return reply.text();
 }
 
 /** Reads the values that are here only in part. `top` and `left` are the place of the first cell in the result. */
