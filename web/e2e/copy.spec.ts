@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
 import { expect, test as base, type Backend } from "./fixtures";
-import { button, cell, cells, editor, menuItem, run, treeItem } from "./helpers";
+import { button, cell, cells, editor, menuItem, run, status, treeItem } from "./helpers";
 
 // What is copied is complete, or nothing is.
 
@@ -145,6 +145,32 @@ test("rows that move while others are on their way are not copied", async ({ wor
   await expect(alert(page)).toContainText("Nothing was copied, because the rows changed meanwhile.");
   expect(await copied(page)).toBe("before");
 });
+
+for (const how of ["Stop", "Escape"]) {
+  test(`a copy that waits is shown, and ends with ${how}`, async ({ workspace: page }) => {
+    await run(page, `select g as n, repeat('x', ${LONG}) as body from generate_series(1, 700) g`);
+    await cells(page).nth(1).click();
+    const { asked, go } = await holdValues(page);
+    await page.keyboard.press("Control+c");
+    await asked;
+    await expect(status(page)).toContainText("Loading…");
+    if (how === "Stop") await button(page, "Stop").click();
+    else await page.keyboard.press("Escape");
+    // The answer is still on its way.
+    await expect(alert(page)).toContainText("Nothing was copied, because it was stopped.");
+    await expect(status(page)).not.toContainText("Loading…");
+    go();
+    await page.unroute("**/cells");
+    expect(await copied(page)).toBe("before");
+    // The result is as good as before.
+    await cells(page).first().click();
+    await page.keyboard.press("Control+End");
+    await expect(cell(page, "700")).toBeVisible();
+    await cells(page).nth(1).click();
+    await page.keyboard.press("Control+c");
+    await expect.poll(async () => (await copied(page)) === "x".repeat(LONG)).toBe(true);
+  });
+}
 
 test("a copy ends with the result that it waits for", async ({ workspace: page }) => {
   const query = `select g as n, repeat('x', ${LONG}) as body from generate_series(1, 2) g`;

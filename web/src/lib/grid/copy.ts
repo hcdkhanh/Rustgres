@@ -22,22 +22,28 @@ interface How {
 
 /** Copies the selected cells as they are on screen, staged values included. Copies all of them or nothing. */
 export async function copy(grid: GridState, how: How = {}) {
-  if (grid.cells.total) await copyLater(collect(grid, how));
+  if (!grid.cells.total) return;
+  const stop = new AbortController();
+  const text = collect(grid, how, stop.signal).catch((e) => {
+    throw stop.signal.aborted ? new Error("Nothing was copied, because it was stopped.") : e;
+  });
+  await copyLater(grid.of.tab.waitFor(text, () => stop.abort()));
 }
 
-async function collect({ of, cells, selection }: GridState, { as, rows: whole, headers }: How): Promise<string> {
+async function collect({ of, cells, selection }: GridState, { as, rows: whole, headers }: How, signal: AbortSignal): Promise<string> {
   const { top, bottom } = selection.range;
   const [left, right] = whole ? [0, of.result.columns.length - 1] : [selection.range.left, selection.range.right];
   if (bottom - top >= MOST_ROWS) throw new Error("Copy up to 10,000 rows at a time, or export the result.");
   // These changes are in the copy, whatever is staged or shown while it waits.
   const changes = of.table?.changes;
   await cells.load(top, bottom, "Nothing was copied");
+  signal.throwIfAborted();
   const places = range(left, right + 1);
   const columns = places.map((column) => of.result.columns[column]!);
   const shown = range(top, bottom + 1).map((row) => places.map((column) => cells.current(row, column, changes)));
-  const rows = await inFull(of, shown, top - cells.lead, left);
+  const rows = await inFull(of, shown, top - cells.lead, left, signal);
   if (as) {
-    const reply = await request("POST", "/export", { format: as, name: "copy", columns, rows });
+    const reply = await request("POST", "/export", { format: as, name: "copy", columns, rows }, { signal });
     // `text()` would drop a byte order mark that belongs to the first name.
     return new TextDecoder("utf-8", { ignoreBOM: true }).decode(await reply.arrayBuffer());
   }
@@ -47,7 +53,7 @@ async function collect({ of, cells, selection }: GridState, { as, rows: whole, h
 }
 
 /** Reads the values that are here only in part. `top` and `left` are the place of the first cell in the result. */
-async function inFull({ tab, result }: Shown, rows: Cell[][], top: number, left: number): Promise<(string | null)[][]> {
+async function inFull({ tab, result }: Shown, rows: Cell[][], top: number, left: number, signal: AbortSignal): Promise<(string | null)[][]> {
   const isLong = (cell: Cell) => cell !== null && typeof cell === "object";
   let bytes = 0;
   for (const cell of rows.flat()) {
@@ -64,7 +70,8 @@ async function inFull({ tab, result }: Shown, rows: Cell[][], top: number, left:
     if (!result.canOpenCells) {
       throw new Error("Nothing was copied, because the result is closed and only the start of its long values is here.");
     }
-    const { values } = await api<{ values: (string | null)[][] }>("POST", `/tabs/${tab.id}/results/${result.resultId}/cells`, { cells: wanted });
+    const path = `/tabs/${tab.id}/results/${result.resultId}/cells`;
+    const { values } = await api<{ values: (string | null)[][] }>("POST", path, { cells: wanted }, { signal });
     wanted.forEach(({ row, columns }, i) => columns.forEach((column, j) => (rows[row - top]![column - left] = values[i]![j]!)));
   }
   return rows as (string | null)[][];

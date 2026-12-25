@@ -70,6 +70,8 @@ export class Tab {
   /** Whether more of a result is taking a while to load. */
   loading = $state(false);
   private waiting = 0;
+  /** Each ends something that waits only in the browser. */
+  private readonly stops = new Set<() => void>();
   results = $state<Result[]>([]);
   shown = $state<Result>();
   pane = $state<Pane>("result");
@@ -390,6 +392,7 @@ export class Tab {
 
   async cancel() {
     if (this.importing?.busy) return this.importing.cancel();
+    for (const stop of this.stops) stop();
     if (this.exporting) await api("POST", `/tabs/${this.id}/cancel`);
     // A request that arrives before the statement starts has no effect, so repeat it.
     while (this.running || this.waiting) {
@@ -398,15 +401,18 @@ export class Tab {
     }
   }
 
-  /** Counts `work` as loading, which can be cancelled. */
-  async waitFor<T>(work: Promise<T>): Promise<T> {
-    this.waiting++;
+  /** Counts `work` as loading, which can be cancelled: by `stop`, or else by stopping the server. */
+  async waitFor<T>(work: Promise<T>, stop?: () => void): Promise<T> {
+    if (stop) this.stops.add(stop);
+    else this.waiting++;
     const timer = setTimeout(() => (this.loading = true), SHOW_LOADING);
     try {
       return await work;
     } finally {
       clearTimeout(timer);
-      if (!--this.waiting) this.loading = false;
+      if (stop) this.stops.delete(stop);
+      else this.waiting--;
+      if (!this.waiting && !this.stops.size) this.loading = false;
     }
   }
 
