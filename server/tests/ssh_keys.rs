@@ -179,6 +179,10 @@ fn a_file_with_two_beginnings_is_not_a_key() {
         let other = costly.replace("ENCRYPTED PRIVATE KEY", first);
         assert_eq!(try_read(&other, None), Err(UNREADABLE), "{first}");
     }
+    // The library takes the passphrase of the first for the second.
+    let iv = "0".repeat(32);
+    let both = format!("-----BEGIN RSA PRIVATE KEY-----\nDEK-Info: AES-128-CBC,{iv}\n{costly}");
+    assert_eq!(try_read(&both, None), Err(UNREADABLE));
 }
 
 #[test]
