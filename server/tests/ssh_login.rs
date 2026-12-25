@@ -306,6 +306,16 @@ async fn a_server_that_only_talks_is_left() {
     assert_eq!(message, format!("127.0.0.1:{} did not answer in 10 seconds.", server.port));
 }
 
+/// Without a way to log in that is left, the connection ends at once.
+#[tokio::test]
+async fn a_refusal_that_names_nothing_is_a_refusal() {
+    let odd = Odd { methods: vec![Password], login: Reaction::RefuseAll, ..Odd::default() };
+    let odd = odd.start().await;
+    let refused = "The SSH server refused the login of ana.";
+    assert_eq!(message(&odd.server(password("wrong-word"))).await, refused);
+    assert_eq!(message(&odd.server(key())).await, refused);
+}
+
 #[tokio::test]
 async fn a_connection_that_ends_during_the_login() {
     let odd = Odd { methods: vec![Password], login: Reaction::HangUp, ..Odd::default() };

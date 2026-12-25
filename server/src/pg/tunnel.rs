@@ -286,6 +286,14 @@ impl Tunnel {
             Proof::Password(password) => with_password(&mut handle, &server.user, password).await,
             Proof::Key(key) => with_key(&mut handle, &server.user, key).await,
         };
+        // When the connection ends, the library reports a refused login without any methods. A
+        // server may also refuse without naming any, and only then does the library end with this.
+        let was_refused = match &result {
+            Ok(Answer::Refused(methods)) if methods.is_empty() => {
+                matches!((&mut handle).await, Err(Error::NoAuthMethod))
+            }
+            _ => true,
+        };
         let tunnel = Tunnel {
             handle,
             cut: Some(cut),
@@ -302,10 +310,7 @@ impl Tunnel {
             Ok(Answer::OldSignature) => {
                 Err(failed("The SSH server only offers methods that are no longer safe."))
             }
-            // When the connection ends, the library reports a refused login without any methods.
-            Ok(Answer::Refused(methods)) if !methods.is_empty() || !tunnel.is_closed() => {
-                Err(refused(&server.user, &methods))
-            }
+            Ok(Answer::Refused(methods)) if was_refused => Err(refused(&server.user, &methods)),
             Ok(Answer::Refused(_)) | Err(_) => Err(tunnel.lost()),
         }
     }
