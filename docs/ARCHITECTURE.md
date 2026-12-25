@@ -137,7 +137,7 @@ the interface `Importing`, and downloads the screen when it is opened.
 | Where | What | Needs |
 |---|---|---|
 | `server/src`, unit tests | SQL scanning, encoding | Nothing |
-| `server/tests` | The server against real databases, on Postgres 15 and 19 | `pg15`, `pg19`, and a built `web/dist` |
+| `server/tests` | The server against real databases, on Postgres 15 and 19 | `pg15`, `pg19`, and a built `web/dist`. The tests of TLS and SSH also need `ssh`, `pg15tls` and `pg19tls` |
 | `web/src/**/*.test.ts` | Arithmetic and parsing | Nothing |
 | `web/e2e` | The interface in Chromium, with accessibility checks | `pg19`, `app` |
 | `scripts/budgets.mjs` | Size, startup and memory of the image | Docker |
