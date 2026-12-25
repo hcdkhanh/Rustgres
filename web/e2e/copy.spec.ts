@@ -229,6 +229,21 @@ test("the newest copy counts, also one that the browser makes itself", async ({ 
   await expect(alert(page)).toHaveCount(0);
 });
 
+test("a key that copies nothing does not end a copy that waits", async ({ workspace: page }) => {
+  await run(page, `select repeat('x', ${LONG}) as body`);
+  await cells(page).first().click();
+  const { asked, go } = await holdValues(page);
+  await page.keyboard.press("Control+c");
+  await asked;
+  // Nothing is selected on a button.
+  await button(page, "Run").focus();
+  await page.keyboard.press("Control+c");
+  await page.keyboard.press("Control+x");
+  go();
+  await expect.poll(async () => (await copied(page)) === "x".repeat(LONG)).toBe(true);
+  await expect(alert(page)).toHaveCount(0);
+});
+
 test("a copy that waits ends when the user leaves the window", async ({ workspace: page }) => {
   await run(page, `select repeat('x', ${LONG}) as body`);
   await cells(page).first().click();

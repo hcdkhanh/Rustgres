@@ -1,6 +1,6 @@
 import { api, request, type Cell } from "../api";
-import { copyText } from "../clipboard";
 import type { Shown } from "./cells.svelte";
+import { copyLater } from "./clipboard";
 import { range } from "./scroll";
 import type { GridState } from "./state.svelte";
 import { toTsv } from "./text";
@@ -22,7 +22,7 @@ interface How {
 
 /** Copies the selected cells as they are on screen, staged values included. Copies all of them or nothing. */
 export async function copy(grid: GridState, how: How = {}) {
-  if (grid.cells.total) await copyText(collect(grid, how));
+  if (grid.cells.total) await copyLater(collect(grid, how));
 }
 
 async function collect({ of, cells, selection }: GridState, { as, rows: whole, headers }: How): Promise<string> {
