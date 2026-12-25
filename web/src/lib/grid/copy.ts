@@ -1,32 +1,61 @@
-import type { Cell } from "../api";
-import { app } from "../app.svelte";
+import { api, type Cell } from "../api";
 import { copyText } from "../clipboard";
+import type { Shown } from "./cells.svelte";
 import { range } from "./scroll";
 import type { GridState } from "./state.svelte";
 import { toTsv } from "./text";
 
-/** Copies the selected cells, or their whole rows. */
-export async function copy({ of, cells, selection }: GridState, { rows: whole = false, headers = false } = {}) {
-  if (!cells.total) return;
+const MOST_ROWS = 10_000;
+/** What the server reads in full at a time. */
+const MOST_LONG = 500;
+const MOST_BYTES = 10 * 1024 * 1024;
+
+interface How {
+  /** Whether the whole rows are copied, and not only the selected cells. */
+  rows?: boolean;
+  headers?: boolean;
+}
+
+/** Copies the selected cells as they are on screen, staged values included. Copies all of them or nothing. */
+export async function copy(grid: GridState, how: How = {}) {
+  if (grid.cells.total) await copyText(collect(grid, how));
+}
+
+async function collect({ of, cells, selection }: GridState, { rows: whole, headers }: How): Promise<string> {
   const { top, bottom } = selection.range;
   const [left, right] = whole ? [0, of.result.columns.length - 1] : [selection.range.left, selection.range.right];
-  if (bottom - top >= 10_000) {
-    app.notice = "Copy up to 10,000 rows at a time, or export the result.";
-    return;
+  if (bottom - top >= MOST_ROWS) throw new Error("Copy up to 10,000 rows at a time, or export the result.");
+  await cells.load(top, bottom, "Nothing was copied");
+  // These cells are the copy, whatever is staged or shown while long values are read.
+  const places = range(left, right + 1);
+  const columns = places.map((column) => of.result.columns[column]!);
+  const shown = range(top, bottom + 1).map((row) => places.map((column) => cells.current(row, column)));
+  const rows = await inFull(of, shown, top - cells.lead, left);
+  // A single value mostly goes to other programs, which want it without quotes.
+  if (rows.length === 1 && columns.length === 1 && !headers) return rows[0]![0] ?? "";
+  return toTsv(headers ? [columns.map(({ name }) => name), ...rows] : rows);
+}
+
+/** Reads the values that are here only in part. `top` and `left` are the place of the first cell in the result. */
+async function inFull({ tab, result }: Shown, rows: Cell[][], top: number, left: number): Promise<(string | null)[][]> {
+  const isLong = (cell: Cell) => cell !== null && typeof cell === "object";
+  let bytes = 0;
+  for (const cell of rows.flat()) {
+    // Counting characters is enough to bound the memory.
+    if (cell !== null) bytes += typeof cell === "string" ? cell.length : cell.bytes;
   }
-  if (!(await cells.load(top, bottom, "Nothing was copied"))) return;
-  if (top === bottom && left === right && !headers) {
-    const { value, incomplete } = await cells.full(top, left);
-    if (incomplete) app.notice = "Only the start of this value was available to copy.";
-    return copyText(value ?? "");
+  if (bytes > MOST_BYTES) throw new Error("Copy up to 10 MB at a time, or export the result.");
+  const wanted = rows
+    .map((row, i) => ({ row: top + i, columns: row.flatMap((cell, column) => (isLong(cell) ? [left + column] : [])) }))
+    .filter(({ columns }) => columns.length);
+  if (wanted.length) {
+    const count = wanted.reduce((sum, { columns }) => sum + columns.length, 0);
+    if (count > MOST_LONG) throw new Error(`Copy up to ${MOST_LONG} long values at a time, or export the result.`);
+    if (!result.canOpenCells) {
+      throw new Error("Nothing was copied, because the result is closed and only the start of its long values is here.");
+    }
+    const { values } = await api<{ values: (string | null)[][] }>("POST", `/tabs/${tab.id}/results/${result.resultId}/cells`, { cells: wanted });
+    wanted.forEach(({ row, columns }, i) => columns.forEach((column, j) => (rows[row - top]![column - left] = values[i]![j]!)));
   }
-  const rows: Cell[][] = [];
-  for (let row = top; row <= bottom; row++) {
-    rows.push(range(left, right + 1).map((column) => cells.current(row, column)));
-  }
-  if (rows.flat().some((cell) => cell !== null && typeof cell === "object")) {
-    app.notice = "Long values were copied only in part. Copy them one at a time, or export the result.";
-  }
-  if (headers) rows.unshift(range(left, right + 1).map((column) => of.result.columns[column]!.name));
-  await copyText(toTsv(rows));
+  return rows as (string | null)[][];
 }

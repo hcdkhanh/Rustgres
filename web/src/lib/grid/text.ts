@@ -29,10 +29,9 @@ export const mixedLineEndings = (value: string | null) =>
  * Tab-separated text, as spreadsheets read it. NULL is an empty field, and an empty text is `""`, as
  * in exported files.
  */
-export function toTsv(rows: Cell[][]): string {
-  const field = (cell: Cell) => {
-    if (cell === null) return "";
-    const text = cellText(cell);
+export function toTsv(rows: (string | null)[][]): string {
+  const field = (text: string | null) => {
+    if (text === null) return "";
     return !text || /[\t\n\r"]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
   };
   const text = rows.map((row) => row.map(field).join("\t")).join("\n");

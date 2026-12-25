@@ -1,0 +1,221 @@
+import type { Page } from "@playwright/test";
+import { expect, test as base, type Backend } from "./fixtures";
+import { button, cell, cells, editor, run, treeItem } from "./helpers";
+
+// What is copied is complete, or nothing is.
+
+const grid = (page: Page) => page.getByRole("grid");
+const alert = (page: Page) => page.getByRole("alert");
+const rowHeader = (page: Page, name: string) => page.getByRole("rowheader", { name, exact: true });
+
+/** Windows changes line breaks on the clipboard. */
+const copied = (page: Page) => page.evaluate(async () => (await navigator.clipboard.readText()).replaceAll("\r\n", "\n"));
+
+/** The first megabyte of long values comes in full. One of these alone is more. */
+const LONG = 1_100_000;
+/** A number and then the same letter again and again, as the queries write it. */
+const long = (n: number | string, size: number) => `${n}${"é".repeat(size)}`;
+
+/** The clipboard may be read, and holds "before". */
+const test = base.extend<{ clipboard: void }>({
+  clipboard: [
+    async ({ context, workspace: page }, use) => {
+      await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+      await page.evaluate(() => navigator.clipboard.writeText("before"));
+      await use();
+    },
+    { auto: true },
+  ],
+});
+
+/** Goes to the last cell. */
+async function goToEnd(page: Page, rows: number) {
+  await cells(page).first().click();
+  await page.keyboard.press("Control+End");
+  await expect(page.locator(`[role=row][aria-rowindex="${rows + 1}"] .active`)).toBeVisible();
+}
+
+/** Selects every cell of the result, and gives the focus to the grid. */
+async function selectAll(page: Page, rows: number) {
+  await goToEnd(page, rows);
+  await page.keyboard.press("Control+Shift+Home");
+}
+
+/** Holds the values that a copy asks for until `go` is called. */
+async function holdValues(page: Page) {
+  let go = () => {};
+  const open = new Promise<void>((done) => (go = done));
+  await page.route("**/cells", async (route) => {
+    await open;
+    await route.continue().catch(() => {});
+  });
+  const asked = page.waitForRequest("**/cells");
+  return { asked, go };
+}
+
+const NOTES = `create table notes(id int primary key, body text, tags text);
+  insert into notes select g, case when g < 4 then g || repeat('é', ${LONG}) else 'short ' || g end, null from generate_series(1, 5) g`;
+
+async function openNotes(page: Page, backend: Backend) {
+  await backend.sql(NOTES);
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "notes").click();
+  await expect(cell(page, "short 5")).toBeVisible();
+}
+
+test("long values are copied in full, alone, together, and across pages", async ({ workspace: page }) => {
+  await run(page, `select g as n, case when g % 5 = 0 then g || repeat('é', 6000) else '' end as body, null as nothing from generate_series(1, 1200) g`);
+  await goToEnd(page, 1200);
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("Control+c");
+  await expect.poll(async () => (await copied(page)) === long(1200, 6000)).toBe(true);
+  await selectAll(page, 1200);
+  await page.keyboard.press("Control+c");
+  const all = Array.from({ length: 1200 }, (_, i) => `${i + 1}\t${(i + 1) % 5 ? '""' : long(i + 1, 6000)}\t`).join("\n");
+  await expect.poll(async () => (await copied(page)) === all).toBe(true);
+  await expect(alert(page)).toHaveCount(0);
+});
+
+test("a copy is what was on screen at the press, whatever is changed while it waits", async ({ workspace: page, backend }) => {
+  await openNotes(page, backend);
+  await cell(page, "short 4").click();
+  await page.keyboard.type("staged");
+  await page.keyboard.press("Enter");
+  await button(page, "Add row").click();
+  await page.keyboard.type("9");
+  await page.keyboard.press("Enter");
+  await rowHeader(page, "new").click();
+  await rowHeader(page, "5").click({ modifiers: ["Shift"] });
+  const { asked, go } = await holdValues(page);
+  await page.keyboard.press("Control+c");
+  await asked;
+  await cell(page, "staged").click();
+  await page.keyboard.type("later");
+  await page.keyboard.press("Enter");
+  await button(page, "Add row").click();
+  await expect(rowHeader(page, "new")).toHaveCount(2);
+  go();
+  const rows = ["9\t\t", ...[1, 2, 3].map((n) => `${n}\t${long(n, LONG)}\t`), "4\tstaged\t", "5\tshort 5\t"].join("\n");
+  await expect.poll(async () => (await copied(page)) === rows).toBe(true);
+  await expect(alert(page)).toHaveCount(0);
+});
+
+test("a copy ends with the result that it waits for", async ({ workspace: page }) => {
+  const query = `select g as n, repeat('x', ${LONG}) as body from generate_series(1, 2) g`;
+  await run(page, query);
+  await cells(page).nth(1).click();
+  const { asked, go } = await holdValues(page);
+  await page.keyboard.press("Control+c");
+  await asked;
+  await run(page, "select 'new' as a");
+  go();
+  await expect(alert(page)).toContainText("This result is closed.");
+  expect(await copied(page)).toBe("before");
+});
+
+test("a long value of a closed result is not copied in part", async ({ workspace: page }) => {
+  await run(page, `create table t(a text); insert into t select repeat('x', ${LONG}) returning a, 'y' as b`);
+  await expect(cell(page, "y")).toBeVisible();
+  for (const keys of [["Home"], ["Shift+End"]]) {
+    await cell(page, "y").click();
+    for (const key of keys) await page.keyboard.press(key);
+    if (keys[0] === "Shift+End") await page.keyboard.press("Shift+ArrowLeft");
+    await page.keyboard.press("Control+c");
+    await expect(alert(page)).toContainText("Nothing was copied, because the result is closed");
+    await button(page, "Dismiss").click();
+  }
+  expect(await copied(page)).toBe("before");
+  await cell(page, "y").click();
+  await page.keyboard.press("Control+c");
+  await expect.poll(() => copied(page)).toBe("y");
+});
+
+test("too much is not copied, and nothing is read for it", async ({ workspace: page }) => {
+  let asked = 0;
+  page.on("request", (request) => void (request.url().endsWith("/cells") && asked++));
+  await run(page, `select repeat('x', ${LONG}) as body from generate_series(1, 10) g`);
+  await selectAll(page, 10);
+  await page.keyboard.press("Control+c");
+  await expect(alert(page)).toContainText("Copy up to 10 MB at a time, or export the result.");
+  await run(page, "select g as n, repeat('x', 10300) as body from generate_series(1, 703) g");
+  // The first 101 values of each page come in full.
+  await selectAll(page, 703);
+  await page.keyboard.press("Control+c");
+  await expect(alert(page)).toContainText("Copy up to 500 long values at a time, or export the result.");
+  expect(asked).toBe(0);
+  expect(await copied(page)).toBe("before");
+  for (let i = 0; i < 102; i++) await page.keyboard.press("Shift+ArrowDown");
+  await page.keyboard.press("Control+c");
+  await expect.poll(async () => (await copied(page)).split("\n").length).toBe(601);
+  expect(asked).toBe(1);
+});
+
+test("the newest copy counts, also one that the browser makes itself", async ({ workspace: page }) => {
+  await run(page, `select 'short' as a, repeat('x', ${LONG}) as body from generate_series(1, 2) g`);
+  for (const newer of ["cell", "text"]) {
+    const { asked, go } = await holdValues(page);
+    await cells(page).nth(1).click();
+    await page.keyboard.press("Control+c");
+    await asked;
+    if (newer === "cell") {
+      await cell(page, "short").first().click();
+      await page.keyboard.press("Control+c");
+    } else {
+      await editor(page).press("Control+a");
+      await page.keyboard.press("Control+c");
+    }
+    const expected = newer === "cell" ? /^short$/ : /^select 'short'/;
+    await expect.poll(() => copied(page)).toMatch(expected);
+    const answered = page.waitForResponse("**/cells");
+    go();
+    await (await answered).finished();
+    await page.waitForTimeout(300);
+    expect(await copied(page)).toMatch(expected);
+    await page.unroute("**/cells");
+  }
+  await expect(alert(page)).toHaveCount(0);
+});
+
+test("a copy that waits ends when the user leaves the window", async ({ workspace: page }) => {
+  await run(page, `select repeat('x', ${LONG}) as body`);
+  await cells(page).first().click();
+  const { asked, go } = await holdValues(page);
+  await page.keyboard.press("Control+c");
+  await asked;
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  go();
+  await expect(alert(page)).toContainText("Nothing was copied, because you left the window");
+  expect(await copied(page)).toBe("before");
+});
+
+test("without HTTPS a copy is complete too, and a refusal is said", async ({ workspace: page }) => {
+  await run(page, `select 'a' || chr(13) || 'b' as a, repeat('é', ${LONG}) as body`);
+  // Pages without HTTPS have no such interface.
+  await page.evaluate(() => {
+    const { clipboard } = navigator;
+    Object.assign(window, { read: () => clipboard.readText() });
+    Object.defineProperty(navigator, "clipboard", { value: undefined, configurable: true });
+  });
+  const read = () => page.evaluate(() => (window as unknown as { read: () => Promise<string> }).read());
+  await cells(page).first().click();
+  await page.keyboard.press("Control+c");
+  await expect.poll(read).toBe("a\rb");
+  await expect(grid(page)).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Control+c");
+  await expect.poll(async () => (await read()) === "é".repeat(LONG)).toBe(true);
+
+  // Nothing outside a dialog can be selected while it is open.
+  await cells(page).first().click();
+  await page.keyboard.press("Space");
+  const dialog = page.getByRole("dialog", { name: "Value of a" });
+  await dialog.getByRole("button", { name: "Copy" }).click();
+  await expect.poll(read).toBe("a\rb");
+  await dialog.getByRole("button", { name: "Close" }).click();
+
+  await page.evaluate(() => (document.execCommand = () => false));
+  await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Control+c");
+  await expect(alert(page)).toContainText("Nothing was copied, because the browser refused it.");
+  expect(await read()).toBe("a\rb");
+});

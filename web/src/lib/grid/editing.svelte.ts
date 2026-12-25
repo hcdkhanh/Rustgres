@@ -56,7 +56,7 @@ export class Editing {
     else if (document.activeElement === document.body) view.box.focus();
   }
 
-  /** Loads every selected row. Says why and returns nothing when the selection cannot be changed. */
+  /** Loads every selected row, or fails. Returns nothing when there is none, or too many to change. */
   private async wholeSelection() {
     if (!this.cells.total) return;
     const { top, bottom, left, right } = this.selection.range;
@@ -64,7 +64,8 @@ export class Editing {
       app.notice = "Change up to 10,000 rows at a time, or use SQL.";
       return;
     }
-    if (await this.cells.load(top, bottom, "Nothing was changed")) return { top, bottom, left, right };
+    await this.cells.load(top, bottom, "Nothing was changed");
+    return { top, bottom, left, right };
   }
 
   async setNull() {

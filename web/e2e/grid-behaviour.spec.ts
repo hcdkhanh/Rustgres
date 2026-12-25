@@ -317,21 +317,6 @@ test("rows that were never on screen are copied too, up to a limit", async ({ wo
   await expect.poll(async () => (await copied(page)) === all).toBe(true);
 });
 
-test("a copy of several long values says that it has only their start", async ({ workspace: page, context }) => {
-  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  // The first ones arrive in full.
-  await run(page, "select g as n, repeat('é', 6000) as long from generate_series(1, 200) g");
-  await cell(page, "1").click();
-  await page.keyboard.press("Control+End");
-  await expect(cell(page, "200")).toBeVisible();
-  await page.keyboard.press("Control+c");
-  await expect.poll(async () => (await copied(page)) === "é".repeat(6000)).toBe(true);
-  await expect(page.getByRole("alert")).toHaveCount(0);
-  await page.keyboard.press("Shift+ArrowUp");
-  await page.keyboard.press("Control+c");
-  await expect(page.getByRole("alert")).toContainText("Long values were copied only in part");
-});
-
 test("a copy that waits for its rows ends with the result", async ({ workspace: page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await run(page, MANY);

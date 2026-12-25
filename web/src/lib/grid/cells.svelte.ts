@@ -1,5 +1,4 @@
 import { api, type Cell } from "../api";
-import { app } from "../app.svelte";
 import { preferences } from "../preferences.svelte";
 import type { Result } from "../result.svelte";
 import type { Tab } from "../tab.svelte";
@@ -67,22 +66,17 @@ export class Cells {
     return { value, incomplete: false };
   }
 
-  /** Loads some rows. When one of them cannot be had, says what that means and returns false. */
-  async load(top: number, bottom: number, otherwise: string): Promise<boolean> {
+  /** Loads some rows. When one of them cannot be had, fails and says what that means. */
+  async load(top: number, bottom: number, otherwise: string) {
     const before = this.lead;
     const { result } = this.of;
     if (result.canPage && bottom >= before) await result.pages.fetch(Math.max(0, top - before), bottom - before);
     // Meanwhile the rows may have moved, or been loaded again.
     if (this.lead !== before || this.of.tab.shown !== this.of.result) {
-      app.notice = `${otherwise}, because the rows changed meanwhile.`;
-      return false;
+      throw new Error(`${otherwise}, because the rows changed meanwhile.`);
     }
     for (let row = Math.max(top, this.lead); row <= bottom; row++) {
-      if (!this.has(row)) {
-        app.notice = `${otherwise}, because some of the selected rows could not be loaded.`;
-        return false;
-      }
+      if (!this.has(row)) throw new Error(`${otherwise}, because some of the selected rows could not be loaded.`);
     }
-    return true;
   }
 }
