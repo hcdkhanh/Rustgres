@@ -1,6 +1,7 @@
 //! Reading private keys, as `ssh-keygen`, `openssl` and `puttygen` write them.
 
 use data_encoding::BASE64;
+use russh::keys::{decode_secret_key, ssh_key::LineEnding};
 use rustgres::{
     pg::{
         event::PgFail,
@@ -191,8 +192,12 @@ fn a_file_that_is_too_large_is_not_a_key() {
     let text = |lines: usize| format!("{}{plain}", "a line before the key\n".repeat(lines));
     assert_eq!(try_read(&text(2000), None), Ok(()));
     assert_eq!(try_read(&text(3000), None), Err(UNREADABLE));
-    let long = pem("OPENSSH PRIVATE KEY", &[0; 13 * 1024]);
-    assert_eq!(try_read(&long, None), Err(UNREADABLE));
+    let mut key = decode_secret_key(&plain, None).unwrap();
+    for (comment, expected) in [(11 * 1024, Ok(())), (13 * 1024, Err(UNREADABLE))] {
+        key.set_comment("a".repeat(comment));
+        let text = key.to_openssh(LineEnding::LF).unwrap();
+        assert_eq!(try_read(&text, None), expected, "a comment of {comment} bytes");
+    }
 }
 
 /// These files have no real check of the passphrase. What a wrong one makes of them must not be
