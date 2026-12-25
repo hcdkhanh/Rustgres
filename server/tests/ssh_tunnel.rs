@@ -20,7 +20,8 @@ use rustgres::{
         catalog,
         connect::ConnConfig,
         event::{FailKind, PgFail, Tx},
-        export::Format,
+        export::{Choices, Format},
+        exports::{Exported, Order},
         import::ImportFail,
         registry::{Limits, Registry},
         session::{Options, Parts, Session},
@@ -28,6 +29,7 @@ use rustgres::{
     },
     store::SslMode::*,
 };
+use serde_json::json;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -64,6 +66,21 @@ async fn a_statement_runs_behind_the_ssh_server() {
             let from = output.rows()[0][0].as_str().unwrap().to_owned();
             assert!(hosts.contains(&from), "Postgres was called by {from}, not by {hosts:?}");
         }
+    })
+    .await;
+}
+
+/// They come from what Postgres reports by itself, and every export goes by them.
+#[tokio::test]
+async fn changed_styles_are_told_through_a_tunnel() {
+    both(|db| async move {
+        let session = through(&db, ssh(22, key())).session().await;
+        let script = "select 1; set datestyle = german; set intervalstyle = iso_8601; select 2;
+            reset datestyle; reset intervalstyle; select 3";
+        let output = run(&session, script).await.ok();
+        let styles = output.all("columns").into_iter().map(|event| event.get("styles").cloned());
+        let changed = json!({ "date": "German, DMY", "interval": "iso_8601" });
+        assert_eq!(styles.collect::<Vec<_>>(), [None, Some(changed), None]);
     })
     .await;
 }
@@ -181,13 +198,18 @@ async fn a_time_limit_an_export_an_import_and_the_catalog() {
         let read = async {
             let mut file = Vec::new();
             while let Some(part) = parts.recv().await {
-                file.extend(part.unwrap());
+                file.extend(part);
             }
             String::from_utf8(file).unwrap()
         };
-        let export = session.export(result, Format::Csv, "key".into(), out);
-        let (file, ()) = tokio::join!(read, export);
+        let choices = Choices { format: Format::Csv, table: None, harmless_formulas: false };
+        let order = Order { result_id: result, name: "t".into(), choices };
+        let key = session.prepare_export(order).await.unwrap();
+        let download = session.begin_export(&key).unwrap();
+        let (file, ()) = tokio::join!(read, session.export(download, out));
         assert_eq!(file.lines().count(), 200_001);
+        let end = session.export_end(&key).await.unwrap();
+        assert_eq!(end, Exported { rows: 200_000, error: None });
 
         let client = catalog::open(&db.config).await.unwrap();
         let objects = catalog::objects(&client, "public").await.unwrap();
