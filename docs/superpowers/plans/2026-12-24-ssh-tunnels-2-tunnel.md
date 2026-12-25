@@ -61,7 +61,7 @@ Read in its source. Whatever the tunnel depends on is tried in task 1.
 
 The process never had more than 67 MB.
 
-A file may have 64 KB, and the key in it 16 KB.
+A file may have 64 KB, and the key in it 16 KB. Two keys are opened at once, and whoever waits for that gives up after 10 seconds. A key that nobody waits for any more is still opened to the end, in a thread of its own, because it cannot be stopped. The program does not wait for it when it ends.
 
 **Advisories and licences.** On 2026-12-25 none of the packages in the new `Cargo.lock` had a known advisory. All licences are permissive. It grows from 184 packages to 279, some of them only for Windows.
 
@@ -87,6 +87,7 @@ A file may have 64 KB, and the key in it 16 KB.
 | Passphrase wrong | The passphrase does not open the private key. |
 | Key file not readable | This is not a private key that Rustgres can read. |
 | Key too costly | Opening this private key would take too much time or memory. Encrypt it again with the usual settings. |
+| Key takes too long | Opening the private key took more than 10 seconds. |
 | Old encrypted PEM file | The private key is encrypted in an old way. Convert it with: `ssh-keygen -p -f <file>` |
 | Lost during the login or while in use | The SSH connection to `bastion:22` was lost. |
 
@@ -140,7 +141,7 @@ Written to be thrown away, and not committed. Tests that prove useful come back 
 
 ## Task 3: login
 
-- [ ] Tests first for reading keys, then the reader. It runs outside the async threads, because opening an encrypted key is slow on purpose. Commit.
+- [ ] Tests first for reading keys, then the reader. It runs in a thread of its own, because opening an encrypted key is slow on purpose. Commit.
 - [ ] Tests first for the key check, with the server inside the tests noting what it received: an unknown key and a changed key end before the user name, and an approved one is the only kind that is asked for. Then `Tunnel::open`, the methods to log in, and each message of the design's table and the one above. Commit.
 
 ## Task 4: streams and sharing

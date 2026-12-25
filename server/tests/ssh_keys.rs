@@ -1,8 +1,18 @@
 //! Reading private keys, as `ssh-keygen`, `openssl` and `puttygen` write them.
 
 use data_encoding::BASE64;
-use rustgres::{pg::tunnel::key::read, secret::Secret};
-use std::fs;
+use rustgres::{
+    pg::{
+        event::PgFail,
+        tunnel::{Login, SshServer, Tunnel, key::read},
+    },
+    secret::Secret,
+};
+use std::{
+    fs,
+    time::{Duration, Instant},
+};
+use tokio::{runtime::Runtime, task::JoinSet, time::timeout};
 
 const UNREADABLE: &str = "This is not a private key that Rustgres can read.";
 const NEEDS_PASSPHRASE: &str = "The private key needs its passphrase.";
@@ -214,4 +224,61 @@ fn what_is_not_a_key_that_can_be_used() {
             assert_eq!(try_read(text, passphrase), Err(UNREADABLE), "{text}");
         }
     }
+}
+
+/// How many threads open a key at this moment.
+fn opening() -> usize {
+    let threads = fs::read_dir("/proc/self/task").unwrap().flatten();
+    let names = threads.filter_map(|thread| fs::read_to_string(thread.path().join("comm")).ok());
+    names.filter(|name| name.trim() == "private key").count()
+}
+
+/// One test for both, because the keys of one would keep those of the other waiting.
+#[test]
+fn a_slow_key_keeps_nobody_waiting() {
+    let server = SshServer {
+        host: "127.0.0.1".into(),
+        port: 1,
+        user: "ana".into(),
+        login: Login::Key {
+            key: file("ed25519-rounds.locked").into(),
+            passphrase: Some("right".into()),
+        },
+        approved: None,
+    };
+    // The program ends like this.
+    let runtime = Runtime::new().unwrap();
+    let given_up = runtime
+        .block_on(async { timeout(Duration::from_millis(100), Tunnel::open(&server)).await });
+    assert!(given_up.is_err(), "the key is not slow enough for this test");
+    let started = Instant::now();
+    drop(runtime);
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_millis(300), "the end waited {waited:?} for the key");
+
+    // More keys than can be opened within the limit.
+    let started = Instant::now();
+    Runtime::new().unwrap().block_on(async {
+        let mut attempts = JoinSet::new();
+        for _ in 0..60 {
+            let server = server.clone();
+            attempts.spawn(async move {
+                PgFail::from(Tunnel::open(&server).await.err().unwrap()).message
+            });
+        }
+        let mut most = 0;
+        let mut messages = Vec::new();
+        while !attempts.is_empty() {
+            most = most.max(opening());
+            if let Ok(message) = timeout(Duration::from_millis(50), attempts.join_next()).await {
+                messages.push(message.unwrap().unwrap());
+            }
+        }
+        assert_eq!(most, 2, "keys were opened at once");
+        messages.sort();
+        messages.dedup();
+        let late = "Opening the private key took more than 10 seconds.";
+        assert_eq!(messages, ["Nothing answers at 127.0.0.1:1.", late]);
+    });
+    assert!(started.elapsed() < Duration::from_secs(13), "{:?}", started.elapsed());
 }

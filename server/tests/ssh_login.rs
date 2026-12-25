@@ -15,9 +15,10 @@ use rustgres::pg::{
 use std::{
     borrow::Cow,
     fs,
+    sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{io::AsyncWriteExt, net::TcpListener, task::JoinSet, time::timeout};
+use tokio::{io::AsyncWriteExt, net::TcpListener, sync::Semaphore, task::JoinSet, time::timeout};
 
 /// Why nobody could log in. What the user reads never has a secret in it.
 async fn fail(server: &SshServer) -> TunnelFail {
@@ -43,6 +44,8 @@ async fn message(server: &SshServer) -> String {
 
 #[tokio::test]
 async fn every_kind_of_key_logs_in() {
+    // Only a few keys are opened at once, and those that wait for it have 10 seconds.
+    let places = Arc::new(Semaphore::new(4));
     let mut logins = JoinSet::new();
     for entry in fs::read_dir("/keys").unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
@@ -52,7 +55,9 @@ async fn every_kind_of_key_logs_in() {
             continue;
         }
         let login = Login::Key { key: file(&name).into(), passphrase: Some("right".into()) };
+        let places = places.clone();
         logins.spawn(async move {
+            let _place = places.acquire().await;
             if let Err(fail) = Tunnel::open(&ssh(22, login)).await {
                 panic!("{name}: {}", PgFail::from(fail).message);
             }
