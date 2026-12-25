@@ -119,3 +119,36 @@ impl AsyncWrite for Wire {
         self.write(cx, |socket, cx| socket.poll_shutdown(cx))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt, duplex, split},
+        task::yield_now,
+        time::timeout,
+    };
+
+    /// The library may have nothing else that wakes it.
+    #[tokio::test(start_paused = true)]
+    async fn a_cut_wakes_those_who_wait() {
+        let (near, mut far) = duplex(10);
+        let (wire, mut cut) = wire(near);
+        let (mut reader, mut writer) = split(wire);
+        let reading = tokio::spawn(async move { reader.read_u8().await });
+        let writing = tokio::spawn(async move { writer.write_all(&[0; 100]).await });
+        yield_now().await;
+        assert!(!reading.is_finished() && !writing.is_finished());
+        assert!(timeout(Duration::from_secs(60), cut.ended()).await.is_err());
+
+        drop(cut);
+        let both = async { (reading.await.unwrap(), writing.await.unwrap()) };
+        let (read, written) = timeout(Duration::from_secs(60), both).await.expect("nobody woke");
+        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(written.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        let mut rest = Vec::new();
+        far.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest.len(), 10, "the socket is closed");
+    }
+}
