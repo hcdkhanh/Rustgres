@@ -42,13 +42,26 @@ Read in its source. Whatever the tunnel depends on is tried in task 1.
 | Lets a channel receive 2 MB in advance | Allows 512 KB. A tab that nobody reads costs less, and the others are faster |
 | Uses SHA-1 to sign with an RSA key unless told otherwise | Asks what the server accepts, uses SHA-256 if it does not say, and refuses if only SHA-1 is left |
 | Sends no sign of life while a write to the network is stuck. An import on a dead line would wait for ever | Sets `inactivity_timeout` too, which also ends a stuck write |
-| Goes on in the background when an attempt to connect is given up during the key exchange | The same setting ends it |
+| Goes on in the background when an attempt to connect is given up during the key exchange, and when a tunnel is dropped during a later one, for as long as the server says anything | Keeps hold of the TCP connection and closes it. A tunnel that nobody uses has 5 seconds to end by itself |
 | Loses track of a channel when its opening is given up. If the server agrees later, it stays open | Opens in a task of its own that closes a late channel. At most 16 of them wait, for three minutes at most |
-| Reports a login as refused, with an empty list of methods, when the connection was lost | Asks why the connection ended before it blames the login |
+| Reports a login as refused, with an empty list of methods, when the connection was lost | Asks why the connection ended before it blames the login. A server that refuses and names no other way ends it too, and that is a refusal |
 | Leaves a write waiting when a channel without room closes ([#867](https://github.com/Eugeny/russh/issues/867)) | Nothing. `tokio-postgres` reads in the same task and notices, as the trial showed |
 | Keeps a small entry for each channel that we closed first ([#865](https://github.com/Eugeny/russh/issues/865)) | Nothing. Measured in task 1 |
 
-**Key files.** A wrong passphrase has a different error for each format, and in PEM files it can look like a damaged file. A passphrase for a key that has none is an error. So the format is read from the first line, and the passphrase is only used where one is needed. Two old kinds of encrypted PEM file cannot be read: ECDSA keys, and keys encrypted with anything but AES-128. The message names the command that converts them, `ssh-keygen -p -f <file>`.
+**Key files.** A wrong passphrase has a different error for each format, and in PEM files it can look like a damaged file. A passphrase for a key that has none is an error. So Rustgres finds the beginning of the key itself, also after other text, and uses the passphrase only where one is needed. Two old kinds of encrypted PEM file cannot be read: ECDSA keys, and keys encrypted with anything but AES-128. The message names the command that converts them, `ssh-keygen -p -f <file>`.
+
+**Costly keys.** A file says itself how much time and memory its passphrase takes, and the library does what it says. A small file could ask for a terabyte. So Rustgres reads these settings first and refuses what is beyond a limit. Measured several times in a release build on the computer of the trial, while other programs used it too:
+
+| Way from the passphrase to the key | Limit | At the limit | Usual |
+|---|---|---|---|
+| bcrypt (OpenSSH) | 500 rounds | 3.1 to 4.9 s | 24 rounds, 0.15 s. `ssh-keygen -a 200`: 1.1 to 2.5 s |
+| PBKDF2 (PEM) | 5 million rounds | 0.9 to 1.5 s with SHA-256, 2.3 to 5.4 s with SHA-512 | 2,048 rounds, 0.6 ms |
+| scrypt (PEM) | 64 MB, gone through 16 times | 2.8 to 5.0 s | 16 MB once, 0.04 s |
+| Argon2 (PuTTY) | 64 MB, gone through 32 times | 3.4 to 6.8 s | 8 MB 13 times, 0.2 s |
+
+The process never had more than 67 MB.
+
+A file may have 64 KB, and the key in it 16 KB. Two keys are opened at once, and whoever waits for that gives up after 10 seconds. A key that nobody waits for any more is still opened to the end, in a thread of its own, because it cannot be stopped. The program does not wait for it when it ends.
 
 **Advisories and licences.** On 2026-12-25 none of the packages in the new `Cargo.lock` had a known advisory. All licences are permissive. It grows from 184 packages to 279, some of them only for Windows.
 
@@ -73,6 +86,8 @@ Read in its source. Whatever the tunnel depends on is tried in task 1.
 | Passphrase missing | The private key needs its passphrase. |
 | Passphrase wrong | The passphrase does not open the private key. |
 | Key file not readable | This is not a private key that Rustgres can read. |
+| Key too costly | Opening this private key would take too much time or memory. Encrypt it again with the usual settings. |
+| Key takes too long | Opening the private key took more than 10 seconds. |
 | Old encrypted PEM file | The private key is encrypted in an old way. Convert it with: `ssh-keygen -p -f <file>` |
 | Lost during the login or while in use | The SSH connection to `bastion:22` was lost. |
 
@@ -126,7 +141,7 @@ Written to be thrown away, and not committed. Tests that prove useful come back 
 
 ## Task 3: login
 
-- [ ] Tests first for reading keys, then the reader. It runs outside the async threads, because opening an encrypted key is slow on purpose. Commit.
+- [ ] Tests first for reading keys, then the reader. It runs in a thread of its own, because opening an encrypted key is slow on purpose. Commit.
 - [ ] Tests first for the key check, with the server inside the tests noting what it received: an unknown key and a changed key end before the user name, and an approved one is the only kind that is asked for. Then `Tunnel::open`, the methods to log in, and each message of the design's table and the one above. Commit.
 
 ## Task 4: streams and sharing

@@ -33,7 +33,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    net::lookup_host,
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, lookup_host},
     sync::mpsc,
     task::JoinSet,
     time::{sleep, timeout},
@@ -324,6 +325,24 @@ async fn whoever_gives_up_does_not_stop_the_others() {
 
 /// The channel opens when nobody wants it any more. Without the task that waits for it, it would
 /// stay open as long as the tunnel.
+/// Whoever leaves does not wait until the last of it is on its way.
+#[tokio::test]
+async fn what_was_written_last_arrives() {
+    let odd = Odd::default().start().await;
+    let database = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = database.local_addr().unwrap().port();
+    let tunnel = Tunnel::open(&odd.server(key())).await.unwrap();
+    let mut stream = tunnel.stream("127.0.0.1", port).await.unwrap();
+    let (mut arriving, _) = database.accept().await.unwrap();
+    stream.write_all(&[1; 200_000]).await.unwrap();
+    stream.shutdown().await.unwrap();
+    drop((stream, tunnel));
+    let mut arrived = Vec::new();
+    let reading = arriving.read_to_end(&mut arrived);
+    timeout(SOON, reading).await.expect("it does not end").unwrap();
+    assert_eq!(arrived.len(), 200_000);
+}
+
 #[tokio::test]
 async fn a_channel_that_comes_too_late_is_closed() {
     let answers_after = Some(Duration::from_millis(500));

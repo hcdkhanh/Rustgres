@@ -15,9 +15,10 @@ use rustgres::pg::{
 use std::{
     borrow::Cow,
     fs,
+    sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{io::AsyncWriteExt, net::TcpListener, task::JoinSet, time::timeout};
+use tokio::{io::AsyncWriteExt, net::TcpListener, sync::Semaphore, task::JoinSet, time::timeout};
 
 /// Why nobody could log in. What the user reads never has a secret in it.
 async fn fail(server: &SshServer) -> TunnelFail {
@@ -43,6 +44,8 @@ async fn message(server: &SshServer) -> String {
 
 #[tokio::test]
 async fn every_kind_of_key_logs_in() {
+    // Only a few keys are opened at once, and those that wait for it have 10 seconds.
+    let places = Arc::new(Semaphore::new(4));
     let mut logins = JoinSet::new();
     for entry in fs::read_dir("/keys").unwrap() {
         let name = entry.unwrap().file_name().into_string().unwrap();
@@ -52,13 +55,15 @@ async fn every_kind_of_key_logs_in() {
             continue;
         }
         let login = Login::Key { key: file(&name).into(), passphrase: Some("right".into()) };
+        let places = places.clone();
         logins.spawn(async move {
+            let _place = places.acquire().await;
             if let Err(fail) = Tunnel::open(&ssh(22, login)).await {
                 panic!("{name}: {}", PgFail::from(fail).message);
             }
         });
     }
-    assert_eq!(logins.len(), 45);
+    assert_eq!(logins.len(), 51);
     logins.join_all().await;
 }
 
@@ -284,6 +289,36 @@ async fn silence_ends_after_ten_seconds() {
         });
     }
     timeout(Duration::from_secs(20), tests.join_all()).await.expect("it still waits");
+}
+
+/// The library takes everything that a server says for a sign of life.
+#[tokio::test]
+async fn a_server_that_only_talks_is_left() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = ssh(listener.local_addr().unwrap().port(), key());
+    let server = SshServer { host: "127.0.0.1".into(), ..server };
+    let talk = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(b"SSH-2.0-odd\r\n").await.unwrap();
+        // A message that is to be ignored, with an empty text and 6 bytes to fill it up.
+        let nothing = [0, 0, 0, 12, 6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        while stream.write_all(&nothing).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let both = async { tokio::join!(message(&server), talk).0 };
+    let message = timeout(Duration::from_secs(15), both).await.expect("it still listens");
+    assert_eq!(message, format!("127.0.0.1:{} did not answer in 10 seconds.", server.port));
+}
+
+/// Without a way to log in that is left, the connection ends at once.
+#[tokio::test]
+async fn a_refusal_that_names_nothing_is_a_refusal() {
+    let odd = Odd { methods: vec![Password], login: Reaction::RefuseAll, ..Odd::default() };
+    let odd = odd.start().await;
+    let refused = "The SSH server refused the login of ana.";
+    assert_eq!(message(&odd.server(password("wrong-word"))).await, refused);
+    assert_eq!(message(&odd.server(key())).await, refused);
 }
 
 #[tokio::test]

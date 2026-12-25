@@ -2,6 +2,7 @@
 
 pub mod key;
 mod shared;
+mod wire;
 
 pub use shared::SharedTunnel;
 
@@ -25,17 +26,24 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
+    thread,
     time::Duration,
 };
 use tokio::{
     io::{self, AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpStream, lookup_host},
-    sync::Semaphore,
+    runtime,
+    sync::{Semaphore, oneshot},
     time::timeout,
 };
+use wire::{Cut, wire};
 
 /// For the way from the first contact to the login.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// For opening a private key, which comes before that.
+const KEY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a tunnel that nobody uses any more may take to say goodbye.
+const GOODBYE: Duration = Duration::from_secs(5);
 /// How long the SSH server may be silent before it is asked for a sign of life.
 const SILENCE: Duration = Duration::from_secs(15);
 /// How many signs of life may be missing.
@@ -47,6 +55,9 @@ const WINDOW: u32 = 512 * 1024;
 const OPENINGS: usize = 16;
 /// Longer than an SSH server tries to reach a database. Linux takes 130 seconds.
 const NO_ANSWER: Duration = Duration::from_secs(180);
+
+/// Private keys that may be opened at once. Each can take all of the memory in `key.rs`.
+static OPEN_KEYS: Semaphore = Semaphore::const_new(2);
 
 const KEY_EXCHANGES: &[kex::Name] = &[
     kex::MLKEM768X25519_SHA256,
@@ -153,25 +164,28 @@ impl SshServer {
         KEY_KINDS.into_iter().filter(wanted).collect()
     }
 
-    /// Checks who the server is. Nothing about the user has been sent when this returns.
+    /// Checks who the server is. Nothing about the user has been sent when this returns. Whoever
+    /// gives up, here or later, drops the `Cut`, and that closes the connection.
     async fn greet(
         &self,
         stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         key_kinds: Vec<Algorithm>,
-    ) -> Result<Handle<KeyCheck>, Greeting> {
+    ) -> Result<(Handle<KeyCheck>, Cut), Greeting> {
         let mut config = Config::default();
         config.client_id = SshId::Standard(Cow::Borrowed("SSH-2.0-Rustgres"));
         config.window_size = WINDOW;
         config.keepalive_interval = Some(SILENCE);
         config.keepalive_max = MISSING;
         // No sign of life is asked for while a write is stuck, as in an import on a dead line. This
-        // ends it, and also an attempt that was given up while the keys were exchanged.
+        // ends it.
         config.inactivity_timeout = Some(SILENCE * (MISSING as u32 + 1));
         config.preferred.kex = Cow::Borrowed(KEY_EXCHANGES);
         config.preferred.key = Cow::Owned(key_kinds);
         let shown = Arc::new(OnceLock::new());
         let check = KeyCheck { approved: self.approved.clone(), shown: shown.clone() };
-        client::connect_stream(Arc::new(config), stream, check).await.map_err(|e| match e {
+        let (wire, cut) = wire(stream);
+        let greeted = client::connect_stream(Arc::new(config), wire, check).await;
+        greeted.map(|handle| (handle, cut)).map_err(|e| match e {
             Error::UnknownKey if let Some(key) = shown.get() => {
                 Greeting::UnknownKey(key.clone().into())
             }
@@ -209,6 +223,8 @@ impl client::Handler for KeyCheck {
 /// An open SSH connection. It closes when the last user is gone.
 pub struct Tunnel {
     handle: Handle<KeyCheck>,
+    /// There until the tunnel is dropped.
+    cut: Option<Cut>,
     /// For messages.
     address: String,
     openings: Arc<Semaphore>,
@@ -222,16 +238,13 @@ impl Tunnel {
         let proof = match &server.login {
             Login::Password(password) => Proof::Password(password),
             Login::Key { key, passphrase } => {
-                let (key, passphrase) = (key.clone(), passphrase.clone());
-                let read = move || key::read(&key, passphrase.as_ref());
-                let read = tokio::task::spawn_blocking(read).await;
-                let key = read.map_err(|_| failed(key::UNREADABLE))?.map_err(failed)?;
+                let key = read_key(key.clone(), passphrase.clone()).await?;
                 Proof::Key(Arc::new(key))
             }
         };
         let work = async {
-            let handle = Tunnel::greet(server).await?;
-            Ok(Tunnel::log_in(server, handle, proof).await?)
+            let (handle, cut) = Tunnel::greet(server).await?;
+            Ok(Tunnel::log_in(server, handle, cut, proof).await?)
         };
         timeout(LOGIN_TIMEOUT, work).await.unwrap_or_else(|_| {
             let address = server.address();
@@ -239,7 +252,7 @@ impl Tunnel {
         })
     }
 
-    async fn greet(server: &SshServer) -> Result<Handle<KeyCheck>, TunnelFail> {
+    async fn greet(server: &SshServer) -> Result<(Handle<KeyCheck>, Cut), TunnelFail> {
         let address = server.address();
         let mut greeted = server.greet(server.dial().await?, server.key_kinds()).await;
         if server.approved.is_some()
@@ -269,14 +282,24 @@ impl Tunnel {
     async fn log_in(
         server: &SshServer,
         mut handle: Handle<KeyCheck>,
+        cut: Cut,
         proof: Proof<'_>,
     ) -> Result<Arc<Tunnel>, PgFail> {
         let result = match proof {
             Proof::Password(password) => with_password(&mut handle, &server.user, password).await,
             Proof::Key(key) => with_key(&mut handle, &server.user, key).await,
         };
+        // When the connection ends, the library reports a refused login without any methods. A
+        // server may also refuse without naming any, and only then does the library end with this.
+        let was_refused = match &result {
+            Ok(Answer::Refused(methods)) if methods.is_empty() => {
+                matches!((&mut handle).await, Err(Error::NoAuthMethod))
+            }
+            _ => true,
+        };
         let tunnel = Tunnel {
             handle,
+            cut: Some(cut),
             address: server.address(),
             openings: Arc::new(Semaphore::new(OPENINGS)),
             is_deaf: AtomicBool::new(false),
@@ -290,10 +313,7 @@ impl Tunnel {
             Ok(Answer::OldSignature) => {
                 Err(failed("The SSH server only offers methods that are no longer safe."))
             }
-            // When the connection ends, the library reports a refused login without any methods.
-            Ok(Answer::Refused(methods)) if !methods.is_empty() || !tunnel.is_closed() => {
-                Err(refused(&server.user, &methods))
-            }
+            Ok(Answer::Refused(methods)) if was_refused => Err(refused(&server.user, &methods)),
             Ok(Answer::Refused(_)) | Err(_) => Err(tunnel.lost()),
         }
     }
@@ -357,6 +377,37 @@ impl Tunnel {
     fn lost(&self) -> PgFail {
         failed(format!("The SSH connection to {} was lost.", self.address))
     }
+}
+
+impl Drop for Tunnel {
+    /// The library sends what is left and closes the connection. A server that never finishes an
+    /// exchange of keys could keep it from that.
+    fn drop(&mut self) {
+        // Without a runtime, the library's task has ended too.
+        if let (Some(mut cut), Ok(runtime)) = (self.cut.take(), runtime::Handle::try_current()) {
+            runtime.spawn(async move {
+                let _ = timeout(GOODBYE, cut.ended()).await;
+            });
+        }
+    }
+}
+
+/// Opens a private key, which is slow on purpose for some.
+async fn read_key(key: Secret, passphrase: Option<Secret>) -> Result<PrivateKey, PgFail> {
+    let work = async {
+        let place = OPEN_KEYS.acquire().await;
+        let (done, result) = oneshot::channel();
+        // It goes on when nobody waits any more, and `key.rs` limits for how long. Not a thread of
+        // Tokio's, because the program would wait for it when it ends.
+        let started = thread::Builder::new().name("private key".into()).spawn(move || {
+            let _place = place;
+            let _ = done.send(key::read(&key, passphrase.as_ref()));
+        });
+        started.map_err(|e| failed(format!("Cannot open the private key: {e}")))?;
+        result.await.map_err(|_| failed(key::UNREADABLE))?.map_err(failed)
+    };
+    let late = || failed("Opening the private key took more than 10 seconds.");
+    timeout(KEY_TIMEOUT, work).await.unwrap_or_else(|_| Err(late()))
 }
 
 /// What is ready to be sent.

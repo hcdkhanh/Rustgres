@@ -200,6 +200,8 @@ pub struct Odd {
 pub enum Reaction {
     Accept,
     Refuse,
+    /// Refuses it, and names no other way.
+    RefuseAll,
     /// Accepts it, and wants a second one.
     WantMore,
     HangUp,
@@ -293,6 +295,10 @@ impl Visit {
         match self.odd.login {
             Reaction::Accept => Ok(Auth::Accept),
             Reaction::Refuse => Ok(Auth::reject()),
+            Reaction::RefuseAll => Ok(Auth::Reject {
+                proceed_with_methods: Some(MethodSet::empty()),
+                partial_success: false,
+            }),
             Reaction::WantMore => Ok(Auth::Reject {
                 proceed_with_methods: Some(MethodSet::from(&[MethodKind::KeyboardInteractive][..])),
                 partial_success: true,

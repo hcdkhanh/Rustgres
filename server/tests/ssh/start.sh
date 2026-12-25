@@ -48,6 +48,21 @@ openssl pkcs8 -topk8 -in ed25519-pkcs8.plain -out ed25519-pkcs8.locked \
   -passout file:/tmp/passphrase
 openssl rsa -in rsa-pkcs1.plain -traditional -aes256 -out rsa-aes256.locked \
   -passout file:/tmp/passphrase
+# Text around the key, as from a file with a certificate.
+openssl req -x509 -key rsa-pkcs1.plain -days 3650 -subj /CN=ana -out /tmp/ana.crt
+openssl pkcs12 -export -inkey rsa-pkcs1.plain -in /tmp/ana.crt -passout file:/tmp/passphrase \
+  -out /tmp/ana.p12
+openssl pkcs12 -in /tmp/ana.p12 -passin file:/tmp/passphrase -nodes -out rsa-bag.plain
+openssl pkcs12 -in /tmp/ana.p12 -passin pass:right -passout pass:right -out rsa-bag.locked
+# Encryption that takes more work or memory than usual.
+ssh-keygen -q -t ed25519 -a 200 -f ed25519-rounds.locked -N right -C test
+cat ed25519-rounds.locked.pub >> authorized
+openssl pkcs8 -topk8 -scrypt -in ed25519-pkcs8.plain -out ed25519-scrypt.locked \
+  -passout file:/tmp/passphrase
+openssl pkcs8 -topk8 -iter 1000000 -in ed25519-pkcs8.plain -out ed25519-iter.locked \
+  -passout file:/tmp/passphrase
+puttygen ed25519-openssh.plain -O private --ppk-param memory=65536,passes=4 \
+  --new-passphrase /tmp/passphrase -o ed25519-memory.locked
 openssl dsaparam -genkey -noout -out dsa.plain 2048
 {
   printf 'ssh-ed25519 '

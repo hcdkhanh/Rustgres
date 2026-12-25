@@ -92,9 +92,10 @@ connection.
 - An import is undone. If Postgres was saving at that moment, the answer says
   that nobody can know how it ended.
 
-**Time limits.** 10 seconds for each SSH server, and 10 seconds for Postgres
-behind it. After 15 seconds of silence Rustgres asks for a sign of life. After
-three without an answer the connection counts as lost, about a minute in all.
+**Time limits.** 10 seconds to open a private key, 10 seconds for each SSH
+server, and 10 seconds for Postgres behind it. After 15 seconds of silence
+Rustgres asks for a sign of life. After three without an answer the connection
+counts as lost, about a minute in all.
 
 **Stopping a statement** needs a second connection to Postgres. The `Canceller`
 in `pg/connect.rs` opens it as a second channel, or directly without a tunnel.
@@ -123,6 +124,8 @@ variables, the approved key among them. A saved connection does the same.
 | Passphrase missing | The private key needs its passphrase. |
 | Passphrase wrong | The passphrase does not open the private key. |
 | Key file not readable | This is not a private key that Rustgres can read. |
+| Key too costly | Opening this private key would take too much time or memory. Encrypt it again with the usual settings. |
+| Key takes too long | Opening the private key took more than 10 seconds. |
 | Old encrypted PEM file | The private key is encrypted in an old way. Convert it with: `ssh-keygen -p -f <file>` |
 | Login refused | The SSH server refused the login of `ana`. It accepts: key. |
 | A code or a second login wanted | The SSH server asks for more than a key or a password. Rustgres does not support that. |

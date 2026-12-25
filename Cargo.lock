@@ -1751,9 +1751,11 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "chacha20poly1305",
+ "data-encoding",
  "futures-util",
  "getrandom 0.4.4",
  "http-body-util",
+ "pkcs8",
  "rusqlite",
  "russh",
  "rust-embed",
