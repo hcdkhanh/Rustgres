@@ -26,13 +26,19 @@
 
 ## Decisions
 
-- **A copy is what was there when its rows were.** Staged values and rows are taken at one moment, before long values are read. An edit or a new row after that does not change the copy. A new result closes the old one, and then nothing is copied.
-- **Of several copies, the newest counts.** One that still waits gives up without a word when another begins, also when the browser copies text by itself, from the editor for example. When the user leaves the window meanwhile, it gives up and says so, because another program may have copied something by then.
+- **A copy is what was on screen when its key was pressed.** Staged values are those of that moment, also when rows and long values still have to come. A new row that moves the others while rows are loading ends the copy with a message; later it changes nothing. A new result closes the old one, and then nothing is copied.
+- **A copy that waits can be stopped.** It is shown as loading. Stop and `Esc` end it in the browser and leave the server alone, because stopping the server would close the result.
+- **A result without rows is copied as its file would be:** the names in CSV, an empty list in JSON. Tab-separated text has nothing to give and says so.
+- **Of several copies, the newest counts.** One that still waits gives up without a word when another puts something on the clipboard, also when the browser copies text by itself, from the editor for example. A key that copies nothing, or a copy that fails, does not count. When the user leaves the window meanwhile, it gives up and says so, because another program may have copied something by then.
 - **Long values come in one request.** One request for each of up to 500 values would take 10 seconds at 20 ms each. `POST …/cells` takes rows with their columns and reads each row once.
-- **Limits are checked before anything is read.** A shortened value carries its size, so the 10 MB are known in advance, as are the rows and the 500 long values. The server stops at 10 MB as well, to bound its memory. The size is that of the values, so quotes and names come on top.
+- **Limits are checked before anything is read.** A shortened value carries its size, so the 10 MB are known in advance, as are the rows and the 500 long values. The server stops at 10 MB as well, to bound its memory. What separates the cells counts too, and in JSON the names and the word `null`, or millions of empty cells would count as nothing. Quotes and escapes inside a value come on top.
 - **A copy of a column that ends with NULL has one more line break.** A last line that is empty looks like the end of the line before it, and pasting ignores one line break at the end.
 - **CSV starts with the names, and JSON has them as keys,** as in a file. "Copy row with headers" stays the way to get names in tab-separated text.
 - **A long value that cannot be read any more is not copied at all,** also when it is the only cell. Before, its start was copied with a message.
+
+- **A value that starts with `=` is copied as it is.** Making such values harmless for spreadsheets is an option of exported files only. Tab-separated text has always gone to spreadsheets this way, and a changed value would be wrong when it is pasted back.
+- **Rows that are marked as deleted are copied too,** with the values that they still have. They are on screen until the deletion is applied.
+- **A staged value is copied as it was typed.** In JSON it stands without quotes only when it is a number, a boolean or JSON there; anything else is a text.
 
 For `INSERT`:
 
@@ -66,8 +72,10 @@ pub async fn cells(&self, result_id: u64, wanted: &[RowCells]) -> Result<Vec<Vec
 CSV and JSON use `POST /api/export` as it is. For `INSERT`, its body has `table`, and says that only the statements are wanted, in the way that the export branch offers. A cell `{ "default": true }` becomes `DEFAULT`. `Encoder::row` keeps its signature for the rows of a cursor, which have no such cells.
 
 ```ts
-// lib/clipboard.ts: the clipboard is asked at once, and gets the text when it is there.
-copyText(text: string | Promise<string>): Promise<void>
+// lib/clipboard.ts, in the first page load
+copyText(text: string): Promise<void>
+// lib/grid/clipboard.ts: the clipboard is asked at once, and gets the text when it is there.
+copyLater(text: Promise<string>): Promise<void>
 // lib/grid/text.ts
 toTsv(rows: (string | null)[][]): string
 // lib/grid/copy.ts

@@ -44,6 +44,9 @@ These are the rules of export and import. A single cell is copied without quotes
 because it mostly goes to other programs. A last line that is empty gets one more
 line break, or pasting would take it for the end of the line before.
 
+Rows marked as deleted are copied like the others, because they are on screen. A
+leading `=` is copied as it is: only exported files offer to make it harmless.
+
 The page remembers the cells of its last copy. When the pasted text is that copy,
 it takes the cells and not the text, so a round trip in one window is exact.
 From elsewhere, line breaks inside a value arrive as LF, because Windows changes

@@ -104,9 +104,10 @@ before it is imported, because some browsers do not try a failed import again.
 **Copying.** `grid/copy.ts` takes the selected cells as they are at that moment, has
 the server read long values in full (`Session::cells`), and writes tab-separated
 text itself. CSV and JSON come from the code that writes files. It copies
-everything or fails. `lib/clipboard.ts` asks for the clipboard at once, before the
+everything or fails. `grid/clipboard.ts` asks for the clipboard at once, before the
 text is there, because browsers forget a key press after a few seconds. The newest
-copy wins, even when an older one ends later.
+copy wins, even when an older one ends later. A copy that waits is shown as
+loading, and Stop ends it in the browser, so that the result stays open.
 
 **Importing a file.** `lib/import/` reads the file piece by piece, matches its
 columns with those of the table or drafts a new one, and sends the parts one after
