@@ -12,6 +12,11 @@ type Change =
   | { type: "delete"; key: string[]; xmin: string }
   | { type: "insert"; values: Values };
 
+interface Changes {
+  readonly inserts: { id: string; values: Values }[];
+  readonly staged: ReadonlyMap<string, Exclude<Change, { type: "insert" }>>;
+}
+
 export type RowState = "added" | "changed" | "removed" | undefined;
 
 /** Kinds of objects that have rows. */
@@ -131,13 +136,18 @@ export class Table {
     return this.failed.id === (this.inserts[row]?.id ?? this.identity(result, row)?.id);
   }
 
-  /** The staged value of a cell. `undefined` means that it has none. */
-  value(result: Result, row: number, column: number): string | null | undefined {
+  /** What is staged now. Later changes do not get into it. */
+  get changes(): Changes {
+    return { inserts: this.inserts, staged: this.staged };
+  }
+
+  /** The staged value of a cell, now or as it was. `undefined` means that it has none. */
+  value(result: Result, row: number, column: number, { inserts, staged }: Changes = this.changes): string | null | undefined {
     const name = this.column(column)?.name;
     if (name === undefined) return undefined;
-    if (row < this.inserts.length) return this.inserts[row]!.values[name];
-    if (!this.staged.size) return undefined;
-    const change = this.change(result, row);
+    if (row < inserts.length) return inserts[row]!.values[name];
+    if (!staged.size) return undefined;
+    const change = staged.get(this.identity(result, row)?.id ?? "");
     return change?.type === "update" ? change.set[name] : undefined;
   }
 

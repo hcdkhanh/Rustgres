@@ -42,16 +42,34 @@ async function selectAll(page: Page, rows: number) {
   await page.keyboard.press("Control+Shift+Home");
 }
 
-/** Holds the values that a copy asks for until `go` is called. */
-async function holdValues(page: Page) {
+/** Holds the answers of this address until `go` is called. */
+async function hold(page: Page, address: string | RegExp) {
   let go = () => {};
   const open = new Promise<void>((done) => (go = done));
-  await page.route("**/cells", async (route) => {
+  await page.route(address, async (route) => {
     await open;
     await route.continue().catch(() => {});
   });
-  const asked = page.waitForRequest("**/cells");
+  const asked = page.waitForRequest(address);
   return { asked, go };
+}
+
+/** Holds the values that a copy asks for. */
+const holdValues = (page: Page) => hold(page, "**/cells");
+
+async function command(page: Page, name: string) {
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type(name);
+  await page.keyboard.press("Enter");
+}
+
+/** Opens a table with 2,000 rows, and selects all of them. Those in the middle are not here yet. */
+async function selectMany(page: Page, backend: Backend) {
+  await backend.sql("create table many(id int primary key, name text); insert into many select g, 'name ' || g from generate_series(1, 2000) g");
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "many").click();
+  await expect(cell(page, "name 1")).toBeVisible();
+  await selectAll(page, 2000);
 }
 
 const NOTES = `create table notes(id int primary key, body text, tags text);
@@ -99,6 +117,33 @@ test("a copy is what was on screen at the press, whatever is changed while it wa
   const rows = ["9\t\t", ...[1, 2, 3].map((n) => `${n}\t${long(n, LONG)}\t`), "4\tstaged\t", "5\tshort 5\t"].join("\n");
   await expect.poll(async () => (await copied(page)) === rows).toBe(true);
   await expect(alert(page)).toHaveCount(0);
+});
+
+test("what is typed while the rows are on their way is not in the copy", async ({ workspace: page, backend }) => {
+  await selectMany(page, backend);
+  const { asked, go } = await hold(page, /\/rows\?/);
+  await page.keyboard.press("Control+c");
+  await asked;
+  await cell(page, "name 2").click();
+  await page.keyboard.type("later");
+  await page.keyboard.press("Enter");
+  await expect(cell(page, "later")).toBeVisible();
+  go();
+  const all = Array.from({ length: 2000 }, (_, i) => `${i + 1}\tname ${i + 1}`).join("\n");
+  await expect.poll(async () => (await copied(page)) === all).toBe(true);
+  await expect(alert(page)).toHaveCount(0);
+});
+
+test("rows that move while others are on their way are not copied", async ({ workspace: page, backend }) => {
+  await selectMany(page, backend);
+  const { asked, go } = await hold(page, /\/rows\?/);
+  await page.keyboard.press("Control+c");
+  await asked;
+  await button(page, "Add row").click();
+  await expect(rowHeader(page, "new")).toBeVisible();
+  go();
+  await expect(alert(page)).toContainText("Nothing was copied, because the rows changed meanwhile.");
+  expect(await copied(page)).toBe("before");
 });
 
 test("a copy ends with the result that it waits for", async ({ workspace: page }) => {
@@ -187,9 +232,7 @@ test("CSV and JSON have the selected cells, staged values and new rows", async (
   await page.keyboard.press("Enter");
   await cell(page, "4").click();
   await cell(page, 'a "b", c').click({ modifiers: ["Shift"] });
-  await page.keyboard.press("Control+k");
-  await page.keyboard.type("copy as csv");
-  await page.keyboard.press("Enter");
+  await command(page, "copy as csv");
   await expect.poll(() => copied(page)).toBe('id,body\n4,"a ""b"", c"\n');
   await expect(grid(page)).toBeFocused();
   await rowHeader(page, "new").click();

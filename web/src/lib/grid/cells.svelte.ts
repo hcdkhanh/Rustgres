@@ -35,10 +35,10 @@ export class Cells {
     return row < this.lead ? undefined : this.of.result.row(row - this.lead)?.[column];
   }
 
-  /** The staged value, or else the one in the database. */
-  current(row: number, column: number): Cell {
+  /** The staged value, or else the one in the database. `changes` are those of an earlier moment. */
+  current(row: number, column: number, changes = this.of.table?.changes): Cell {
     // A cell that is staged as NULL has a value: it is not one without a change.
-    const staged = this.of.table?.value(this.of.result, row, column);
+    const staged = this.of.table?.value(this.of.result, row, column, changes);
     return staged === undefined ? (this.stored(row, column) ?? null) : staged;
   }
 

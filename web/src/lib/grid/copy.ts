@@ -29,11 +29,12 @@ async function collect({ of, cells, selection }: GridState, { as, rows: whole, h
   const { top, bottom } = selection.range;
   const [left, right] = whole ? [0, of.result.columns.length - 1] : [selection.range.left, selection.range.right];
   if (bottom - top >= MOST_ROWS) throw new Error("Copy up to 10,000 rows at a time, or export the result.");
+  // These changes are in the copy, whatever is staged or shown while it waits.
+  const changes = of.table?.changes;
   await cells.load(top, bottom, "Nothing was copied");
-  // These cells are the copy, whatever is staged or shown while long values are read.
   const places = range(left, right + 1);
   const columns = places.map((column) => of.result.columns[column]!);
-  const shown = range(top, bottom + 1).map((row) => places.map((column) => cells.current(row, column)));
+  const shown = range(top, bottom + 1).map((row) => places.map((column) => cells.current(row, column, changes)));
   const rows = await inFull(of, shown, top - cells.lead, left);
   if (as) {
     const reply = await request("POST", "/export", { format: as, name: "copy", columns, rows });
