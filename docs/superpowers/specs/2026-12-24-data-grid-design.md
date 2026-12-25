@@ -28,8 +28,10 @@ JSON, written by the code that writes exported files. A table tab also offers
 
 - A copy takes what is on screen: staged values, and visible columns in the order
   shown. Exporting a file still writes every column in the table's order.
-- Long values are read in full first. Today a copy of several cells takes only
-  their start. If they cannot be read any more, nothing is copied.
+- Long values are read in full first. If they cannot be read any more, nothing is
+  copied. What the user changes meanwhile does not get into the copy.
+- A copy that still waits gives way to a newer one. It ends with a message when the
+  user leaves the window, because another program may have copied something.
 
 | In the grid | In copied text, and what pasting it means |
 |---|---|
@@ -39,7 +41,8 @@ JSON, written by the code that writes exported files. A table tab also offers
 | A tab, line break or quote in the text | The field is in quotes, with inner quotes doubled |
 
 These are the rules of export and import. A single cell is copied without quotes,
-because it mostly goes to other programs.
+because it mostly goes to other programs. A last line that is empty gets one more
+line break, or pasting would take it for the end of the line before.
 
 The page remembers the cells of its last copy. When the pasted text is that copy,
 it takes the cells and not the text, so a round trip in one window is exact.

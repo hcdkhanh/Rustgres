@@ -78,25 +78,25 @@ copy(grid, { as, rows, headers })
 
 ## Task 1: tab-separated text and the clipboard
 
-- [ ] Tests first in `text.test.ts`: empty text is `""`, NULL is empty, the word `NULL` stays, tab, line break and quote are quoted, a name too, and a last line that is empty. Then `toTsv`. A single cell stays without quotes. Commit.
-- [ ] `clipboard.test.ts`, then `lib/clipboard.ts`: a promise is handed to `ClipboardItem` at once, and where there is none it is waited for. A copy that waits when another begins does not replace it, whichever ends first. A failure reaches the user, also when `execCommand` says no, and leaves the clipboard alone. The old way keeps CR and works in a dialog. Commit.
-- [ ] End-to-end: the same with the clipboard of a browser, with and without HTTPS.
+- [x] Tests first in `text.test.ts`: empty text is `""`, NULL is empty, the word `NULL` stays, tab, line break and quote are quoted, a name too, and a last line that is empty. Then `toTsv`. A single cell stays without quotes. Commit.
+- [x] `clipboard.test.ts`, then `lib/clipboard.ts`: a promise is handed to `ClipboardItem` at once, and where there is none it is waited for. A copy that waits when another begins does not replace it, whichever ends first. A failure reaches the user, also when `execCommand` says no, and leaves the clipboard alone. The old way keeps CR and works in a dialog. Commit.
+- [x] End-to-end: the same with the clipboard of a browser, with and without HTTPS.
 
 ## Task 2: long values on the server
 
-- [ ] `server/tests/paging.rs`, on 15 and 19: several values of several rows, in the order asked, NULL, a row or column that does not exist, a closed result, more than 500, more than 10 MB, and the result can still be paged afterwards. Then `Session::cells`. Commit.
+- [x] `server/tests/paging.rs`, on 15 and 19: several values of several rows, in the order asked, NULL, a row or column that does not exist, a closed result, more than 500, more than 10 MB, and the result can still be paged afterwards. Then `Session::cells`. Commit.
 
 ## Task 3: long values in the grid
 
-- [ ] End-to-end tests first: a copy of cells with long values is complete, also for whole rows and across pages, and with staged values and new rows. An edit or a new row meanwhile does not change it, a new result ends it. A closed result, 10,001 rows, 501 long values and 11 MB copy nothing and suggest an export. Then `copy.ts`. Commit.
+- [x] End-to-end tests first: a copy of cells with long values is complete, also for whole rows and across pages, and with staged values and new rows. An edit or a new row meanwhile does not change it, a new result ends it. A closed result, 10,001 rows, 501 long values and 11 MB copy nothing and suggest an export. Then `copy.ts`. Commit.
 
 ## Task 4: CSV and JSON
 
-- [ ] End-to-end: the text is that of the exported file for the same rows, with repeated names, long values and staged values. Then `copy.ts`. Commit.
+- [x] End-to-end: the text is that of the exported file for the same rows, with repeated names, long values and staged values. Then `copy.ts`. Commit.
 
 ## Task 5: menu and palette
 
-- [ ] "Copy as CSV" and "Copy as JSON" after "Copy row with headers" in the menu of a cell, and in the palette. Look at the menu in both themes. End-to-end with the keyboard only. Commit.
+- [x] "Copy as CSV" and "Copy as JSON" after "Copy row with headers" in the menu of a cell, and in the palette. Look at the menu in both themes. End-to-end with the keyboard only. Commit.
 
 ## Task 6: INSERT, when the export branch is merged
 

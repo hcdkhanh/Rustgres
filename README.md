@@ -103,7 +103,8 @@ text alone if it cannot read it. **Explain** shows the plan. Before a `DROP`, a
 Click a heading to sort, or use **Filter**. Both run the query again in
 Postgres, so they cover all rows and not only the ones you see. They work for a
 single plain query, and Rustgres says why when it cannot do it. Copy cells or
-rows, move by page or scroll, and export the whole result as CSV or JSON.
+rows for a spreadsheet, as CSV or as JSON, always with their whole values. Move by
+page or scroll, and export the whole result as CSV or JSON.
 
 ### Edit rows
 

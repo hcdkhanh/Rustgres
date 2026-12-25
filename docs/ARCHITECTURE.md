@@ -40,7 +40,7 @@ connection is running. Both give up after 10 seconds without an answer.
 a time. A plain query becomes a scrollable server cursor inside a transaction,
 so only the rows on screen are worked out. Everything else runs directly. A
 query that may change data runs in full. Rows travel as NDJSON, defined in
-`pg/event.rs`, and long values are shortened until someone opens them.
+`pg/event.rs`, and long values are shortened until someone opens or copies them.
 
 **Transactions.** `Session` tracks whether one is open, failed or absent. Work
 that starts a transaction of its own must always end it, also when the browser
@@ -100,6 +100,13 @@ it through `GridTools`, which the result holds while its grid is on screen.
 the workspace is open, or with the first result when that comes earlier. Until
 then, buttons that need the grid are disabled (`gridIsHere`). The file is fetched
 before it is imported, because some browsers do not try a failed import again.
+
+**Copying.** `grid/copy.ts` takes the selected cells as they are at that moment, has
+the server read long values in full (`Session::cells`), and writes tab-separated
+text itself. CSV and JSON come from the code that writes files. It copies
+everything or fails. `lib/clipboard.ts` asks for the clipboard at once, before the
+text is there, because browsers forget a key press after a few seconds. The newest
+copy wins, even when an older one ends later.
 
 **Importing a file.** `lib/import/` reads the file piece by piece, matches its
 columns with those of the table or drafts a new one, and sends the parts one after
