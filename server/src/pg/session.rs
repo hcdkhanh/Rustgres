@@ -328,12 +328,15 @@ impl Session {
     ) -> Result<String, PgFail> {
         let statements = sql::split(statement);
         let [Statement { text, kind: Kind::Cursor, .. }] = statements.as_slice() else {
-            return Err(rejected("Only the result of a single query can be sorted or filtered."));
+            return Err(rejected(if how.is_empty() {
+                "Only the rows of a single query can be read again, because another statement could \
+                 change data."
+            } else {
+                "Only the result of a single query can be sorted or filtered."
+            }));
         };
         if sql::locks_rows(text) {
-            return Err(rejected(
-                "This query locks the rows it returns, so it is not run again to sort or filter it.",
-            ));
+            return Err(not_again("locks the rows it returns", how));
         }
         // An error must not end the transaction that is open, be it the user's or the result's.
         let holder = state.cursor.as_ref().map(|cursor| cursor.holder);
@@ -353,10 +356,7 @@ impl Session {
         let (prepared, plan) = tokio::join!(self.client.prepare(text), self.plan(text, true));
         let prepared = prepared.map_err(|e| self.fail(e))?;
         if self.side_effects(plan).await.map_err(|e| self.fail(e))? == Some(true) {
-            return Err(rejected(
-                "This query calls a function that may change data, so it is not run again to sort \
-                 or filter it.",
-            ));
+            return Err(not_again("calls a function that may change data", how));
         }
         let names: Vec<&str> = prepared.columns().iter().map(|column| column.name()).collect();
         let query = how.query(text, &names).map_err(|message| rejected(&message))?;
@@ -1360,6 +1360,12 @@ pub fn expired() -> PgFail {
 
 fn rejected(message: &str) -> PgFail {
     PgFail::new(FailKind::Rejected, message)
+}
+
+/// Why a query is not run once more, be it to refine its result or only to read the rows again.
+fn not_again(why: &str, how: &Refinement) -> PgFail {
+    let purpose = if how.is_empty() { "" } else { " to sort or filter it" };
+    rejected(&format!("This query {why}, so it is not run again{purpose}."))
 }
 
 /// What has been read of a result or page.
