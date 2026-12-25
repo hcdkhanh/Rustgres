@@ -1,0 +1,65 @@
+# Export formats, step 1: the page
+
+**Goal:** Choose one of seven formats in a small panel, and always learn whether the file is whole.
+
+**Architecture:** `lib/export.ts` has the server check an export, starts the download and asks for its end. The buttons, the commands and the panel all go through it. `ExportPanel.svelte` and `lib/export-notes.ts`, which knows what a format lacks, are downloaded when the panel is first opened.
+
+**Tech stack:** as before. No new dependency.
+
+**Spec:** [2026-12-24-export-formats-design.md](../specs/2026-12-24-export-formats-design.md). The server is [done](2026-12-24-export-formats-1-text.md) and does not change.
+
+## Cases that would hurt a user
+
+| Case | What happens |
+|---|---|
+| A failure after the browser saved a part | The page always asks for the end. The message names the file and the reason, and asks to delete the file. It does not replace a message about another file |
+| Nobody can say how it ended: Rustgres restarted, or a proxy gave up waiting | The page asks again. If no answer comes, it says that the file may be incomplete, and never stays silent |
+| An expired result | No download starts. The panel offers to read the rows again, and the loaded rows with their number. Without a first row it offers no loaded rows, where 0.2 saved a file without rows |
+| Stop, while the server checks or the browser waits | While it checks, the request is dropped and no download starts, even if the answer was on its way. Later the server ends it and says so |
+| Two exports at once | One for each tab. A tab cannot start a second one. Each message names its file |
+| A tab closed meanwhile | Closing asks first, because the file would be incomplete. So does the browser when the page is closed |
+| A refused script | The panel says why as soon as the format is chosen, with the way out. The server decides, and its answer takes the place of the note. The choices stay |
+| A late answer after the user went on | Who closed the panel gets no download. When a button finds the result expired, the panel opens only if no key was pressed and nothing was clicked since. Otherwise a message says it |
+
+## Decisions
+
+- **"CSV" and "JSON" stay beside "Export…".** The design replaces them with the one button. The task for this step asks that they keep working, so they stay until the owner says otherwise. Taking them away means deleting two lines, and the palette keeps both commands.
+- **XLSX is not mentioned** in the formula option before step 3 brings it.
+- **The option promises only what it does:** it looks at the start of a value.
+- **The panel says what the row limit in Settings cut off.** Such a file is complete as a result, but not as a table.
+- **Hidden and moved columns** do not exist yet, so nothing is said about them.
+- **The last format is kept in the browser,** as the theme and the connection are. The formula option, the schema and the table are not kept.
+
+## Interfaces
+
+```ts
+// lib/export.ts, part of the first load
+export type Format = "csv" | "tsv" | "json" | "jsonl" | "markdown" | "insert" | "copy";
+export interface Choice { format: Format; table?: { schema: string; name: string }; harmlessFormulas?: boolean }
+/** Has the server check an export. What it returns saves the file, and tells when that did not end well. */
+export function prepare(tab: Tab, result: Result, choice: Choice, signal?: AbortSignal): Promise<() => Promise<void>>;
+/** What a file would lack because Postgres does not hold the result any more, or `null`. */
+export function incomplete(result: Result): { text: string; rows: number; again: boolean } | null;
+/** CSV and JSON at once, without the panel. */
+export function exportResult(tab: Tab, format: Format): Promise<void>;
+
+// lib/export-notes.ts, part of the panel
+export function notes(format: Format, result: Result, staged: number): string[];
+export function refusal(format: Format, result: Result): string | null;
+
+// lib/app.svelte.ts
+exportPanel: null as null | { tab: Tab; result: Result; format?: Format };
+// lib/tab.svelte.ts, called by `cancel` and by closing the tab
+stopExport?: () => void;
+// lib/result.svelte.ts, sent back as they came
+styles: Styles | undefined;
+```
+
+## Tasks
+
+- [ ] **1. The two requests** (`lib/export.ts`, `api.ts`, `result.svelte.ts`, `tab.svelte.ts`, `tabs.svelte.ts`; `lib/export.test.ts`). CSV and JSON use the new routes.
+- [ ] **2. What a file lacks** (`lib/export-notes.ts` and its test).
+- [ ] **3. The panel** (`ExportPanel.svelte`, `App.svelte`, `ResultActions.svelte`, `commands.ts`; `e2e/export.spec.ts`). Radio buttons for the format, so the arrow keys choose and Enter exports. `Results.svelte`, `TableView.svelte` and `menus.ts`, which other branches change, stay as they are.
+- [ ] **4. Accessibility** (`e2e/a11y.spec.ts`): the panel with a query, with a refused script, and with an expired result, in both themes.
+- [ ] **5. Documents:** `README.md`, `docs/ARCHITECTURE.md`.
+- [ ] **6. Checks:** `npm run check`, `npm test`, `npm run build`, the first load, then the browser tests against the server. Break each rule above on purpose, and see a test notice it.
