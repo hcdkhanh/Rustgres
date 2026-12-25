@@ -32,6 +32,10 @@ JSON, written by the code that writes exported files. A table tab also offers
   copied. What the user changes meanwhile does not get into the copy.
 - A copy that still waits gives way to a newer one. It ends with a message when the
   user leaves the window, because another program may have copied something.
+- In an `INSERT`, a cell of a new row that is still open is `DEFAULT`. When another
+  session could read a value as something else, nothing is copied and the message
+  says why. That includes a date that the user has typed in any other way than
+  Postgres writes it, such as `01/02/2026` or `now`.
 
 | In the grid | In copied text, and what pasting it means |
 |---|---|

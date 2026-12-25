@@ -43,15 +43,16 @@
 For `INSERT`:
 
 - **Only the statements.** `BEGIN`, `SET LOCAL` and `COMMIT` belong to a file: in a tab with an open transaction, a pasted `COMMIT` would end it. `SET LOCAL client_encoding` is not missed, because the clipboard holds characters and not bytes.
-- **The browser leaves out the columns that Postgres always fills in.** It knows them (`writable`), so identity columns that are always generated need no `OVERRIDING SYSTEM VALUE`. When no column is left, nothing is copied and the message says so.
+- **The browser leaves out the columns that Postgres always fills in.** The columns say so (`fill`), so identity columns that are always generated need no `OVERRIDING SYSTEM VALUE`. When no column is left, nothing is copied and the message says so.
 - **A cell without a value in a new row is `DEFAULT`.** `NULL` would say something else. In the other formats it is empty or `null`, because they have no word for it.
 - **It is offered for tables and foreign tables,** as "Generate INSERT" is in the explorer, also when their rows cannot be edited.
+- **A number that is typed into a column of whole numbers must be one.** Postgres rounds `1.7` there, but refuses `'1.7'`, as it does when the change is applied. So only whole numbers stand without quotes.
 - **What is pasted means the same in another session, or it is not copied.** The next table says how. The refusals that also matter for files are in `Styles` and `Encoder::new` of the export branch, and are only tested here.
 
 | Setting of the session that read the rows | In the `INSERT` |
 |---|---|
 | `DateStyle` for output, `IntervalStyle` | Refused by `Styles::fit_a_script`, with the setting to change |
-| `DateStyle` for input, `TimeZone` | Values from Postgres are ISO and carry their offset. A staged value was typed by the user: in a column of dates or times it must be written in the same way, or the copy is refused with the name of the column, and asks to apply the change first. `01/02/2026`, `now` and a `timestamptz` without an offset would mean something else. `infinity`, `-infinity`, dates BC and years after 9999 are written by Postgres too, and are fine |
+| `DateStyle` for input, `TimeZone` | Values from Postgres are ISO and carry their offset. A staged value was typed by the user: in a column of dates or times it must be written in the same way, or the copy is refused with the name of the column, and asks to apply the change first. The columns of a table tab say whether they hold dates (`dates`), also inside types that the user has made; there every staged value is refused. `01/02/2026`, `now` and a `timestamptz` without an offset would mean something else. `infinity`, `-infinity`, dates BC and years after 9999 are written by Postgres too, and are fine |
 | `extra_float_digits` below 1 | Postgres then rounds what it sends, and nobody can tell from the text. Refused, with the setting to change. Postgres does not report this setting, so it is read together with the rows |
 | `bytea_output` | Nothing to do. Postgres reads both forms whatever the setting, and `E''` keeps the backslashes |
 | `standard_conforming_strings` off where it is pasted | Nothing to do. Every constant with a backslash is an `E''` |
@@ -108,11 +109,11 @@ copy(grid, { as, rows, headers })
 
 ## Task 6: INSERT, when the export branch is merged
 
-- [ ] `server/tests/export.rs`: only the statements, `DEFAULT`, a new statement after 500 rows and after 1 MB, no table given.
-- [ ] Values that Postgres has not read, in a column of each kind (number, boolean, `jsonb`, text, date): a quote, a backslash, a quote after a backslash, CR, LF, CRLF, `\.` and `\!` at the start of a line, `:name`, `;`, `--`, `/*`, `$$`, `1); DROP TABLE t; --`, `1e5`, `0x1F`, an empty text, a zero character. Each stands in one constant on one line: the statement is split by `sql::split` into one, and run on 15 and 19 with `standard_conforming_strings` on and off it writes exactly that text or fails with an error about its type.
-- [ ] `server/tests/export_back.rs`: every type is copied, run in a session with default settings and gives the same row. The source has each setting of the table above changed by `ALTER ROLE … SET`. What cannot be the same is refused.
-- [ ] Unit tests for the staged values of date and time columns, ranges and arrays of them included.
-- [ ] End-to-end: "Copy as INSERT" in a table tab and not for a query, staged values, a new row, a generated column, only generated columns, a read-only table.
+- [x] `server/tests/export.rs`: only the statements, `DEFAULT`, a new statement after 500 rows and after 1 MB, no table given.
+- [x] Values that Postgres has not read, in a column of each kind (number, boolean, `jsonb`, text, date): a quote, a backslash, a quote after a backslash, CR, LF, CRLF, `\.` and `\!` at the start of a line, `:name`, `;`, `--`, `/*`, `$$`, `1); DROP TABLE t; --`, `1e5`, `0x1F`, an empty text, a zero character. Each stands in one constant on one line: the statement is split by `sql::split` into one, and run on 15 and 19 with `standard_conforming_strings` on and off it writes exactly that text or fails with an error about its type.
+- [x] `server/tests/export_back.rs`: every type is copied, run in a session with default settings and gives the same row. The source has each setting of the table above changed by `ALTER ROLE … SET`. What cannot be the same is refused.
+- [x] Unit tests for the staged values of date and time columns, ranges and arrays of them included.
+- [x] End-to-end: "Copy as INSERT" in a table tab and not for a query, staged values, a new row, a generated column, only generated columns, a read-only table.
 
 ## Task 7: finish
 
