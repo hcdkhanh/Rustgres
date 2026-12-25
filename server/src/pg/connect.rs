@@ -70,9 +70,11 @@ impl Canceller {
     /// say whether it did. Fails when the server does not answer in time, because the caller may
     /// hold a tab meanwhile.
     ///
-    /// Through a tunnel, Postgres has acted on the request when this returns, so it cannot stop
-    /// what runs next. Without one it may still be on its way: the library drops the connection as
-    /// soon as it has written to it, and keeps to itself which address it was.
+    /// The request can also stop whatever the connection runs next. Through a tunnel, Postgres has
+    /// acted on it when this returns, so that can only happen to a caller that does not wait for
+    /// the end, or that lets something else run meanwhile. Without a tunnel it may still be on its
+    /// way: the library drops the connection as soon as it has written to it, and keeps to itself
+    /// which address it was.
     pub async fn cancel(&self) -> Result<(), PgFail> {
         let address = address(&self.host, self.port);
         let Some(tunnel) = &self.tunnel else {

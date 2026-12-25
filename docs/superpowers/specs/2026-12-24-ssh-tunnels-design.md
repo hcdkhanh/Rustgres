@@ -99,8 +99,10 @@ counts as lost, about a minute in all.
 
 **Stopping a statement** needs a second connection to Postgres. The `Canceller`
 in `pg/connect.rs` opens it as a second channel, or directly without a tunnel.
-Through a tunnel it also waits until Postgres has the request, so that a late one
-cannot stop the next statement.
+Through a tunnel it also waits until Postgres has the request. A late request can
+still stop the next statement of the tab: a statement that ends by itself does
+not wait for it, and neither does the next one. That is so without a tunnel too,
+and a change of its own will end it for both.
 
 **TLS to Postgres** works as before, inside the tunnel. `verify-full` compares
 the certificate with the database's host, never with the SSH host. If the
