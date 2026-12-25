@@ -7,7 +7,7 @@ use super::{
     edit::ApplyFail,
     event::{
         Cell, ColumnInfo, Depends, End, Event, FailKind, Fill, LONG_VALUES, PgFail, Styles, Tx,
-        TypeParts, char_position, unexplained,
+        TypeParts, char_position, holds_dates, unexplained,
     },
     export::Encoder,
     exports::{BEGIN_WITHIN, Download, Exported, Exports, NotBegun, Order},
@@ -608,8 +608,9 @@ impl Session {
             .iter()
             .map(|c| ColumnInfo::new(c.name(), c.type_(), parts))
             .collect();
-        for (column, fill) in columns.iter_mut().zip(&state.fills) {
+        for ((column, fill), of) in columns.iter_mut().zip(&state.fills).zip(prepared.columns()) {
             column.fill = *fill;
+            column.dates = holds_dates(of.type_(), parts);
         }
         let floats: Vec<bool> =
             prepared.columns().iter().map(|c| Depends::Floats.is_in(c.type_(), parts)).collect();

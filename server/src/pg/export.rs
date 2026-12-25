@@ -67,6 +67,7 @@ pub struct Target {
 /// What a column's values are, where that decides how they are written.
 #[derive(Clone, Copy)]
 enum Kind {
+    Integer,
     Number,
     Boolean,
     Json,
@@ -76,7 +77,8 @@ enum Kind {
 impl Kind {
     fn of(column: &ColumnInfo) -> Kind {
         match column.type_name.as_str() {
-            "int2" | "int4" | "int8" | "numeric" | "float4" | "float8" | "oid" => Kind::Number,
+            "int2" | "int4" | "int8" | "oid" => Kind::Integer,
+            "numeric" | "float4" | "float8" => Kind::Number,
             "bool" => Kind::Boolean,
             "json" | "jsonb" => Kind::Json,
             _ => Kind::Text,
@@ -176,6 +178,12 @@ impl Encoder {
     }
 
     pub fn row(&mut self, values: &[Option<&str>]) -> Vec<u8> {
+        self.row_with(values, |_| false)
+    }
+
+    /// Writes a row that may lack values, which is not the same as NULL. Only an `INSERT` can say
+    /// that Postgres shall fill them in.
+    pub fn row_with(&mut self, values: &[Option<&str>], lacks: impl Fn(usize) -> bool) -> Vec<u8> {
         match &mut self.writer {
             Writer::Delimited(how) => {
                 let field = |(column, value): (&Column, &Option<&str>)| {
@@ -202,7 +210,7 @@ impl Encoder {
             Writer::Markdown => {
                 table_line(values.iter().map(|v| v.map_or(b"*NULL*".to_vec(), markdown)))
             }
-            Writer::Script(script) => script.row(values),
+            Writer::Script(script) => script.row(values, lacks),
         }
     }
 
@@ -231,7 +239,7 @@ impl Delimited {
 
     fn value(&self, kind: Kind, text: &str) -> Vec<u8> {
         match kind {
-            Kind::Number => self.plain(text),
+            Kind::Integer | Kind::Number => self.plain(text),
             Kind::Boolean | Kind::Json | Kind::Text => self.text(text),
         }
     }
@@ -274,7 +282,9 @@ fn object(columns: &[Column], values: &[Option<&str>], out: &mut Vec<u8>) {
         out.extend(&column.head);
         match (column.kind, value) {
             (_, None) => out.extend(b"null"),
-            (Kind::Number, Some(text)) if is_number(text) => out.extend(text.as_bytes()),
+            (Kind::Integer | Kind::Number, Some(text)) if is_number(text) => {
+                out.extend(text.as_bytes())
+            }
             (Kind::Boolean, Some("t" | "true")) => out.extend(b"true"),
             (Kind::Boolean, Some("f" | "false")) => out.extend(b"false"),
             (Kind::Json, Some(text)) if is_json(text) => out.extend(text.as_bytes()),

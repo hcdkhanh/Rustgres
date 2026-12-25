@@ -241,6 +241,21 @@ async fn every_type_is_read_back() {
                     client.batch_execute("truncate target").await.unwrap();
                 }
             }
+            if !more {
+                // As the grid copies them: only the statements, for a session with other settings.
+                let choices = json!({ "format": "insert", "table": table, "bare": true });
+                let copy = export(&app, "table", &read, choices).await;
+                let copy = String::from_utf8(copy).unwrap();
+                assert!(copy.starts_with("INSERT INTO ") && copy.ends_with(");\n"));
+                let other = "set datestyle = 'SQL, DMY'; set intervalstyle = 'sql_standard';
+                             set timezone = 'Asia/Kathmandu'; set bytea_output = 'escape';
+                             set search_path = pg_catalog; begin";
+                run(&app, &id, "script", other).await.ok();
+                run(&app, &id, "script", &copy).await.ok();
+                run(&app, &id, "script", "commit").await.ok();
+                same(&client, "source", "target", "a copy").await;
+                client.batch_execute("truncate target").await.unwrap();
+            }
         }
     })
     .await;
