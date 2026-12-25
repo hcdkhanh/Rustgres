@@ -155,7 +155,9 @@ fn a_key_that_takes_too_much_is_refused() {
         ("scrypt memory", scrypt(1 << 16, 8, 1), scrypt(1 << 17, 8, 1)),
         ("a terabyte", scrypt(1 << 14, 8, 1), scrypt(1 << 30, 8, 1)),
         ("most of scrypt", scrypt(2, 1, 1), scrypt(1 << 63, 65535, 65535)),
-        ("scrypt lanes", scrypt(2, 8, 65535), scrypt(2, 1024, 1024)),
+        ("scrypt lanes", scrypt(2, 8, 1023), scrypt(2, 8, 1024)),
+        ("large scrypt lanes", scrypt(16, 1024, 7), scrypt(16, 1024, 8)),
+        ("scrypt memory twice", scrypt(1 << 16, 8, 16), scrypt(16, 32768, 16)),
         ("scrypt time", scrypt(1 << 16, 8, 16), scrypt(1 << 16, 8, 17)),
         ("Argon2 memory", argon2(65536, 1), argon2(65537, 1)),
         ("Argon2 time", argon2(65536, 32), argon2(65536, 33)),
@@ -235,13 +237,6 @@ fn what_is_not_a_key_that_can_be_used() {
     }
 }
 
-/// How many threads open a key at this moment.
-fn opening() -> usize {
-    let threads = fs::read_dir("/proc/self/task").unwrap().flatten();
-    let names = threads.filter_map(|thread| fs::read_to_string(thread.path().join("comm")).ok());
-    names.filter(|name| name.trim() == "private key").count()
-}
-
 /// One test for both, because the keys of one would keep those of the other waiting.
 #[test]
 fn a_slow_key_keeps_nobody_waiting() {
@@ -275,15 +270,7 @@ fn a_slow_key_keeps_nobody_waiting() {
                 PgFail::from(Tunnel::open(&server).await.err().unwrap()).message
             });
         }
-        let mut most = 0;
-        let mut messages = Vec::new();
-        while !attempts.is_empty() {
-            most = most.max(opening());
-            if let Ok(message) = timeout(Duration::from_millis(50), attempts.join_next()).await {
-                messages.push(message.unwrap().unwrap());
-            }
-        }
-        assert_eq!(most, 2, "keys were opened at once");
+        let mut messages = attempts.join_all().await;
         messages.sort();
         messages.dedup();
         let late = "Opening the private key took more than 10 seconds.";

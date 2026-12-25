@@ -27,6 +27,8 @@ const BCRYPT_ROUNDS: u32 = 500;
 const PBKDF2_ROUNDS: u32 = 5_000_000;
 /// In bytes.
 const MEMORY: u64 = 64 * 1024 * 1024;
+/// What scrypt takes beside that. The usual settings need 2 KB.
+const SCRYPT_REST: u64 = 1024 * 1024;
 /// The memory in bytes, times how often it is gone through.
 const SCRYPT_WORK: u64 = 16 * MEMORY;
 const ARGON2_WORK: u64 = 32 * MEMORY;
@@ -105,8 +107,10 @@ fn read_pkcs8(bytes: &[u8], passphrase: Option<&str>) -> Result<PrivateKey> {
         Kdf::Scrypt(kdf) => {
             let (n, p) = (kdf.cost_parameter, u64::from(kdf.parallelization));
             let block = 128 * u64::from(kdf.block_size);
-            // It takes two pieces of memory, one with `n` blocks and one with `p`.
-            n.max(p).saturating_mul(block) > MEMORY || n.saturating_mul(block * p) > SCRYPT_WORK
+            // It takes three pieces of memory: `n` blocks, `p` blocks, and one more.
+            n.saturating_mul(block) > MEMORY
+                || (p + 1) * block > SCRYPT_REST
+                || n.saturating_mul(block * p) > SCRYPT_WORK
         }
         _ => true,
     };
