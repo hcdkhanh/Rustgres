@@ -90,7 +90,7 @@ serve() { # port, whose host keys, further options
     -h /etc/ssh/host-$server-ed25519 -h /etc/ssh/host-$server-ecdsa \
     -h /etc/ssh/host-$server-rsa \
     -o AuthorizedKeysFile=/keys/authorized -o StrictModes=no -o UsePAM=yes \
-    -o MaxStartups=200 -o PerSourcePenalties=no "$@" &
+    -o MaxStartups=200:100:200 -o PerSourcePenalties=no "$@" &
 }
 # The usual server, only passwords, only questions, only keys and no way on, other host keys.
 serve 22 a -o PasswordAuthentication=yes -o KbdInteractiveAuthentication=yes
