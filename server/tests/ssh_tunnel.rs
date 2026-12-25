@@ -9,7 +9,10 @@ use common::{
     both, both_with_tls, collect,
     importing::{NO_CONNECTION, begin, outcome, same},
     run,
-    ssh::{Line, Network, Odd, PASSWORD, Reaction, Running, file, key, password, ssh, through},
+    ssh::{
+        Line, Network, Odd, PASSWORD, Reaction, Running, file, key, password, public_key, ssh,
+        through,
+    },
 };
 use russh::MethodKind;
 use rustgres::{
@@ -146,9 +149,12 @@ async fn what_the_database_or_the_way_to_it_refuses() {
         assert_eq!(fail.sqlstate.as_deref(), Some("28P01"), "{}", fail.message);
 
         // Nobody could ask the user about a key here.
-        let unknown = through(&db, SshServer { approved: None, ..ssh(22, key()) });
-        let expected = "The key of ssh:22 is not approved. No login was sent.";
-        assert_eq!(refused(&unknown).await.message, expected);
+        let changed = Some(public_key("host-b-ed25519.pub"));
+        for (approved, how) in [(None, "is not approved"), (changed, "has changed")] {
+            let unknown = through(&db, SshServer { approved, ..ssh(22, key()) });
+            let expected = format!("The key of ssh:22 {how}. No login was sent.");
+            assert_eq!(refused(&unknown).await.message, expected);
+        }
     })
     .await;
 }
