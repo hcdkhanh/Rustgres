@@ -197,6 +197,25 @@ async fn what_is_missing_is_said_before_anybody_is_contacted() {
     assert_eq!(server.heard(), LOGIN);
 }
 
+/// The saved passphrase belongs to the saved key.
+#[tokio::test]
+async fn a_new_key_is_tested_without_the_saved_passphrase() {
+    let app = App::new().login().await;
+    let server = Odd { methods: vec![MethodKind::PublicKey], ..Odd::default() }.start().await;
+    let mut form = with(&behind(&server), "approvedKey", json!(made_public(9)));
+    form["ssh"]["login"] = json!("key");
+    form["ssh"]["privateKey"] = json!(made_file(1, Some("open-it")));
+    form["ssh"]["passphrase"] = json!("open-it");
+    let id = app.post("/api/connections", form.clone()).await.ok().json()["id"].clone();
+    let mut form = with(&of_saved(&form, &id), "passphrase", json!(null));
+    form["ssh"]["privateKey"] = json!(made_file(2, Some("open-it")));
+    let answer = app.post(TEST, form.clone()).await;
+    assert_eq!(answer.json()["error"]["message"], "The private key needs its passphrase.");
+    assert!(server.heard().is_empty());
+    form["ssh"]["privateKey"] = json!(null);
+    assert_let_in(&app.post(TEST, form).await);
+}
+
 /// The usual way, from the first test to a statement.
 #[tokio::test]
 async fn a_connection_is_made_through_an_ssh_server() {

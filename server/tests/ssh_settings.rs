@@ -7,7 +7,7 @@ use common::{
     app::{App, Response},
     ssh::{made_file, made_public},
 };
-use rustgres::{secret::Secret, store::Store};
+use rustgres::{pg::tunnel::key::read, secret::Secret, store::Store};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -385,6 +385,25 @@ async fn two_changes_at_once_do_not_mix_two_ssh_servers() {
         let other = made_file(2, None);
         assert_eq!(saved.secrets().await, some(["db-secret", "", &other, ""]));
         saved.app.delete(&format!("/api/connections/{}", id.as_str().unwrap())).await.ok();
+    }
+}
+
+/// One brings another key, and the other a passphrase for the saved one.
+#[tokio::test]
+async fn two_changes_at_once_do_not_mix_a_key_and_a_passphrase() {
+    let mut saved = Saved::new().await;
+    let id = saved.create(&form()).await["id"].clone();
+    for _ in 0..30 {
+        saved.update(&id, &form()).await.ok();
+        let (mut key, mut passphrase) = (unchanged(form()), unchanged(form()));
+        key["ssh"]["privateKey"] = json!(made_file(2, Some("two")));
+        key["ssh"]["passphrase"] = json!("two");
+        passphrase["ssh"]["passphrase"] = json!("open-it");
+        let (first, _) = tokio::join!(saved.update(&id, &key), saved.update(&id, &passphrase));
+        first.ok();
+        let [_, _, key, passphrase] = saved.secrets().await;
+        let (key, passphrase) = (Secret::from(key.unwrap()), passphrase.map(Secret::from));
+        assert!(read(&key, passphrase.as_ref()).is_ok(), "they do not belong together");
     }
 }
 
