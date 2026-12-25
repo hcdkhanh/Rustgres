@@ -58,7 +58,7 @@ async fn every_kind_of_key_logs_in() {
             }
         });
     }
-    assert_eq!(logins.len(), 47);
+    assert_eq!(logins.len(), 51);
     logins.join_all().await;
 }
 

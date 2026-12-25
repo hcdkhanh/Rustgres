@@ -48,7 +48,20 @@ Read in its source. Whatever the tunnel depends on is tried in task 1.
 | Leaves a write waiting when a channel without room closes ([#867](https://github.com/Eugeny/russh/issues/867)) | Nothing. `tokio-postgres` reads in the same task and notices, as the trial showed |
 | Keeps a small entry for each channel that we closed first ([#865](https://github.com/Eugeny/russh/issues/865)) | Nothing. Measured in task 1 |
 
-**Key files.** A wrong passphrase has a different error for each format, and in PEM files it can look like a damaged file. A passphrase for a key that has none is an error. So the format is read from the first line, and the passphrase is only used where one is needed. Two old kinds of encrypted PEM file cannot be read: ECDSA keys, and keys encrypted with anything but AES-128. The message names the command that converts them, `ssh-keygen -p -f <file>`.
+**Key files.** A wrong passphrase has a different error for each format, and in PEM files it can look like a damaged file. A passphrase for a key that has none is an error. So Rustgres finds the beginning of the key itself, also after other text, and uses the passphrase only where one is needed. Two old kinds of encrypted PEM file cannot be read: ECDSA keys, and keys encrypted with anything but AES-128. The message names the command that converts them, `ssh-keygen -p -f <file>`.
+
+**Costly keys.** A file says itself how much time and memory its passphrase takes, and the library does what it says. A small file could ask for a terabyte. So Rustgres reads these settings first and refuses what is beyond a limit. Measured several times in a release build on the computer of the trial, while other programs used it too:
+
+| Way from the passphrase to the key | Limit | At the limit | Usual |
+|---|---|---|---|
+| bcrypt (OpenSSH) | 500 rounds | 3.1 to 4.9 s | 24 rounds, 0.15 s. `ssh-keygen -a 200`: 1.1 to 2.5 s |
+| PBKDF2 (PEM) | 5 million rounds | 0.9 to 1.5 s with SHA-256, 2.3 to 5.4 s with SHA-512 | 2,048 rounds, 0.6 ms |
+| scrypt (PEM) | 64 MB, gone through 16 times | 2.8 to 5.0 s | 16 MB once, 0.04 s |
+| Argon2 (PuTTY) | 64 MB, gone through 32 times | 3.4 to 6.8 s | 8 MB 13 times, 0.2 s |
+
+The process never had more than 67 MB.
+
+A file may have 64 KB, and the key in it 16 KB.
 
 **Advisories and licences.** On 2026-12-25 none of the packages in the new `Cargo.lock` had a known advisory. All licences are permissive. It grows from 184 packages to 279, some of them only for Windows.
 
@@ -73,6 +86,7 @@ Read in its source. Whatever the tunnel depends on is tried in task 1.
 | Passphrase missing | The private key needs its passphrase. |
 | Passphrase wrong | The passphrase does not open the private key. |
 | Key file not readable | This is not a private key that Rustgres can read. |
+| Key too costly | Opening this private key would take too much time or memory. Encrypt it again with the usual settings. |
 | Old encrypted PEM file | The private key is encrypted in an old way. Convert it with: `ssh-keygen -p -f <file>` |
 | Lost during the login or while in use | The SSH connection to `bastion:22` was lost. |
 

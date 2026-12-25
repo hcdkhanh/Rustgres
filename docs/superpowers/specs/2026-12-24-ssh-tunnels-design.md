@@ -123,6 +123,7 @@ variables, the approved key among them. A saved connection does the same.
 | Passphrase missing | The private key needs its passphrase. |
 | Passphrase wrong | The passphrase does not open the private key. |
 | Key file not readable | This is not a private key that Rustgres can read. |
+| Key too costly | Opening this private key would take too much time or memory. Encrypt it again with the usual settings. |
 | Old encrypted PEM file | The private key is encrypted in an old way. Convert it with: `ssh-keygen -p -f <file>` |
 | Login refused | The SSH server refused the login of `ana`. It accepts: key. |
 | A code or a second login wanted | The SSH server asks for more than a key or a password. Rustgres does not support that. |
