@@ -42,7 +42,14 @@ sessions, imports and catalog of a saved connection share one SSH connection.
 `pg/tunnel.rs` checks the server's key before it sends anything about the user,
 and logs in. `pg/tunnel/shared.rs` gives everybody who waits the result of one
 login. The channels keep the SSH connection open, so it closes with the last one.
-No saved connection can have an SSH server yet.
+
+- `Tunnels` finds the tunnel of a saved connection by its id. `resolve` in
+  `http/connections.rs` asks it while the stored connection is locked. So when a
+  connection is deleted, no request can open a tunnel for it that nobody ends.
+- Testing a connection uses a tunnel of its own and saves nothing. Only a test can
+  ask the user about the server's key, with a 409. Everybody else gets a failure
+  of the kind `sshKey`.
+- The form has no fields for an SSH server yet.
 
 **Running a query.** `Session::run` splits the script and runs one statement at
 a time. A plain query becomes a scrollable server cursor inside a transaction,
@@ -76,7 +83,11 @@ all of it. A preview goes the same way and always ends like that.
 **Stored data.** One SQLite connection behind a lock. Handlers reach it through
 `AppState::with_store`, which moves the work to a thread that may block.
 `store/upgrade.rs` brings older files up to date in one transaction.
-`store/crypto.rs` encrypts database passwords and the device cookie.
+`store/crypto.rs` encrypts saved passwords, private keys and the device cookie.
+Each text can only be decrypted for the purpose it was encrypted for: the secrets
+of an SSH server for its connection, host, port, user and kind.
+A connection is read and changed as a whole, with its SSH server and its secrets.
+What a change depends on is checked within the transaction that writes it.
 
 **Logging in.** `http/auth.rs` slows down wrong passwords. A login also sets a
 long-lived cookie, `rustgres_device`, that shows the browser has logged in
@@ -136,7 +147,9 @@ downloaded only when it is opened.
   texts needs a cast.
 - In the statements of an import, give every function, type and operator its
   schema. The role's search path stays in force and may put others first.
-- A saved password goes only to the host and port it was saved for.
+- A saved secret goes only where it was entered for, and never in a less safe way.
+  `http/connections/secrets.rs` decides that, for changing and for testing a
+  connection. A new setting that says who receives a secret, or how, belongs there.
 - Every field that holds a password, a key, or a text with one in it, is a
   `Secret` from `secret.rs`. It prints as stars, so keep `derive(Debug)` on the
   type around it. Never put what `expose` returns, or a part of an address that
