@@ -6,8 +6,8 @@ use serde::Serialize;
 /// What a person can compare with what `ssh-keygen -l` or the hoster says.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Shown {
-    kind: &'static str,
-    fingerprint: String,
+    pub kind: &'static str,
+    pub fingerprint: String,
 }
 
 pub fn show(key: &PublicKey) -> Shown {

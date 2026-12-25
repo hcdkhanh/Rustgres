@@ -333,6 +333,12 @@ pub async fn test(State(app): State<AppState>, Json(form): Json<Form>) -> Result
         }
         Some(id) => changed(&app, id, form).await?,
     };
+    // Opened here, because only a test can ask the user about the server's key. The connection below
+    // uses the same tunnel, which ends with it.
+    let _tunnel = match &config.ssh {
+        Some(ssh) => Some(ssh.get().await.map_err(|fail| ssh::ask(ssh.server(), fail))?),
+        None => None,
+    };
     let connected = config.connect().await?;
     let row = connected.client.query_one("SHOW server_version", &[]).await;
     let version: String =

@@ -121,7 +121,7 @@ impl From<PgFail> for TunnelFail {
 impl From<TunnelFail> for PgFail {
     fn from(fail: TunnelFail) -> Self {
         match fail {
-            TunnelFail::UnknownKey { message, .. } => failed(message),
+            TunnelFail::UnknownKey { message, .. } => PgFail::new(FailKind::SshKey, message),
             TunnelFail::Failed(fail) => fail,
         }
     }

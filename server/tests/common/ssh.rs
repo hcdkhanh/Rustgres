@@ -199,11 +199,28 @@ pub fn through(db: &TestDb, server: SshServer) -> TestDb {
     TestDb { config: ConnConfig { ssh, ..db.config.clone() }, ..db.clone() }
 }
 
+/// Where the key of an odd server comes from.
+#[derive(Clone, Copy)]
+pub enum HostKey {
+    /// A file with a private key.
+    File(&'static str),
+    /// See [`made_key`].
+    Made(u8),
+}
+
+impl HostKey {
+    fn read(self) -> PrivateKey {
+        match self {
+            HostKey::File(name) => load_secret_key(format!("/keys/{name}"), None).unwrap(),
+            HostKey::Made(number) => made_key(number),
+        }
+    }
+}
+
 /// How an odd server behaves. By default it lets everybody in and forwards every channel.
 #[derive(Clone)]
 pub struct Odd {
-    /// The file with its private key.
-    pub key: &'static str,
+    pub key: HostKey,
     pub preferred: Preferred,
     /// The ways to log in that it names. None means that nobody has to.
     pub methods: Vec<MethodKind>,
@@ -233,7 +250,7 @@ pub enum Reaction {
 impl Default for Odd {
     fn default() -> Self {
         Odd {
-            key: "ed25519-openssh.plain",
+            key: HostKey::Made(9),
             preferred: Preferred::default(),
             methods: Vec::new(),
             questions: &[],
@@ -248,7 +265,8 @@ impl Default for Odd {
 /// An odd server that runs.
 pub struct Running {
     pub port: u16,
-    key: String,
+    odd: Odd,
+    config: Arc<Mutex<Arc<Config>>>,
     heard: Arc<Mutex<Vec<String>>>,
     ended: Arc<AtomicUsize>,
 }
@@ -256,8 +274,14 @@ pub struct Running {
 impl Running {
     /// The way to this server, with its key approved.
     pub fn server(&self, login: Login) -> SshServer {
-        let approved = Some(public_key(&self.key));
+        let approved = Some(self.odd.key.read().public_key().clone());
         SshServer { host: "127.0.0.1".into(), port: self.port, approved, ..ssh(0, login) }
+    }
+
+    /// From now on it shows another key.
+    pub fn change_key(&mut self, key: HostKey) {
+        self.odd.key = key;
+        *self.config.lock().unwrap() = self.odd.config();
     }
 
     /// Everything that it was told, in order.
@@ -272,25 +296,34 @@ impl Running {
 }
 
 impl Odd {
+    fn config(&self) -> Arc<Config> {
+        let mut config = Config::default();
+        config.keys = vec![self.key.read()];
+        config.preferred = self.preferred.clone();
+        config.auth_rejection_time = Duration::ZERO;
+        config.methods = MethodSet::from(self.methods.as_slice());
+        Arc::new(config)
+    }
+
     pub async fn start(self) -> Running {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let heard = Arc::<Mutex<Vec<String>>>::default();
         let ended = Arc::<AtomicUsize>::default();
-        let key = format!("{}.pub", self.key);
-        let running = Running { port, key, heard: heard.clone(), ended: ended.clone() };
-        let mut config = Config::default();
-        config.keys = vec![load_secret_key(format!("/keys/{}", self.key), None).unwrap()];
-        config.preferred = self.preferred.clone();
-        config.auth_rejection_time = Duration::ZERO;
-        config.methods = MethodSet::from(self.methods.as_slice());
-        let config = Arc::new(config);
+        let config = Arc::new(Mutex::new(self.config()));
+        let running = Running {
+            port,
+            odd: self.clone(),
+            config: config.clone(),
+            heard: heard.clone(),
+            ended: ended.clone(),
+        };
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
                 heard.lock().unwrap().push("connected".into());
                 let visit = Visit { odd: self.clone(), heard: heard.clone(), channels: 0 };
-                let (config, ended) = (config.clone(), ended.clone());
+                let (config, ended) = (config.lock().unwrap().clone(), ended.clone());
                 tokio::spawn(async move {
                     if let Ok(session) = server::run_stream(config, stream, visit).await {
                         let _ = session.await;

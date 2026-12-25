@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::ssh::{Odd, PASSWORD, Reaction, file, key, password, public_key, ssh};
+use common::ssh::{HostKey, Odd, PASSWORD, Reaction, file, key, password, public_key, ssh};
 use russh::{
     MethodKind::{KeyboardInteractive, Password, PublicKey},
     Preferred, kex,
@@ -169,7 +169,11 @@ async fn an_unknown_key_ends_the_login_before_it_begins() {
 /// The user sees the new key, though it is of another kind.
 #[tokio::test]
 async fn a_key_of_another_kind_is_a_changed_key() {
-    let odd = Odd { key: "ecdsa256-openssh.plain", methods: vec![Password], ..Odd::default() };
+    let odd = Odd {
+        key: HostKey::File("ecdsa256-openssh.plain"),
+        methods: vec![Password],
+        ..Odd::default()
+    };
     let odd = odd.start().await;
     let approved = Some(public_key("host-a-ed25519.pub"));
     let server = SshServer { approved, ..odd.server(password(PASSWORD)) };
@@ -215,7 +219,8 @@ async fn old_methods_are_refused() {
         (own_key, "rsa-openssh.plain", Password, password(PASSWORD)),
         (login, "ed25519-openssh.plain", PublicKey, rsa),
     ] {
-        let odd = Odd { key: own, preferred, methods: vec![method], ..Odd::default() };
+        let odd =
+            Odd { key: HostKey::File(own), preferred, methods: vec![method], ..Odd::default() };
         let odd = odd.start().await;
         assert_eq!(message(&odd.server(with)).await, OLD);
         assert!(odd.heard().iter().all(|heard| heard == "connected"), "{:?}", odd.heard());

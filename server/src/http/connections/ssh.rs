@@ -2,11 +2,16 @@
 
 use crate::{
     error::ApiError,
-    pg::tunnel::{self, Login, SshServer, host_key},
+    pg::{
+        event::PgFail,
+        tunnel::{self, Login, SshServer, TunnelFail, host_key},
+    },
     secret::Secret,
     store::{SavedSsh, Secrets, SshLogin},
 };
+use axum::http::StatusCode;
 use serde::{Deserialize, Deserializer};
+use serde_json::json;
 
 type Result<T> = std::result::Result<T, ApiError>;
 
@@ -111,6 +116,27 @@ pub async fn check_key(key: &Secret, passphrase: &Option<Secret>) -> Result<()> 
     let passphrase = passphrase.clone().filter(|_| is_given(passphrase));
     let read = tunnel::read_key(key.clone(), passphrase).await;
     read.map(|_| ()).map_err(|fail| ApiError::invalid(fail.message))
+}
+
+/// Turns an unknown key into the question whether it is the right one. Whoever says yes sends the
+/// same request again, with this key as the approved one.
+pub fn ask(server: &SshServer, fail: TunnelFail) -> ApiError {
+    let TunnelFail::UnknownKey { key, message } = fail else { return PgFail::from(fail).into() };
+    let shown = host_key::show(&key);
+    let question = json!({
+        "host": server.host,
+        "port": server.port,
+        "kind": shown.kind,
+        "fingerprint": shown.fingerprint,
+        "key": host_key::write(&key),
+        "previous": server.approved.as_ref().map(host_key::show),
+    });
+    let code = match server.approved {
+        Some(_) => "ssh_key_changed",
+        None => "ssh_key_unknown",
+    };
+    let beside = Some(Box::new(("sshKey", question)));
+    ApiError { beside, ..ApiError::new(StatusCode::CONFLICT, code, message) }
 }
 
 /// The way to a server whose secrets are all there.
