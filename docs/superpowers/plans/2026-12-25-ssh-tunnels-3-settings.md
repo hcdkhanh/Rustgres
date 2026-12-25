@@ -171,6 +171,7 @@ The new `kind` lets step 4 lead from a tab to the form without reading the messa
 ## Task 1: stored data
 
 - [ ] Tests first: upgrade from 0, 1 and 2, a failed step, secrets in the file, a ciphertext moved between connections, servers and kinds. Then version 3 and the encryption. Commit.
+- [ ] Once, by hand: start the released image 0.2.0 on a file of version 3 in a volume that is thrown away. It ends with the message quoted above, and the file is unchanged.
 - [ ] Tests first: a change between reading settings and secrets, and two changes at once. Then one read and one write for the whole connection. Commit.
 
 ## Task 2: the rule for secrets
@@ -179,7 +180,7 @@ The new `kind` lets step 4 lead from a tab to the form without reading the messa
 
 ## Task 3: routes
 
-- [ ] Tests first: create, list, update and delete with a tunnel, a missing `ssh`, a key and passphrase in every combination, no secret in any answer. Then the field. Commit.
+- [ ] Tests first: create, list, update and delete with a tunnel, a missing `ssh`, a key and passphrase in every combination, no secret in any answer. A page from before the upgrade saves a connection that has a tunnel, without the field, and the tunnel stays. A connection that is sent back exactly as `GET` returned it, with the `has…` fields, is accepted and changes nothing. Then the field. Commit.
 - [ ] Tests first: first approval, a key that changes between showing and approving, a changed key, replacing it, a new host with the old approval, and what the SSH server heard each time. Then the answers. Commit.
 
 ## Task 4: one tunnel
