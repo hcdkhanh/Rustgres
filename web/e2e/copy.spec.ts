@@ -273,6 +273,13 @@ test("a result without rows gives its names, as its file does", async ({ workspa
   expect(await copied(page)).toBe("[\n]\n");
 });
 
+test("the name of a single cell is copied when it is asked for", async ({ workspace: page }) => {
+  await run(page, `select 'x' as "a"`);
+  await cell(page, "x").click({ button: "right" });
+  await menuItem(page, "Copy row with headers").click();
+  await expect.poll(() => copied(page)).toBe("a\nx");
+});
+
 test("CSV and JSON are the text of the exported file", async ({ workspace: page }) => {
   const odd = `'say "hi", ' || chr(9) || chr(10) || 'é'`;
   await run(page, `select g as n, ${odd} as a, repeat('é', 6000) || g as a, null::int as nothing, '' as empty, g = 1 as yes, 'NaN'::float8 as f, '{"k": [1.0]}'::jsonb as j
