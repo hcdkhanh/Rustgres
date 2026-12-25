@@ -29,6 +29,13 @@ export async function expire(backend: Backend) {
   expect(await reply.text()).toContain("something else");
 }
 
+/** Runs a command by its name. */
+export async function command(page: Page, name: string) {
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type(name);
+  await page.keyboard.press("Enter");
+}
+
 /** Opens the panel for exports. */
 export async function exportPanel(page: Page) {
   await button(page, "Export…").click();

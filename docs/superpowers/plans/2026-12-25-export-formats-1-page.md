@@ -2,11 +2,11 @@
 
 **Goal:** Choose one of seven formats in a small panel, and always learn whether the file is whole.
 
-**Architecture:** `lib/export.ts` has the server check an export, starts the download and asks for its end. The buttons, the commands and the panel all go through it. `ExportPanel.svelte` and `lib/export-notes.ts`, which knows what a format lacks, are downloaded when the panel is first opened.
+**Architecture:** `lib/export.ts` has the server check an export, starts the download and asks for its end. The commands and the panel all go through it. `ExportPanel.svelte` and `lib/export-notes.ts`, which knows what a format lacks, are downloaded when the panel is first opened.
 
 **Tech stack:** as before. No new dependency.
 
-**Spec:** [2026-12-24-export-formats-design.md](../specs/2026-12-24-export-formats-design.md). The server is [done](2026-12-24-export-formats-1-text.md) and does not change.
+**Spec:** [2026-12-24-export-formats-design.md](../specs/2026-12-24-export-formats-design.md). The server is [done](2026-12-24-export-formats-1-text.md). Only two things change there: what was kept for the page of 0.2 goes, and a query that is refused for reading again is not told about sorting.
 
 ## Cases that would hurt a user
 
@@ -19,11 +19,13 @@
 | Two exports at once | One for each tab. A tab cannot start a second one. Each message names its file |
 | A tab closed meanwhile | Closing asks first, because the file would be incomplete. So does the browser when the page is closed |
 | A refused script | The panel says why as soon as the format is chosen, with the way out. The server decides, and its answer takes the place of the note. The choices stay |
-| A late answer after the user went on | Who closed the panel gets no download. When a button finds the result expired, the panel opens only if no key was pressed and nothing was clicked since. Otherwise a message says it |
+| A late answer after the user went on | Who closed the panel gets no download. When a command finds the result expired, the panel opens only if no key was pressed and nothing was clicked since. Otherwise a message says it |
 
 ## Decisions
 
-- **"CSV" and "JSON" stay beside "Export…".** The design replaces them with the one button. The task for this step asks that they keep working, so they stay until the owner says otherwise. Taking them away means deleting two lines, and the palette keeps both commands.
+- **"Export…" replaces "CSV" and "JSON" above the grid,** as the owner decided. The palette keeps a command for each.
+- **Rows above 64 MB that only the browser holds** are not sent, because the server would hang up in the middle. The message says to read them with a single `SELECT`.
+- **The way of 0.2 to export is gone from the server.** A page of 0.2 that is still open after an update gets no file, and says "The export was not found." until it is loaded again.
 - **XLSX is not mentioned** in the formula option before step 3 brings it.
 - **The option promises only what it does:** it looks at the start of a value.
 - **The panel says what the row limit in Settings cut off.** Such a file is complete as a result, but not as a table.

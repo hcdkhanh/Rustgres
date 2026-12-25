@@ -105,9 +105,9 @@ Postgres, so they cover all rows and not only the ones you see. They work for a
 single plain query, and Rustgres says why when it cannot do it. Copy cells or
 rows, and move by page or scroll.
 
-**CSV** and **JSON** export the whole result at once. **Export…** also offers
-TSV, JSONL, Markdown and scripts with `INSERT` or `COPY`, and says beforehand
-what the file will not have. When Postgres has closed the result, it can read the
+**Export…** saves the whole result as CSV, TSV, JSON, JSONL, Markdown, or a script
+with `INSERT` or `COPY`, and says beforehand what the file will not have. In the
+palette, "Export CSV" and "Export JSON" do it at once. When Postgres has closed the result, it can read the
 rows again. A script is refused when another Postgres could misread its values,
 and the message says how to change the query. When a download breaks off,
 Rustgres says so, also if your browser kept a part of the file.
