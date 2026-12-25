@@ -39,7 +39,7 @@ fn text(output: &Output) -> String {
 #[track_caller]
 fn assert_absent(text: &str, secrets: &[&str]) {
     for secret in secrets {
-        assert!(!text.contains(secret), "{secret} is in: {text}");
+        assert!(!text.contains(secret), "a secret is in: {text}");
     }
 }
 
@@ -164,14 +164,34 @@ async fn failures_do_not_print_secrets() {
 }
 
 /// Addresses that are refused, each for another reason.
-const WRONG_URLS: [&str; 6] = [
+const WRONG_URLS: [&str; 11] = [
     "mysql://ana:SECRET@db/shop",
     "postgres://ana:SECRET@db:port/shop",
     "postgres://ana:SECRET@one,two/shop",
     "postgres://ana:SECRET%ff@db/shop",
     "postgres://ana@db/shop?sslmode=require;password=SECRET",
     "ana:SECRET@db/shop",
+    // The secret is only the second half of the password.
+    "postgres://ana:pa@SECRET@db/shop",
+    "postgres://ana:pa@x/SECRET@db/shop",
+    "postgres://ana:pa@SECRET/x@db/shop",
+    "postgres://ana:pa@SECRET?x@db/shop",
+    "postgres://ana:4711?SECRET@db/shop",
 ];
+
+/// Whoever starts the program with an address meant `DATABASE_URL`.
+#[cfg(unix)]
+#[test]
+fn an_unknown_argument_is_not_printed() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let data = tempfile::tempdir().unwrap();
+    let not_text = OsStr::from_bytes(b"postgres://ana:argument-secret\xff@db/shop");
+    for argument in [OsStr::new("postgres://ana:argument-secret@db/shop"), not_text] {
+        let output = program(data.path(), 1, "").arg(argument).output().unwrap();
+        assert_eq!(text(&output), "Unknown command. Use serve or healthcheck.\n");
+        assert_eq!(output.status.code(), Some(2));
+    }
+}
 
 #[test]
 fn a_wrong_database_url_is_not_printed() {

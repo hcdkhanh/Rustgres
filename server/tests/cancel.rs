@@ -4,7 +4,7 @@ mod common;
 
 use common::{
     TestDb,
-    app::{running, until},
+    app::{App, form, running, until},
     both,
     importing::{begin, same},
     run,
@@ -12,12 +12,13 @@ use common::{
 use rustgres::{
     pg::{
         connect::ConnConfig,
-        event::{Event, FailKind},
+        event::{Event, FailKind, Tx},
         import::ImportFail,
         session::{Options, Session},
     },
     store::SslMode,
 };
+use serde_json::json;
 use std::{
     sync::{
         Arc, Mutex,
@@ -29,6 +30,7 @@ use tokio::{
     io::{AsyncReadExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
     sync::mpsc,
+    task::JoinSet,
     time::timeout,
 };
 
@@ -170,6 +172,99 @@ async fn a_tab_can_be_used_after_a_stop_without_an_answer() {
         let next = timeout(LATE, run(&s, "select 1")).await.expect("the tab must be free again");
         next.ok();
         assert_eq!(between.asked(), [TLS_REQUEST]);
+    })
+    .await;
+}
+
+/// A condition: this many tabs run one of the sleeping statements.
+fn sleeping(tabs: usize) -> String {
+    format!(
+        "(SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+          AND state = 'active' AND wait_event = 'PgSleep') = {tabs}"
+    )
+}
+
+/// The browser has gone, so nobody else would stop the statement.
+#[tokio::test]
+async fn a_statement_without_a_reader_is_asked_again() {
+    both(|db| async move {
+        let mut tabs = Vec::new();
+        for script in ["select pg_sleep(60)", "do 'begin perform pg_sleep(60); end'"] {
+            for before in ["", "begin"] {
+                let between = Between::new(db.clone(), SslMode::Prefer).await;
+                let s = between.session().await;
+                run(&s, before).await.ok();
+                between.be_silent(1);
+                let events = start(&s, script, Options::default());
+                tabs.push((between, s, before, events));
+            }
+        }
+        until(&db.client().await, &sleeping(4)).await;
+        let mut stopping = JoinSet::new();
+        for (between, s, before, events) in tabs {
+            drop(events);
+            stopping.spawn(async move {
+                let next = timeout(LATE, run(&s, "select 1")).await.expect("it must be stopped");
+                assert_eq!(between.asked(), [TLS_REQUEST]);
+                if before.is_empty() {
+                    next.ok();
+                } else {
+                    // The user's transaction has failed with the statement.
+                    assert_eq!(next.one("failed")["error"]["sqlstate"], "25P02");
+                    assert_eq!(s.tx(), Tx::Failed);
+                }
+            });
+        }
+        stopping.join_all().await;
+    })
+    .await;
+}
+
+/// A saved connection with three tabs that run a statement each. Their browser stays.
+async fn three_busy_tabs(between: &Between) -> (App, String) {
+    let app = App::new().login().await;
+    let mut form = form(&between.db);
+    // Only with TLS does a request to stop wait for an answer.
+    form["sslMode"] = json!("prefer");
+    let saved = app.post("/api/connections", form).await.ok().json();
+    let id = saved["id"].as_str().unwrap().to_owned();
+    for n in 0..3 {
+        let tab =
+            json!({ "connectionId": id, "title": "t", "sql": "", "position": n, "revision": 0 });
+        app.put(&format!("/api/tabs/t{n}"), tab).await.ok();
+        let run = json!({ "connectionId": id, "script": "select pg_sleep(60)" });
+        let path = format!("/api/tabs/t{n}/run");
+        let app = app.clone();
+        tokio::spawn(async move { app.post(&path, run).await });
+    }
+    until(&between.db.client().await, &sleeping(3)).await;
+    (app, id)
+}
+
+/// Each tab waits for the server, but not for the other tabs.
+#[tokio::test]
+async fn the_tabs_of_a_deleted_connection_are_stopped_together() {
+    both(|db| async move {
+        let between = Between::new(db, SslMode::Prefer).await;
+        let (app, id) = three_busy_tabs(&between).await;
+        between.be_silent(usize::MAX);
+        let deleted = timeout(LATE, app.delete(&format!("/api/connections/{id}"))).await;
+        assert_eq!(deleted.expect("it must end").status, 204);
+    })
+    .await;
+}
+
+/// The request is dropped right after it began, as when the browser is closed.
+#[tokio::test]
+async fn a_connection_is_deleted_to_the_end() {
+    both(|db| async move {
+        let between = Between::new(db.clone(), SslMode::Prefer).await;
+        let (app, id) = three_busy_tabs(&between).await;
+        let path = format!("/api/connections/{id}");
+        let delete = app.delete(&path);
+        assert!(timeout(Duration::ZERO, delete).await.is_err(), "it was too fast");
+        until(&db.client().await, &sleeping(0)).await;
+        assert_eq!(app.get("/api/connections").await.ok().json(), json!([]));
     })
     .await;
 }
