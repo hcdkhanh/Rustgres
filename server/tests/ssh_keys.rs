@@ -154,7 +154,7 @@ fn a_key_that_takes_too_much_is_refused() {
         ("scrypt memory", scrypt(1 << 16, 8, 1), scrypt(1 << 17, 8, 1)),
         ("a terabyte", scrypt(1 << 14, 8, 1), scrypt(1 << 30, 8, 1)),
         ("most of scrypt", scrypt(2, 1, 1), scrypt(1 << 63, 65535, 65535)),
-        ("scrypt lanes", scrypt(2, 8, 65535), scrypt(2, 65535, 65535)),
+        ("scrypt lanes", scrypt(2, 8, 65535), scrypt(2, 1024, 1024)),
         ("scrypt time", scrypt(1 << 16, 8, 16), scrypt(1 << 16, 8, 17)),
         ("Argon2 memory", argon2(65536, 1), argon2(65537, 1)),
         ("Argon2 time", argon2(65536, 32), argon2(65536, 33)),
