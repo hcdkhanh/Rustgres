@@ -1,5 +1,6 @@
 import { api, ApiFail, errorText, readEvents, request, type Cell, type Column, type End } from "./api";
 import { app } from "./app.svelte";
+import type { CopyFormat } from "./grid/copy";
 import { PAGE, PageCache } from "./grid/pages";
 import type { Tab } from "./tab.svelte";
 
@@ -14,6 +15,7 @@ export interface GridTools {
   view: () => void;
   sort: (descending: boolean) => void;
   copyRow: () => void;
+  copyAs: (format: CopyFormat) => void;
   focus: () => void;
   /** Moves so that this row is the first in view. */
   goTo: (row: number) => void;

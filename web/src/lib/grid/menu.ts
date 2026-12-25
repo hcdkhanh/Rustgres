@@ -18,6 +18,8 @@ export function cellMenu(grid: GridState, at: { x: number; y: number } | Element
     { label: many ? "Copy cells" : "Copy cell", icon: "copy", shortcut: "Ctrl+C", run: () => report(copy(grid)) },
     { label: top === bottom ? "Copy row" : "Copy rows", icon: "rows", run: () => report(copy(grid, { rows: true })) },
     { label: top === bottom ? "Copy row with headers" : "Copy rows with headers", run: () => report(copy(grid, { rows: true, headers: true })) },
+    { label: "Copy as CSV", run: () => report(copy(grid, { as: "csv" })) },
+    { label: "Copy as JSON", run: () => report(copy(grid, { as: "json" })) },
     { label: "View value", icon: "open", shortcut: "Space", run: () => report(grid.viewValue()) },
     null,
     { label: "Sort ascending", shortcut: "Alt+Up", run: () => sortBy(of, column, false) },

@@ -1,6 +1,7 @@
+import { readFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
 import { expect, test as base, type Backend } from "./fixtures";
-import { button, cell, cells, editor, run, treeItem } from "./helpers";
+import { button, cell, cells, editor, menuItem, run, treeItem } from "./helpers";
 
 // What is copied is complete, or nothing is.
 
@@ -148,6 +149,48 @@ test("too much is not copied, and nothing is read for it", async ({ workspace: p
   await page.keyboard.press("Control+c");
   await expect.poll(async () => (await copied(page)).split("\n").length).toBe(601);
   expect(asked).toBe(1);
+});
+
+test("CSV and JSON are the text of the exported file", async ({ workspace: page }) => {
+  const odd = `'say "hi", ' || chr(9) || chr(10) || 'é'`;
+  await run(page, `select g as n, ${odd} as a, repeat('é', 6000) || g as a, null::int as nothing, '' as empty, g = 1 as yes, 'NaN'::float8 as f, '{"k": [1.0]}'::jsonb as j
+    from generate_series(1, 300) g`);
+  for (const format of ["CSV", "JSON"]) {
+    const waiting = page.waitForEvent("download");
+    await button(page, `Export ${format}`).click();
+    const file = (await readFile(await (await waiting).path(), "utf8")).replaceAll("\r\n", "\n");
+    await selectAll(page, 300);
+    await cells(page).first().click({ button: "right" });
+    await menuItem(page, `Copy as ${format}`).click();
+    await expect.poll(async () => (await copied(page)) === file, format).toBe(true);
+  }
+  await expect(alert(page)).toHaveCount(0);
+});
+
+test("CSV and JSON have the selected cells, staged values and new rows", async ({ workspace: page, backend }) => {
+  await openNotes(page, backend);
+  await cell(page, "short 4").click();
+  await page.keyboard.type('a "b", c');
+  await page.keyboard.press("Enter");
+  await button(page, "Add row").click();
+  await page.keyboard.type("9");
+  await page.keyboard.press("Enter");
+  await cell(page, "4").click();
+  await cell(page, 'a "b", c').click({ modifiers: ["Shift"] });
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("copy as csv");
+  await page.keyboard.press("Enter");
+  await expect.poll(() => copied(page)).toBe('id,body\n4,"a ""b"", c"\n');
+  await expect(grid(page)).toBeFocused();
+  await rowHeader(page, "new").click();
+  // With the keyboard only.
+  await page.keyboard.press("Shift+F10");
+  await expect(menuItem(page, "Copy cells")).toBeFocused();
+  for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowDown");
+  await expect(menuItem(page, "Copy as JSON")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect.poll(() => copied(page)).toBe('[\n{"id":9,"body":null,"tags":null}\n]\n');
+  await expect(grid(page)).toBeFocused();
 });
 
 test("the newest copy counts, also one that the browser makes itself", async ({ workspace: page }) => {

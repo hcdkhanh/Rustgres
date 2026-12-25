@@ -99,6 +99,8 @@ const WORKSPACE: Command[] = [
   { id: "export-json", title: "Export JSON", enabled: rows, run: () => report(exportResult(tabs.active!, "json")) },
   { id: "copy", title: "Copy selected cells", shortcut: "Ctrl+C", within: "grid", enabled: () => !!grid(), run: () => grid()!.copy() },
   { id: "copy-row", title: "Copy selected rows", enabled: () => !!grid(), run: () => grid()!.copyRow() },
+  { id: "copy-csv", title: "Copy as CSV", enabled: () => !!grid(), run: () => grid()!.copyAs("csv") },
+  { id: "copy-json", title: "Copy as JSON", enabled: () => !!grid(), run: () => grid()!.copyAs("json") },
   { id: "view", title: "View value", shortcut: "Space", within: "grid", enabled: () => !!grid(), run: () => grid()!.view() },
   { id: "end", title: "Go to last row", shortcut: "Ctrl+End", within: "grid", enabled: () => !!grid(), run: () => report(grid()!.goToEnd()) },
   { id: "add-row", title: "Add row", enabled: () => !!editing(), run: () => editing()!.addRow() },

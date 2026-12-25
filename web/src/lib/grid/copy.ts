@@ -1,4 +1,4 @@
-import { api, type Cell } from "../api";
+import { api, request, type Cell } from "../api";
 import { copyText } from "../clipboard";
 import type { Shown } from "./cells.svelte";
 import { range } from "./scroll";
@@ -10,7 +10,11 @@ const MOST_ROWS = 10_000;
 const MOST_LONG = 500;
 const MOST_BYTES = 10 * 1024 * 1024;
 
+export type CopyFormat = "csv" | "json";
+
 interface How {
+  /** Tab-separated when it is not given. */
+  as?: CopyFormat;
   /** Whether the whole rows are copied, and not only the selected cells. */
   rows?: boolean;
   headers?: boolean;
@@ -21,7 +25,7 @@ export async function copy(grid: GridState, how: How = {}) {
   if (grid.cells.total) await copyText(collect(grid, how));
 }
 
-async function collect({ of, cells, selection }: GridState, { rows: whole, headers }: How): Promise<string> {
+async function collect({ of, cells, selection }: GridState, { as, rows: whole, headers }: How): Promise<string> {
   const { top, bottom } = selection.range;
   const [left, right] = whole ? [0, of.result.columns.length - 1] : [selection.range.left, selection.range.right];
   if (bottom - top >= MOST_ROWS) throw new Error("Copy up to 10,000 rows at a time, or export the result.");
@@ -31,6 +35,11 @@ async function collect({ of, cells, selection }: GridState, { rows: whole, heade
   const columns = places.map((column) => of.result.columns[column]!);
   const shown = range(top, bottom + 1).map((row) => places.map((column) => cells.current(row, column)));
   const rows = await inFull(of, shown, top - cells.lead, left);
+  if (as) {
+    const reply = await request("POST", "/export", { format: as, name: "copy", columns, rows });
+    // `text()` would drop a byte order mark that belongs to the first name.
+    return new TextDecoder("utf-8", { ignoreBOM: true }).decode(await reply.arrayBuffer());
+  }
   // A single value mostly goes to other programs, which want it without quotes.
   if (rows.length === 1 && columns.length === 1 && !headers) return rows[0]![0] ?? "";
   return toTsv(headers ? [columns.map(({ name }) => name), ...rows] : rows);
