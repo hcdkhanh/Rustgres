@@ -131,7 +131,8 @@ mod tests {
         }
     }
 
-    /// A tunnel in memory. After the notice, nothing arrives any more on either side.
+    /// A tunnel in memory. After the notice, nothing arrives any more on either side, but the
+    /// server learns when Rustgres closes the connection.
     async fn tunnel(
         answers: bool,
         silent: Arc<Notify>,
@@ -153,15 +154,20 @@ mod tests {
         tokio::spawn(async move {
             tokio::select! {
                 _ = io::copy_bidirectional(&mut here, &mut there) => {}
-                _ = silent.notified() => std::future::pending().await,
+                _ = silent.notified() => {}
+            }
+            // This says whether the other end is still there.
+            while here.write(&[]).await.is_ok() {
+                sleep(Duration::from_millis(100)).await;
             }
         });
         let handler = Server { answers, asked: Vec::new() };
         let serving = server::run_stream(Arc::new(config), far, handler);
         let (serving, handle) = tokio::join!(serving, server.greet(near, KEY_KINDS.to_vec()));
-        let Ok(handle) = handle else { panic!("the server was not accepted") };
+        let Ok((handle, cut)) = handle else { panic!("the server was not accepted") };
         let password = Secret::from("secret");
-        let tunnel = Tunnel::log_in(&server, handle, Proof::Password(&password)).await.unwrap();
+        let tunnel =
+            Tunnel::log_in(&server, handle, cut, Proof::Password(&password)).await.unwrap();
         (server, tunnel, serving.unwrap())
     }
 
@@ -182,6 +188,19 @@ mod tests {
         drop(tunnel);
         let ended = timeout(Duration::from_secs(1), serving).await;
         assert!(ended.is_ok(), "nobody uses it any more");
+    }
+
+    /// The library sends nothing else until the keys are exchanged, not even a goodbye.
+    #[tokio::test(start_paused = true)]
+    async fn an_unfinished_exchange_of_keys_does_not_keep_a_tunnel_open() {
+        let silent = Arc::new(Notify::new());
+        let (_, tunnel, serving) = tunnel(true, silent.clone()).await;
+        silent.notify_one();
+        tunnel.handle.rekey_soon().await.unwrap();
+        sleep(Duration::from_secs(1)).await;
+        assert!(!tunnel.is_closed());
+        drop(tunnel);
+        assert!(timeout(Duration::from_secs(10), serving).await.is_ok(), "it is still open");
     }
 
     #[tokio::test(start_paused = true)]

@@ -286,6 +286,26 @@ async fn silence_ends_after_ten_seconds() {
     timeout(Duration::from_secs(20), tests.join_all()).await.expect("it still waits");
 }
 
+/// The library takes everything that a server says for a sign of life.
+#[tokio::test]
+async fn a_server_that_only_talks_is_left() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = ssh(listener.local_addr().unwrap().port(), key());
+    let server = SshServer { host: "127.0.0.1".into(), ..server };
+    let talk = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(b"SSH-2.0-odd\r\n").await.unwrap();
+        // A message that is to be ignored, with an empty text and 6 bytes to fill it up.
+        let nothing = [0, 0, 0, 12, 6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        while stream.write_all(&nothing).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let both = async { tokio::join!(message(&server), talk).0 };
+    let message = timeout(Duration::from_secs(15), both).await.expect("it still listens");
+    assert_eq!(message, format!("127.0.0.1:{} did not answer in 10 seconds.", server.port));
+}
+
 #[tokio::test]
 async fn a_connection_that_ends_during_the_login() {
     let odd = Odd { methods: vec![Password], login: Reaction::HangUp, ..Odd::default() };

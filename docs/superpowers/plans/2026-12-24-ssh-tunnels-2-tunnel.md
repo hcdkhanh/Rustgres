@@ -42,7 +42,7 @@ Read in its source. Whatever the tunnel depends on is tried in task 1.
 | Lets a channel receive 2 MB in advance | Allows 512 KB. A tab that nobody reads costs less, and the others are faster |
 | Uses SHA-1 to sign with an RSA key unless told otherwise | Asks what the server accepts, uses SHA-256 if it does not say, and refuses if only SHA-1 is left |
 | Sends no sign of life while a write to the network is stuck. An import on a dead line would wait for ever | Sets `inactivity_timeout` too, which also ends a stuck write |
-| Goes on in the background when an attempt to connect is given up during the key exchange | The same setting ends it |
+| Goes on in the background when an attempt to connect is given up during the key exchange, and when a tunnel is dropped during a later one, for as long as the server says anything | Keeps hold of the TCP connection and closes it. A tunnel that nobody uses has 5 seconds to end by itself |
 | Loses track of a channel when its opening is given up. If the server agrees later, it stays open | Opens in a task of its own that closes a late channel. At most 16 of them wait, for three minutes at most |
 | Reports a login as refused, with an empty list of methods, when the connection was lost | Asks why the connection ended before it blames the login |
 | Leaves a write waiting when a channel without room closes ([#867](https://github.com/Eugeny/russh/issues/867)) | Nothing. `tokio-postgres` reads in the same task and notices, as the trial showed |

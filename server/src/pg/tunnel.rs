@@ -2,6 +2,7 @@
 
 pub mod key;
 mod shared;
+mod wire;
 
 pub use shared::SharedTunnel;
 
@@ -30,12 +31,16 @@ use std::{
 use tokio::{
     io::{self, AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpStream, lookup_host},
+    runtime,
     sync::Semaphore,
     time::timeout,
 };
+use wire::{Cut, wire};
 
 /// For the way from the first contact to the login.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a tunnel that nobody uses any more may take to say goodbye.
+const GOODBYE: Duration = Duration::from_secs(5);
 /// How long the SSH server may be silent before it is asked for a sign of life.
 const SILENCE: Duration = Duration::from_secs(15);
 /// How many signs of life may be missing.
@@ -153,25 +158,28 @@ impl SshServer {
         KEY_KINDS.into_iter().filter(wanted).collect()
     }
 
-    /// Checks who the server is. Nothing about the user has been sent when this returns.
+    /// Checks who the server is. Nothing about the user has been sent when this returns. Whoever
+    /// gives up, here or later, drops the `Cut`, and that closes the connection.
     async fn greet(
         &self,
         stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         key_kinds: Vec<Algorithm>,
-    ) -> Result<Handle<KeyCheck>, Greeting> {
+    ) -> Result<(Handle<KeyCheck>, Cut), Greeting> {
         let mut config = Config::default();
         config.client_id = SshId::Standard(Cow::Borrowed("SSH-2.0-Rustgres"));
         config.window_size = WINDOW;
         config.keepalive_interval = Some(SILENCE);
         config.keepalive_max = MISSING;
         // No sign of life is asked for while a write is stuck, as in an import on a dead line. This
-        // ends it, and also an attempt that was given up while the keys were exchanged.
+        // ends it.
         config.inactivity_timeout = Some(SILENCE * (MISSING as u32 + 1));
         config.preferred.kex = Cow::Borrowed(KEY_EXCHANGES);
         config.preferred.key = Cow::Owned(key_kinds);
         let shown = Arc::new(OnceLock::new());
         let check = KeyCheck { approved: self.approved.clone(), shown: shown.clone() };
-        client::connect_stream(Arc::new(config), stream, check).await.map_err(|e| match e {
+        let (wire, cut) = wire(stream);
+        let greeted = client::connect_stream(Arc::new(config), wire, check).await;
+        greeted.map(|handle| (handle, cut)).map_err(|e| match e {
             Error::UnknownKey if let Some(key) = shown.get() => {
                 Greeting::UnknownKey(key.clone().into())
             }
@@ -209,6 +217,8 @@ impl client::Handler for KeyCheck {
 /// An open SSH connection. It closes when the last user is gone.
 pub struct Tunnel {
     handle: Handle<KeyCheck>,
+    /// There until the tunnel is dropped.
+    cut: Option<Cut>,
     /// For messages.
     address: String,
     openings: Arc<Semaphore>,
@@ -230,8 +240,8 @@ impl Tunnel {
             }
         };
         let work = async {
-            let handle = Tunnel::greet(server).await?;
-            Ok(Tunnel::log_in(server, handle, proof).await?)
+            let (handle, cut) = Tunnel::greet(server).await?;
+            Ok(Tunnel::log_in(server, handle, cut, proof).await?)
         };
         timeout(LOGIN_TIMEOUT, work).await.unwrap_or_else(|_| {
             let address = server.address();
@@ -239,7 +249,7 @@ impl Tunnel {
         })
     }
 
-    async fn greet(server: &SshServer) -> Result<Handle<KeyCheck>, TunnelFail> {
+    async fn greet(server: &SshServer) -> Result<(Handle<KeyCheck>, Cut), TunnelFail> {
         let address = server.address();
         let mut greeted = server.greet(server.dial().await?, server.key_kinds()).await;
         if server.approved.is_some()
@@ -269,6 +279,7 @@ impl Tunnel {
     async fn log_in(
         server: &SshServer,
         mut handle: Handle<KeyCheck>,
+        cut: Cut,
         proof: Proof<'_>,
     ) -> Result<Arc<Tunnel>, PgFail> {
         let result = match proof {
@@ -277,6 +288,7 @@ impl Tunnel {
         };
         let tunnel = Tunnel {
             handle,
+            cut: Some(cut),
             address: server.address(),
             openings: Arc::new(Semaphore::new(OPENINGS)),
             is_deaf: AtomicBool::new(false),
@@ -356,6 +368,19 @@ impl Tunnel {
 
     fn lost(&self) -> PgFail {
         failed(format!("The SSH connection to {} was lost.", self.address))
+    }
+}
+
+impl Drop for Tunnel {
+    /// The library sends what is left and closes the connection. A server that never finishes an
+    /// exchange of keys could keep it from that.
+    fn drop(&mut self) {
+        // Without a runtime, the library's task has ended too.
+        if let (Some(mut cut), Ok(runtime)) = (self.cut.take(), runtime::Handle::try_current()) {
+            runtime.spawn(async move {
+                let _ = timeout(GOODBYE, cut.ended()).await;
+            });
+        }
     }
 }
 
