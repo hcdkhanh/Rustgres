@@ -225,6 +225,7 @@ pub struct Running {
     pub port: u16,
     key: String,
     heard: Arc<Mutex<Vec<String>>>,
+    ended: Arc<AtomicUsize>,
 }
 
 impl Running {
@@ -238,6 +239,11 @@ impl Running {
     pub fn heard(&self) -> Vec<String> {
         self.heard.lock().unwrap().clone()
     }
+
+    /// How many connections have ended.
+    pub fn ended(&self) -> usize {
+        self.ended.load(Ordering::SeqCst)
+    }
 }
 
 impl Odd {
@@ -245,7 +251,9 @@ impl Odd {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let heard = Arc::<Mutex<Vec<String>>>::default();
-        let running = Running { port, key: format!("{}.pub", self.key), heard: heard.clone() };
+        let ended = Arc::<AtomicUsize>::default();
+        let key = format!("{}.pub", self.key);
+        let running = Running { port, key, heard: heard.clone(), ended: ended.clone() };
         let mut config = Config::default();
         config.keys = vec![load_secret_key(format!("/keys/{}", self.key), None).unwrap()];
         config.preferred = self.preferred.clone();
@@ -257,13 +265,12 @@ impl Odd {
                 let (stream, _) = listener.accept().await.unwrap();
                 heard.lock().unwrap().push("connected".into());
                 let visit = Visit { odd: self.clone(), heard: heard.clone(), channels: 0 };
-                let config = config.clone();
+                let (config, ended) = (config.clone(), ended.clone());
                 tokio::spawn(async move {
-                    let heard = visit.heard.clone();
                     if let Ok(session) = server::run_stream(config, stream, visit).await {
                         let _ = session.await;
                     }
-                    heard.lock().unwrap().push("gone".into());
+                    ended.fetch_add(1, Ordering::SeqCst);
                 });
             }
         });

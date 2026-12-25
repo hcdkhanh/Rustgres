@@ -304,23 +304,25 @@ async fn a_channel_that_comes_too_late_is_closed() {
     let tunnel = Tunnel::open(&odd.server(key())).await.unwrap();
     let opening = tunnel.stream("pg19", 5432);
     assert!(timeout(Duration::from_millis(100), opening).await.is_err());
-    let heard = async |what: &str, how_many| {
+    // How many channels and connections have ended.
+    let ended = async |channels, connections| {
         for _ in 0..100 {
-            if odd.heard().iter().filter(|heard| *heard == what).count() == how_many {
+            let closed = odd.heard().iter().filter(|heard| *heard == "a channel closed").count();
+            if (closed, odd.ended()) == (channels, connections) {
                 return;
             }
             sleep(Duration::from_millis(50)).await;
         }
-        panic!("not heard {how_many} times: {what}, but {:?}", odd.heard());
+        panic!("{:?}, and {} connections ended", odd.heard(), odd.ended());
     };
-    heard("a channel closed", 1).await;
+    ended(1, 0).await;
     // The tunnel still works, and it ends although somebody gave up.
     drop(tunnel.stream("pg19", 5432).await.unwrap());
-    heard("a channel closed", 2).await;
+    ended(2, 0).await;
     let opening = tunnel.stream("pg19", 5432);
     assert!(timeout(Duration::from_millis(100), opening).await.is_err());
     drop(tunnel);
-    heard("gone", 1).await;
+    ended(3, 1).await;
 }
 
 /// The way to the database is dead, but the SSH server does not say so. Each new try is given up.
