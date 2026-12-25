@@ -10,7 +10,7 @@
 
 **Spec:** [2026-12-24-ssh-tunnels-design.md](../specs/2026-12-24-ssh-tunnels-design.md)
 
-**The trial comes first.** Task 1 ends with a report, and nothing after it starts before the answer. What it finds may change everything below.
+**The trial comes first.** Task 1 ends with a report, and nothing after it starts before the answer. What it found is in the costs of the design, and changed the text below.
 
 ## Global constraints
 
@@ -39,12 +39,13 @@ Read in its source. Whatever the tunnel depends on is tried in task 1.
 |---|---|
 | Accepts `ssh-rsa` with SHA-1 as the server's signature by default | Lists the kinds of keys itself |
 | Leaves out the NIST curves for the key exchange, even when they are built in | Lists the key exchanges itself |
+| Lets a channel receive 2 MB in advance | Allows 512 KB. A tab that nobody reads costs less, and the others are faster |
 | Uses SHA-1 to sign with an RSA key unless told otherwise | Asks what the server accepts, uses SHA-256 if it does not say, and refuses if only SHA-1 is left |
 | Sends no sign of life while a write to the network is stuck. An import on a dead line would wait for ever | Sets `inactivity_timeout` too, which also ends a stuck write |
 | Goes on in the background when an attempt to connect is given up during the key exchange | The same setting ends it |
-| Loses track of a channel when its opening is given up. If the server agrees later, it stays open | Opens in a task of its own that closes a late channel |
+| Loses track of a channel when its opening is given up. If the server agrees later, it stays open | Opens in a task of its own that closes a late channel. At most 16 of them wait, for three minutes at most |
 | Reports a login as refused, with an empty list of methods, when the connection was lost | Asks why the connection ended before it blames the login |
-| Leaves a write waiting when a channel without room closes ([#867](https://github.com/Eugeny/russh/issues/867)) | `tokio-postgres` reads in the same task and should notice. If a test shows otherwise, the stream watches for the end itself |
+| Leaves a write waiting when a channel without room closes ([#867](https://github.com/Eugeny/russh/issues/867)) | Nothing. `tokio-postgres` reads in the same task and notices, as the trial showed |
 | Keeps a small entry for each channel that we closed first ([#865](https://github.com/Eugeny/russh/issues/865)) | Nothing. Measured in task 1 |
 
 **Key files.** A wrong passphrase has a different error for each format, and in PEM files it can look like a damaged file. A passphrase for a key that has none is an error. So the format is read from the first line, and the passphrase is only used where one is needed. Two old kinds of encrypted PEM file cannot be read: ECDSA keys, and keys encrypted with anything but AES-128. The message names the command that converts them, `ssh-keygen -p -f <file>`.
@@ -56,6 +57,8 @@ Read in its source. Whatever the tunnel depends on is tried in task 1.
 - **The stream keeps the tunnel open, not the tab.** `tokio-postgres` works in a task of its own that ends after the tab. If the tab kept the tunnel, closing it could cut off a last message. Whoever shares the tunnel only holds a weak reference.
 - **One attempt for all who wait.** The attempt is a shared future with a result that can be copied. A failure goes to everybody who was waiting, and the next request starts a new one. If one of them gives up, the others go on.
 - **One try with the password.** The server is first asked for its methods, as `ssh` does. Then the password is sent as `password` if that is offered, else as the answer to one hidden question. Trying both would count as two failed logins.
+- **A server without the approved kind of key is asked once more,** for any kind. Its key is then a changed one, and the user can be shown the new one.
+- **Stopping waits for Postgres.** A request that arrives late stops the next statement of the tab. Postgres closes that connection after it has acted, so through a tunnel the `Canceller` waits for this. Without one the library opens the connection itself, drops it as soon as it has written, and does not tell the address.
 - **The key exchange offers** ML-KEM with X25519, X25519, the three NIST curves, and Diffie-Hellman with SHA-2. Some servers with strict rules offer only the last two kinds.
 - **The program calls itself `SSH-2.0-Rustgres`,** not by the name and version of the library.
 - **An OpenSSH server for the usual cases, a small one inside the tests for odd ones.** OpenSSH cannot be told to ask two questions, stay silent, or open a channel to us. `russh` contains a server that can, and needs no further package.
@@ -65,14 +68,13 @@ Read in its source. Whatever the tunnel depends on is tried in task 1.
 
 | Stage | Proposed text |
 |---|---|
-| Something else answers | `bastion:22` is not an SSH server. |
-| Closed before the login ended | `bastion:22` closed the connection. |
+| Something else answers, or it is closed before the key is shown | `bastion:22` closed the connection. Is it an SSH server? |
 | A code or a second method is wanted | The SSH server asks for more than a key or a password. Rustgres does not support that. |
 | Passphrase missing | The private key needs its passphrase. |
 | Passphrase wrong | The passphrase does not open the private key. |
 | Key file not readable | This is not a private key that Rustgres can read. |
-| Old encrypted PEM file | The private key is encrypted in an old way. Convert it with `ssh-keygen -p -f <file>`. |
-| Lost while in use | The SSH connection to `bastion:22` was lost. |
+| Old encrypted PEM file | The private key is encrypted in an old way. Convert it with: `ssh-keygen -p -f <file>` |
+| Lost during the login or while in use | The SSH connection to `bastion:22` was lost. |
 
 ## Interfaces
 
@@ -81,7 +83,8 @@ Read in its source. Whatever the tunnel depends on is tried in task 1.
 pub struct SshServer { pub host: String, pub port: u16, pub user: String, pub login: Login, pub approved: Option<PublicKey> }
 pub enum Login { Password(Secret), Key { key: Secret, passphrase: Option<Secret> } }
 
-pub enum TunnelFail { UnknownKey(PublicKey), Failed(PgFail) }   // the form of step 4 shows the key
+/// The form of step 4 shows the key.
+pub enum TunnelFail { UnknownKey { key: Box<PublicKey>, message: String }, Failed(PgFail) }
 
 /// One SSH connection. It closes when the last of its streams is gone.
 pub struct Tunnel { /* private */ }
@@ -92,10 +95,16 @@ impl Tunnel {
 
 /// The tunnel of a saved connection, opened when somebody needs it.
 pub struct SharedTunnel { /* private */ }
-impl SharedTunnel { pub async fn get(&self) -> Result<Arc<Tunnel>, TunnelFail>; }
+impl SharedTunnel {
+    pub fn new(server: SshServer) -> SharedTunnel;
+    pub async fn get(&self) -> Result<Arc<Tunnel>, TunnelFail>;
+}
+
+// pg/connect.rs
+pub struct ConnConfig { /* as before */ pub ssh: Option<Arc<SharedTunnel>> }
 ```
 
-`ConnConfig` gets a second way to connect that takes a tunnel. The task that reads notices becomes generic. `Canceller` becomes an enum in private.
+`ConnConfig::connect` uses the tunnel if there is one, so sessions, imports and the catalog do not change. Two configurations are equal when their SSH servers are, so a tab notices a change as before. Step 3 has to hand out the same `SharedTunnel` for the same saved connection.
 
 ## Task 1: the trial
 

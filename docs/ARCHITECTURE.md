@@ -36,6 +36,14 @@ connection is running. Both give up after 10 seconds without an answer.
   saved connection is deleted. If the connection was changed, the next request
   undoes it.
 
+**SSH tunnels.** When `ConnConfig` has a `SharedTunnel`, `connect` opens a channel
+through that SSH server and gives it to the library as its connection. The
+sessions, imports and catalog of a saved connection share one SSH connection.
+`pg/tunnel.rs` checks the server's key before it sends anything about the user,
+and logs in. `pg/tunnel/shared.rs` gives everybody who waits the result of one
+login. The channels keep the SSH connection open, so it closes with the last one.
+No saved connection can have an SSH server yet.
+
 **Running a query.** `Session::run` splits the script and runs one statement at
 a time. A plain query becomes a scrollable server cursor inside a transaction,
 so only the rows on screen are worked out. Everything else runs directly. A
@@ -121,7 +129,11 @@ the interface `Importing`, and downloads the screen when it is opened.
   type around it. Never put what `expose` returns, or a part of an address that
   could not be read, into a message.
 - Stop a statement with the `Canceller`, never with the cancel token of the
-  library. That one can only connect directly, and an SSH tunnel will need more.
+  library. That one can only connect directly, and not through an SSH tunnel.
+- Never put what an SSH server says into a message: a banner, the title of a
+  question, or the reason why it closed a connection or refused a channel. And
+  do not give up a request for a channel without somebody who closes it when it
+  opens later, as `Tunnel::stream` does.
 - State that outlives a component must not be created in its scope, because every
   `$derived` in it stops with the component and keeps its last value. Give it a
   scope with `$effect.root`, as `ImportState.open` does.
