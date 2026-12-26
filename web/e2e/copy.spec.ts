@@ -308,6 +308,27 @@ test("a copy that a newer one replaced says nothing about its columns", async ({
   await expect(alert(page)).toHaveCount(0);
 });
 
+test("a row that is added while an INSERT waits does not change what is in it", async ({ workspace: page, backend }) => {
+  await backend.sql(`create table two(id int primary key, body text, tags text); insert into two values (1, repeat('x', ${LONG}), null), (2, 'short', null)`);
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "two").click();
+  await expect(cell(page, "short")).toBeVisible();
+  await button(page, "Add row").click();
+  await page.keyboard.type("9");
+  await page.keyboard.press("Enter");
+  await selectAll(page, 3);
+  const { asked, go } = await holdValues(page);
+  await command(page, "copy as insert");
+  await asked;
+  await button(page, "Add row").click();
+  await expect(rowHeader(page, "new")).toHaveCount(2);
+  go();
+  await expect.poll(() => copied(page)).toMatch(/;\n$/);
+  // Only what has no value yet in a new row is left to Postgres.
+  const rows = (await copied(page)).split("\n").filter((line) => line.startsWith("("));
+  expect(rows.map((row) => row.replace(/x+/, "x").slice(0, -1))).toEqual(["(9, DEFAULT, DEFAULT)", "(1, 'x', NULL)", "(2, 'short', NULL)"]);
+});
+
 test("a copy ends with the result that it waits for", async ({ workspace: page }) => {
   const query = `select g as n, repeat('x', ${LONG}) as body from generate_series(1, 2) g`;
   await run(page, query);
