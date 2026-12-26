@@ -4,17 +4,18 @@ let newest = {};
 /** Counts something as the newest copy that this module did not make. */
 export const copiedElsewhere = () => void (newest = {});
 
-/** Does the work of a copy, which can ask whether it is still the newest one. */
-export async function asNewest(work: (isNewest: () => boolean) => Promise<void>) {
+/** Does the work of a copy, which can ask whether it is still the newest one. Returns false when a newer one took its place. */
+export async function asNewest(work: (isNewest: () => boolean) => Promise<void>): Promise<boolean> {
   const before = newest;
   const mine = {};
   newest = mine;
   const isNewest = () => newest === mine;
   try {
     await work(isNewest);
+    return true;
   } catch (e) {
     // What the newer copy says is what counts.
-    if (!isNewest()) return;
+    if (!isNewest()) return false;
     // This one copied nothing, so one that still waits is the newest again.
     newest = before;
     throw e;

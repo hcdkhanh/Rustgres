@@ -24,7 +24,8 @@ affects exactly one row, in one transaction. The toolbar gets no new button.
 
 `Ctrl+C` copies tab-separated text. The cell menu and `Ctrl+K` also offer CSV and
 JSON, written by the code that writes exported files. A table tab also offers
-`INSERT` statements, without the columns that Postgres always fills in.
+`INSERT` statements, without the columns that Postgres always fills in. When one of
+them numbers the rows, a message says after the copy that they get new numbers.
 
 - A copy takes what is on screen: staged values, and visible columns in the order
   shown. Exporting a file still writes every column in the table's order.

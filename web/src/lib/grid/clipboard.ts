@@ -2,10 +2,11 @@ import { asNewest, copiedElsewhere, write } from "../clipboard";
 
 /**
  * Puts a text on the clipboard that is still on its way, or fails and leaves the clipboard as it was.
+ * Returns false when a newer copy took its place.
  *
  * Browsers allow this only shortly after a key or a click, so they are asked at once.
  */
-export function copyLater(text: Promise<string>): Promise<void> {
+export function copyLater(text: Promise<string>): Promise<boolean> {
   return asNewest(async (isNewest) => {
     let left = false;
     const leave = () => (left = true);

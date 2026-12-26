@@ -32,6 +32,8 @@ export const app = $state({
   theme: readTheme(),
   /** A message about something that needs attention. */
   notice: null as string | null,
+  /** A message about something that went well, but not quite as one may expect. */
+  remark: null as string | null,
   question: null as Question | null,
   palette: null as null | "commands" | "history" | "tables",
 });

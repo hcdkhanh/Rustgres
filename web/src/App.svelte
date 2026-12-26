@@ -24,8 +24,8 @@
   /** Where the focus was before the button that dismisses a message got it. */
   let before: HTMLElement | null = null;
 
-  function dismiss() {
-    app.notice = null;
+  function dismiss(message: "notice" | "remark") {
+    app[message] = null;
     // The button is gone, and a key that is still held was meant for it.
     ignoreHeldKey();
     before?.focus();
@@ -61,12 +61,20 @@
   </div>
 {/if}
 
-{#if app.notice}
-  <div class="notice" role="alert">
-    <span>{app.notice}</span>
-    <button class="icon" aria-label="Dismiss" onfocus={(event) => (before = event.relatedTarget as HTMLElement | null)} onclick={dismiss}><Icon name="close" /></button>
-  </div>
-{/if}
+{#snippet message(kind: "notice" | "remark", role?: "alert")}
+  {#if app[kind]}
+    <div class="notice" {role}>
+      <span>{app[kind]}</span>
+      <button class="icon" aria-label="Dismiss" onfocus={(event) => (before = event.relatedTarget as HTMLElement | null)} onclick={() => dismiss(kind)}><Icon name="close" /></button>
+    </div>
+  {/if}
+{/snippet}
+
+<div class="notices">
+  <!-- It is always there, because screen readers say only what changes in it. -->
+  <div role="status" aria-label="Remark">{@render message("remark")}</div>
+  {@render message("notice", "alert")}
+</div>
 
 {#if app.palette}
   {#key app.palette}<Palette mode={app.palette} />{/key}
@@ -90,8 +98,9 @@
 <style>
   .page { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; }
   .page > :global(:only-child) { grid-row: 1 / -1; }
+  .notices { position: fixed; right: 16px; bottom: 44px; z-index: 10; display: grid; justify-items: end; gap: 8px; }
   .notice {
-    position: fixed; right: 16px; bottom: 44px; z-index: 10; display: flex; align-items: center; gap: 8px;
+    display: flex; align-items: center; gap: 8px;
     max-width: 480px; padding: 8px 8px 8px 16px; border: 1px solid var(--border); border-radius: 10px; background: var(--popover);
     box-shadow: var(--shadow); overflow-wrap: anywhere; white-space: pre-line;
   }

@@ -122,6 +122,7 @@ even when an older one ends later. A copy that waits is soon shown as loading. S
 ends it in the browser, so that the result stays open, and `Esc` does so even
 before it is shown. Rows on their way are different: stopping them closes their
 result, so nothing does that before the page shows that it loads.
+`app.remark` holds what is worth knowing about a copy that went well.
 
 **Importing a file.** `lib/import/` reads the file piece by piece, matches its
 columns with those of the table or drafts a new one, and sends the parts one after

@@ -80,9 +80,9 @@ both("the newest copy counts, whichever text arrives first", async () => {
   const [old, young] = [late(), late()];
   const copies = [copyLater(old.text), copyLater(young.text)];
   young.arrive("young");
-  await copies[1];
+  expect(await copies[1]).toBe(true);
   old.arrive("old");
-  await copies[0];
+  expect(await copies[0]).toBe(false);
   expect(held).toBe("young");
 
   const [first, second] = [late(), late()];
@@ -100,7 +100,7 @@ both("an old copy that fails says nothing after a newer one", async () => {
   const copy = copyLater(text);
   await copyText("new");
   fail(new Error("The result is closed."));
-  await copy;
+  expect(await copy).toBe(false);
   expect(held).toBe("new");
 });
 

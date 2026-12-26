@@ -1,3 +1,4 @@
+import { app } from "../app.svelte";
 import { api, request, type Cell, type Column } from "../api";
 import type { Shown } from "./cells.svelte";
 import { copyLater } from "./clipboard";
@@ -24,10 +25,15 @@ interface How {
 /** Copies the selected cells as they are on screen, staged values included. Copies all of them or nothing. */
 export async function copy(grid: GridState, how: How = {}) {
   const stop = new AbortController();
+  const { result } = grid.of;
+  const { left, right } = selected(grid, how);
+  // Postgres computes the values of generated columns again, but not these.
+  const without = how.as === "insert" ? result.columns.slice(left, right + 1).find(({ fill }) => fill === "identity") : undefined;
   const text = collect(grid, how, stop.signal).catch((e) => {
     throw stop.signal.aborted ? new Error(`Nothing was copied, because ${stop.signal.reason}.`) : e;
   });
-  await copyLater(grid.of.tab.waitFor(text, (why) => stop.abort(why)));
+  if (!(await copyLater(grid.of.tab.waitFor(text, (why) => stop.abort(why))))) return;
+  app.remark = without ? `Copied without "${without.name}". Postgres gives the new rows numbers of its own.` : null;
 }
 
 /** The cells that a copy is about. */
