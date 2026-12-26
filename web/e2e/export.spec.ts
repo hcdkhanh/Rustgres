@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
-import { button, cell, command, editor, exportPanel, expire, run, status, treeItem } from "./helpers";
+import { button, cell, command, editor, exportPanel, expire, run, setting, status, treeItem } from "./helpers";
 
 /** What the browser saves when this is done. */
 async function saved(page: Page, act: () => Promise<unknown>) {
@@ -444,6 +444,22 @@ test("a table that is gone when its rows are read again is given as the reason",
   // What was loaded before can still be saved.
   const file = await saved(page, () => button(page, "Export the 500 loaded rows").click());
   expect(file.text.split("\r\n")).toHaveLength(502);
+});
+
+test("what a file lacks since the rows were read again is seen before it is saved", async ({ workspace: page, backend }) => {
+  const files = watchFiles(page);
+  await run(page, MANY);
+  await expire(backend);
+  await setting(page, "Execution", (dialog) => dialog.getByLabel("Row limit").selectOption("1000"));
+  await command(page, "Export CSV");
+  const panel = page.getByRole("dialog", { name: "Export query1" });
+  await expect(panel).not.toContainText("row limit");
+  await button(page, "Read again and export").click();
+  await expect(panel).toContainText("The file has at most 1,000 rows, because of the row limit in Settings.");
+  await expect(panel.getByRole("status")).toHaveText("The rows were read again. Look at what is new above, then export them.");
+  expect(files).toEqual([]);
+  const file = await saved(page, () => button(page, "Export").click());
+  expect(file.text.split("\r\n")).toHaveLength(1002);
 });
 
 test("only what this reading said is given as its reason", async ({ workspace: page, backend }) => {
