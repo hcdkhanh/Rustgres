@@ -34,7 +34,8 @@ connection is running. Both give up after 10 seconds without an answer.
 - Each import has its own, an `Import` in `pg/import.rs`. `pg/imports.rs` finds it
   by its id, and undoes it when nothing has used it for 10 minutes, or when its
   saved connection is deleted. If the connection was changed, the next request
-  undoes it.
+  undoes it. When Postgres does not stop within 10 seconds, the import ends
+  without its answer.
 
 **SSH tunnels.** When `ConnConfig` has a `SharedTunnel`, `connect` opens a channel
 through that SSH server and gives it to the library as its connection. The

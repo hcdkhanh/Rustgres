@@ -8,6 +8,7 @@ mod history;
 mod saved;
 mod upgrade;
 
+use crate::secret::{Secret, reveal};
 pub use connections::{SavedConnection, SavedSsh, Secrets, SshLogin, SslMode, Stored};
 pub(crate) use crypto::Cipher;
 pub use history::{HistoryFilter, HistoryItem, HistoryStatus, NewHistory, QueryStatistics};
@@ -55,7 +56,8 @@ pub struct EditorTab {
     pub id: String,
     pub connection_id: String,
     pub title: String,
-    pub sql: String,
+    #[serde(serialize_with = "reveal")]
+    pub sql: Secret,
     pub position: i64,
     /// Counts saves, so that two windows cannot overwrite each other unnoticed.
     pub revision: i64,
@@ -131,7 +133,7 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (id) DO UPDATE SET
                 connection_id = ?2, title = ?3, sql = ?4, position = ?5, revision = ?6",
-            params![tab.id, tab.connection_id, tab.title, tab.sql, tab.position, revision],
+            params![tab.id, tab.connection_id, tab.title, tab.sql.expose(), tab.position, revision],
         )?;
         tx.commit()?;
         Ok(SaveTab::Saved { revision })
@@ -164,7 +166,7 @@ fn tab_from_row(row: &Row) -> rusqlite::Result<EditorTab> {
         id: row.get(0)?,
         connection_id: row.get(1)?,
         title: row.get(2)?,
-        sql: row.get(3)?,
+        sql: Secret::new(row.get(3)?),
         position: row.get(4)?,
         revision: row.get(5)?,
     })
