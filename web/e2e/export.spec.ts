@@ -11,7 +11,11 @@ async function saved(page: Page, act: () => Promise<unknown>) {
   return { name: download.suggestedFilename(), text: await readFile(await download.path(), "utf8") };
 }
 
-const save = (page: Page, format: string) => saved(page, () => command(page, `Export ${format}`));
+async function save(page: Page, format: string) {
+  // A tab exports one file at a time.
+  await expect(status(page)).not.toContainText("Exporting");
+  return saved(page, () => command(page, `Export ${format}`));
+}
 
 /** The files that the page has the browser save. */
 function watchFiles(page: Page) {
@@ -388,4 +392,18 @@ test("a message about a broken file stays until it is dismissed, and names the f
   await expect(message).toHaveText(/^[^]*c_d\.csv is incomplete(?:(?!not answering)[^])*Rustgres is not answering(?:(?!not answering)[^])*$/);
   await button(page, "Dismiss").click();
   await expect(message).toHaveCount(0);
+});
+
+test("Stop works at once while three tabs export", async ({ workspace: page }) => {
+  for (let i = 0; i < 3; i++) {
+    if (i) await page.keyboard.press("Alt+n");
+    await run(page, SLOW);
+    await command(page, "Export CSV");
+    await expect(status(page)).toContainText("Exporting");
+  }
+  // Not before Postgres works on it.
+  await page.waitForTimeout(500);
+  await page.keyboard.press("Escape");
+  await expect(status(page)).not.toContainText("Exporting", { timeout: 3_000 });
+  await expect(page.getByRole("alert")).toContainText("query3.csv is incomplete");
 });

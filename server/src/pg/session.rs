@@ -1128,9 +1128,9 @@ impl Session {
         Ok(true)
     }
 
-    /// Waits for an export to end.
-    pub async fn export_end(&self, key: &str) -> Result<Exported, NotBegun> {
-        self.exports.end(key).await
+    /// How an export ended, or nothing while it goes on.
+    pub fn export_end(&self, key: &str) -> Result<Option<Exported>, NotBegun> {
+        self.exports.end(key)
     }
 
     /// The full value of one cell. Rows and columns count from 0.

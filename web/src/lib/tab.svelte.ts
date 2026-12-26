@@ -67,6 +67,8 @@ export class Tab {
   /** Whether the last run was stopped by the user. */
   cancelled = $state(false);
   exporting = $state(false);
+  /** Whether the user has closed it. */
+  closed = false;
   /** Set while the server checks an export whose download would follow. */
   stopExport?: () => void;
   /** Whether more of a result is taking a while to load. */

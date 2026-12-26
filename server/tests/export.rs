@@ -451,7 +451,7 @@ async fn exports_every_row_and_paging_goes_on() {
         app.get(&format!("/api/tabs/t/results/{result}/rows?offset=500000")).await.ok();
         let body = json!({ "format": "csv", "name": "my rows\"" });
         let (path, end) = prepared(&app, &result, body).await;
-        let (file, end) = tokio::join!(app.get(&path), app.get(&end));
+        let (file, end) = tokio::join!(app.get(&path), ended(&app, &end));
         let file = file.ok();
         let named = file.header("content-disposition").unwrap();
         assert_eq!(named, "attachment; filename=\"my rows_.csv\"; filename*=UTF-8''my%20rows_.csv");
@@ -459,7 +459,7 @@ async fn exports_every_row_and_paging_goes_on() {
         assert!(text.starts_with("id,t\r\n1,row 1\r\n2,row 2\r\n"));
         assert!(text.ends_with("1000000,row 1000000\r\n"));
         assert_eq!(text.lines().count(), 1_000_001);
-        assert_eq!(end.ok().json(), json!({ "rows": 1_000_000, "error": null }));
+        assert_eq!(end, json!({ "rows": 1_000_000, "error": null }));
         let page =
             app.get(&format!("/api/tabs/t/results/{result}/rows?offset=700")).await.ok().lines();
         assert_eq!(page.rows()[0][0], "701");
@@ -496,7 +496,7 @@ async fn a_failure_midway_breaks_the_download() {
         let response = app.start("GET", &path, None, &[]).await;
         assert_eq!(response.status(), 200);
         assert!(response.into_body().collect().await.is_err());
-        let end = app.get(&end).await.ok().json();
+        let end = ended(&app, &end).await;
         assert!(end["error"].as_str().unwrap().contains("division by zero"), "{end}");
         // A browser that tries again hears the reason.
         let again = app.get(&path).await;
@@ -761,6 +761,18 @@ async fn prepared(app: &App, result: &Value, body: Value) -> (String, String) {
     (format!("{end}/file"), end)
 }
 
+/// Asks how an export ended, until there is an answer.
+async fn ended(app: &App, end: &str) -> Value {
+    for _ in 0..1000 {
+        let reply = app.get(end).await.ok().json();
+        if !reply.is_null() {
+            return reply;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the export does not end");
+}
+
 const MANY: &str = "select g as id, 'row ' || g as t from generate_series(1, 1200) g";
 /// More than fits between Postgres and a browser that takes nothing.
 const LONG: &str = "select repeat('x', 1000) from generate_series(1, 100000)";
@@ -774,7 +786,7 @@ async fn a_prepared_export_is_downloaded() {
             "format": "insert", "name": "möwe", "table": { "schema": "public", "name": "a" },
         });
         let (path, end) = prepared(&app, &result, body).await;
-        let (file, end) = tokio::join!(app.get(&path), app.get(&end));
+        let (file, end) = tokio::join!(app.get(&path), ended(&app, &end));
         let file = file.ok();
         assert_eq!(file.header("content-type").unwrap(), "application/sql");
         let name = "attachment; filename=\"m_we.sql\"; filename*=UTF-8''m%C3%B6we.sql";
@@ -785,7 +797,7 @@ async fn a_prepared_export_is_downloaded() {
             3
         );
         assert!(text.ends_with("(1200, 'row 1200');\nCOMMIT;\n"));
-        assert_eq!(end.ok().json(), json!({ "rows": 1200, "error": null }));
+        assert_eq!(end, json!({ "rows": 1200, "error": null }));
         let body = json!({ "format": "tsv", "name": "x", "harmlessFormulas": true });
         let (path, _) = prepared(&app, &result, body).await;
         let text = String::from_utf8(app.get(&path).await.ok().body).unwrap();
@@ -861,7 +873,7 @@ async fn a_file_can_be_fetched_once() {
         }
         // They did not disturb the first, and its end can be asked for again.
         for _ in 0..2 {
-            assert_eq!(app.get(&end).await.ok().json(), json!({ "rows": 1200, "error": null }));
+            assert_eq!(ended(&app, &end).await, json!({ "rows": 1200, "error": null }));
         }
         assert_eq!(app.get("/api/tabs/nobody/exports/e1").await.status, 404);
         assert_eq!(app.get("/api/tabs/nobody/exports/e1/file").await.status, 404);
@@ -879,8 +891,8 @@ async fn a_download_that_never_begins_ends() {
         let late = "The download did not begin within 1 seconds. Export the result again, and \
                     allow the download if the browser asks.";
         let (path, end) = prepared(&app, &result, csv.clone()).await;
-        let ended = app.get(&end).await.ok().json();
-        assert_eq!(ended, json!({ "rows": 0, "error": late }));
+        assert!(app.get(&end).await.ok().json().is_null());
+        assert_eq!(ended(&app, &end).await, json!({ "rows": 0, "error": late }));
         let refused = app.get(&path).await;
         assert_eq!(
             (refused.status.as_u16(), &refused.json()["error"]["message"]),
@@ -897,9 +909,9 @@ async fn a_download_that_never_begins_ends() {
             "select g, case when g = 1001 then pg_sleep(2) end from generate_series(1, 1200) g";
         let result = open(&app, id["id"].as_str().unwrap(), slow).await;
         let (path, end) = prepared(&app, &result, csv).await;
-        let (file, end) = tokio::join!(app.get(&path), app.get(&end));
+        let (file, end) = tokio::join!(app.get(&path), ended(&app, &end));
         file.ok();
-        assert_eq!(end.ok().json(), json!({ "rows": 1200, "error": null }));
+        assert_eq!(end, json!({ "rows": 1200, "error": null }));
     })
     .await;
 }
@@ -929,20 +941,23 @@ async fn what_closes_a_result_ends_its_prepared_export() {
                 (file.status.as_u16(), &file.json()["error"]["message"]),
                 (422, &json!(closed))
             );
-            assert_eq!(app.get(&end).await.ok().json(), json!({ "rows": 0, "error": closed }));
+            assert_eq!(ended(&app, &end).await, json!({ "rows": 0, "error": closed }));
         }
 
-        // Closing the tab and a cancel do not leave anybody waiting.
-        for (method, path) in [("POST", "/api/tabs/t/cancel"), ("DELETE", "/api/tabs/t")] {
+        // So do a cancel, and closing the tab, which then knows no export any more.
+        for (method, path, says) in [
+            ("POST", "/api/tabs/t/cancel", json!("The export was cancelled.")),
+            ("DELETE", "/api/tabs/t", json!({ "message": "The export was not found." })),
+        ] {
             let result = open(&app, &id, "select * from n").await;
             let (file, end) = prepared(&app, &result, csv.clone()).await;
-            let stop = async {
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                app.send(method, path, None, &[]).await.ok();
-            };
-            let waited = async { tokio::join!(app.get(&end), stop).0 };
-            let ended = tokio::time::timeout(Duration::from_secs(5), waited).await.unwrap();
-            assert_eq!(ended.ok().json()["error"], "The export was cancelled.");
+            assert!(app.get(&end).await.ok().json().is_null());
+            app.send(method, path, None, &[]).await.ok();
+            let error = app.get(&end).await.json()["error"].take();
+            assert_eq!(
+                error.get("message").unwrap_or(&error),
+                says.get("message").unwrap_or(&says)
+            );
             assert!(!app.get(&file).await.status.is_success());
         }
     })
@@ -971,7 +986,7 @@ async fn hanging_up_stops_postgres() {
         until(&db.client().await, &running("FETCH 2000")).await;
         waiting.abort();
         let next = async {
-            let end = app.get(&end).await.ok().json();
+            let end = ended(&app, &end).await;
             assert_eq!(end["error"], "The download was stopped.");
             let body = json!({ "connectionId": id, "script": "select pg_sleep(0.6)" });
             app.post("/api/tabs/t/run", body).await.ok().lines().ok();
@@ -987,7 +1002,7 @@ async fn hanging_up_stops_postgres() {
             let mut body = app.start("GET", &path, None, &[]).await.into_body();
             body.frame().await.unwrap().unwrap();
             drop(body);
-            app.get(&end).await.ok();
+            ended(&app, &end).await;
             let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=99999")).await;
             assert_eq!(page.ok().lines().ok().rows().len(), 1);
         }
@@ -1027,7 +1042,7 @@ async fn a_download_given_up_while_it_waits_cancels_nothing() {
         };
         let (next, ()) = tokio::join!(next, go_on);
         next.ok();
-        assert_eq!(app.get(&end).await.ok().json()["error"], "The download was stopped.");
+        assert_eq!(ended(&app, &end).await["error"], "The download was stopped.");
     })
     .await;
 }
@@ -1056,13 +1071,13 @@ async fn hanging_up_leaves_the_transaction_of_the_user_alone() {
             until(&client, &running("FETCH 2000")).await;
             waiting.abort();
             // The tab is busy until Postgres has finished.
-            let early = tokio::time::timeout(Duration::from_millis(300), app.get(&end)).await;
-            assert!(early.is_err(), "Postgres was stopped");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(app.get(&end).await.ok().json().is_null(), "Postgres was stopped");
             (result, end)
         };
         let short = SLOW.replace("0.01", "0.001");
         let (result, end) = hang_up(&short, 1).await;
-        assert_eq!(app.get(&end).await.ok().json()["error"], "The download was stopped.");
+        assert_eq!(ended(&app, &end).await["error"], "The download was stopped.");
         let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=500")).await;
         assert_eq!(page.ok().lines().ok().rows().len(), 500);
         run("commit").await;
@@ -1072,7 +1087,7 @@ async fn hanging_up_leaves_the_transaction_of_the_user_alone() {
         let (_, end) = hang_up(SLOW, 2).await;
         let stopped = async {
             app.post("/api/tabs/t/cancel", json!({})).await.ok();
-            app.get(&end).await.ok().json()
+            ended(&app, &end).await
         };
         let limit = Duration::from_secs(5);
         let end = tokio::time::timeout(limit, stopped).await.expect("Stop does nothing");
@@ -1104,7 +1119,7 @@ async fn one_stop_ends_every_export_of_a_tab() {
         assert_eq!(waiting.status, 422);
         assert_eq!(waiting.json()["error"]["message"], "The export was cancelled.");
         for end in [&end, &end_of_waiting] {
-            assert_eq!(app.get(end).await.ok().json()["error"], "The export was cancelled.");
+            assert_eq!(ended(&app, end).await["error"], "The export was cancelled.");
         }
         // One that is asked for later runs.
         let (path, _) = prepared(&app, &result, csv).await;
@@ -1134,7 +1149,7 @@ async fn the_ends_of_exports_are_kept_for_a_while() {
             }
             for end in &ends[2..] {
                 let whole = json!({ "rows": 1200, "error": null });
-                assert_eq!(app.get(end).await.ok().json(), whole);
+                assert_eq!(ended(&app, end).await, whole);
             }
             // A page of 0.2 that is still open chooses its keys itself. It then says this message.
             for never in [format!("e{}", "0".repeat(32)), "0b0c9d1e-51a5".into()] {
@@ -1170,7 +1185,7 @@ async fn a_failure_over_http_1_0_can_be_asked_for() {
         let reply = String::from_utf8(reply).unwrap();
         assert!(reply.starts_with("HTTP/1.0 200"), "{}", &reply[..100]);
         assert!(!reply.to_lowercase().contains("transfer-encoding"));
-        let end = app.get(&end).await.ok().json();
+        let end = ended(&app, &end).await;
         assert_eq!(end, json!({ "rows": 4000, "error": "division by zero" }));
     })
     .await;
@@ -1206,7 +1221,7 @@ async fn a_stalled_download_can_be_cancelled() {
             until(&db.client().await, stalled).await;
             let stopped = async {
                 app.post("/api/tabs/t/cancel", json!({})).await.ok();
-                app.get(&end).await.ok().json()
+                ended(&app, &end).await
             };
             let limit = Duration::from_secs(10);
             let end = tokio::time::timeout(limit, stopped).await.expect("the tab hangs");
@@ -1247,7 +1262,7 @@ async fn asking_for_headers_does_not_use_up_a_download() {
         let head = app.send("HEAD", &path, None, &[]).await;
         assert_eq!((head.status.as_u16(), head.header("allow")), (405, Some("GET".into())));
         assert_eq!(app.get(&path).await.ok().body.split(|byte| *byte == b'\n').count(), 1202);
-        let end = app.get(&end).await.ok().json();
+        let end = ended(&app, &end).await;
         assert_eq!(end, json!({ "rows": 1200, "error": null }));
     })
     .await;
@@ -1268,7 +1283,7 @@ async fn a_cancel_between_two_statements_harms_nothing() {
             AND state = 'idle in transaction' AND query LIKE 'FETCH 2000%')";
         until(&db.client().await, idle).await;
         app.post("/api/tabs/t/cancel", json!({})).await.ok();
-        assert_eq!(app.get(&end).await.ok().json()["error"], "The export was cancelled.");
+        assert_eq!(ended(&app, &end).await["error"], "The export was cancelled.");
         assert!(response.into_body().collect().await.is_err(), "the file looks whole");
         let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=4999")).await;
         let page = page.ok().lines().ok();
@@ -1297,7 +1312,7 @@ async fn a_cancel_while_postgres_works_closes_the_result() {
             (file.status.as_u16(), &file.json()["error"]["code"]),
             (422, &json!("export_failed"))
         );
-        assert_eq!(app.get(&end).await.ok().json()["error"], "The statement was cancelled.");
+        assert_eq!(ended(&app, &end).await["error"], "The statement was cancelled.");
         let body = json!({ "format": "csv", "name": "x" });
         let again = app.post(&format!("/api/tabs/t/results/{result}/exports"), body).await;
         assert_eq!(again.json()["error"]["code"], "expired");
@@ -1368,7 +1383,7 @@ async fn a_browser_that_hangs_up_frees_the_tab() {
         let response = app.start("GET", &path, None, &[]).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         drop(response);
-        assert_eq!(app.get(&end).await.ok().json()["error"], "The download was stopped.");
+        assert_eq!(ended(&app, &end).await["error"], "The download was stopped.");
         // The result is still open.
         let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=99999")).await;
         assert_eq!(page.ok().lines().rows().len(), 1);
@@ -1384,7 +1399,7 @@ async fn a_browser_that_hangs_up_frees_the_tab() {
         });
         until(&db.client().await, &running("FETCH 2000")).await;
         waiting.abort();
-        assert_eq!(app.get(&end).await.ok().json()["error"], "The download was stopped.");
+        assert_eq!(ended(&app, &end).await["error"], "The download was stopped.");
     })
     .await;
 }

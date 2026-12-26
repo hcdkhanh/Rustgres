@@ -15,8 +15,11 @@ export interface Choice {
   harmlessFormulas?: boolean;
 }
 
-/** How long to wait before asking again how an export ended, and how often without an answer. */
-const ASK_AGAIN = 1_000;
+/** How long to wait before asking again how an export ended: at first, at most, and after no answer. */
+const FIRST_PAUSE = 25;
+const LONGEST_PAUSE = 500;
+const PAUSE_AFTER_FAILURE = 1_000;
+/** How often in a row without an answer. */
 const ASK_TIMES = 5;
 
 /** The most that the server takes back of rows that only the browser holds: `EXPORT_BODY_LIMIT` in `http/tabs.rs`. */
@@ -97,7 +100,7 @@ async function download(tab: Tab, key: string, file: string) {
   tab.exporting = true;
   try {
     saveLink(`/api/tabs/${tab.id}/exports/${key}/file`);
-    const { error } = await end(`/tabs/${tab.id}/exports/${key}`);
+    const { error } = await end(tab, `/tabs/${tab.id}/exports/${key}`);
     if (error) tell(`${file} is incomplete: ${error}\nIf the browser kept the file, delete it.`);
   } catch (e) {
     tell(`${file} may be incomplete, because Rustgres did not say how the export ended: ${errorText(e)}\nExport it again to be sure.`);
@@ -106,18 +109,25 @@ async function download(tab: Tab, key: string, file: string) {
   }
 }
 
-/** Waits for the end of an export. A proxy can give up waiting long before, so this asks again. */
-async function end(path: string): Promise<{ error: string | null }> {
-  for (let tries = 1; ; tries++) {
-    const asked = Date.now();
+/**
+ * Asks again and again how an export ended. The server answers at once: a request that waited would take
+ * one more of the six connections that browsers open to it, and three exports would use them all.
+ */
+async function end(tab: Tab, path: string): Promise<{ error: string | null }> {
+  let pause = FIRST_PAUSE;
+  for (let failures = 0; ; ) {
+    await new Promise((resolve) => setTimeout(resolve, pause));
     try {
-      return await api("GET", path);
+      const ended = await api<{ error: string | null } | null>("GET", path);
+      if (ended) return ended;
+      failures = 0;
+      pause = Math.min(2 * pause, LONGEST_PAUSE);
     } catch (e) {
+      // The server forgets the exports of a tab with the tab.
+      if (tab.closed) throw new Error("Its tab was closed.");
       // What Rustgres itself says is final.
-      if (!(e instanceof ApiFail && (e.code === "offline" || e.code === "unknown"))) throw e;
-      if (Date.now() - asked > ASK_AGAIN) tries = 1;
-      if (tries >= ASK_TIMES) throw e;
-      await new Promise((resolve) => setTimeout(resolve, ASK_AGAIN));
+      if (!(e instanceof ApiFail && (e.code === "offline" || e.code === "unknown")) || ++failures === ASK_TIMES) throw e;
+      pause = PAUSE_AFTER_FAILURE;
     }
   }
 }

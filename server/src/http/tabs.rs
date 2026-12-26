@@ -456,13 +456,16 @@ async fn send_file(session: Arc<Session>, download: Download) -> Result<Response
     Ok((headers, Body::from_stream(parts)).into_response())
 }
 
-/// Waits for an export to end, and says how.
+/// Says how an export ended, or `null` while it goes on.
+///
+/// It does not wait. Browsers open only six connections to a server that speaks HTTP/1.1, and each
+/// download has one already.
 pub async fn export_end(
     State(app): State<AppState>,
     Path((id, key)): Path<(String, String)>,
-) -> Result<Json<Exported>> {
+) -> Result<Json<Option<Exported>>> {
     let session = app.sessions.get(&id).ok_or_else(|| not_begun(NotBegun::Unknown))?;
-    Ok(Json(session.export_end(&key).await.map_err(not_begun)?))
+    Ok(Json(session.export_end(&key).map_err(not_begun)?))
 }
 
 /// Direct results are held only by the browser, which sends them back to be written.

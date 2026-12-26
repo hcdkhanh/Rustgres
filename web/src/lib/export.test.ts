@@ -28,6 +28,12 @@ const lost = () => {
   throw new TypeError("Failed to fetch");
 };
 
+/** Waits for something that pauses in between. */
+async function finish<T>(work: Promise<T>): Promise<T> {
+  await vi.runAllTimersAsync();
+  return work;
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   log = [];
@@ -72,7 +78,7 @@ test("the server checks an export, then the file is saved and its end is asked f
   expect(bodies[PREPARE]).toEqual({ format: "insert", table, name: "query1" });
   const done = save();
   expect(tab.exporting).toBe(true);
-  await done;
+  await finish(done);
   expect(log).toEqual([PREPARE, `save ${FILE}`, END]);
   expect(tab.exporting).toBe(false);
   expect(app.fileNotice).toBeNull();
@@ -82,7 +88,7 @@ test("a file is named as the browser names it", async () => {
   const { tab, result } = open();
   tab.title = 'a/b: "c" 5% שלום\t';
   answers[END] = [say({ rows: 1, error: "gone" })];
-  await (await prepare(tab, result, { format: "csv" }))();
+  await finish((await prepare(tab, result, { format: "csv" }))());
   // The server does the same with the name that it gets.
   expect(bodies[PREPARE]).toMatchObject({ name: tab.title });
   expect(app.fileNotice).toContain("a_b_ _c_ 5_ שלום_.csv is incomplete");
@@ -99,29 +105,44 @@ test("a refused export saves nothing", async () => {
 test("an export that breaks off is told with its file, its reason and what to do", async () => {
   const { tab, result } = open();
   answers[END] = [say({ rows: 1, error: "division by zero" })];
-  await (await prepare(tab, result, { format: "markdown" }))();
+  await finish((await prepare(tab, result, { format: "markdown" }))());
   expect(app.fileNotice).toBe("query1.md is incomplete: division by zero\nIf the browser kept the file, delete it.");
 });
 
 test("a second message does not hide the first one", async () => {
   const { tab, result } = open();
   answers[END] = [say({ rows: 0, error: "first" }), say({ rows: 0, error: "second" })];
-  await (await prepare(tab, result, { format: "csv" }))();
-  await (await prepare(tab, result, { format: "tsv" }))();
+  await finish((await prepare(tab, result, { format: "csv" }))());
+  await finish((await prepare(tab, result, { format: "tsv" }))());
   expect(app.fileNotice).toMatch(/query1\.csv is incomplete: first[^]*query1\.tsv is incomplete: second/);
 });
 
-test("a proxy that gives up waiting does not hide how an export ended", async () => {
+test("the page asks until the export has ended, and nothing waits at the server meanwhile", async () => {
   const { tab, result } = open();
-  answers[END] = [...Array(20).fill(async () => {
-    await new Promise((done) => setTimeout(done, 60_000));
-    return proxy(504)();
-  }), lost, proxy(502), say({ rows: 0, error: "division by zero" })];
+  answers[END] = [...Array(20).fill(say(null)), say({ rows: 0, error: "division by zero" })];
   const done = (await prepare(tab, result, { format: "csv" }))();
-  await vi.runAllTimersAsync();
-  await done;
-  expect(log.filter((what) => what === END)).toHaveLength(23);
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(tab.exporting).toBe(true);
+  await finish(done);
+  expect(log.filter((what) => what === END)).toHaveLength(21);
   expect(app.fileNotice).toContain("division by zero");
+});
+
+test("a few questions without an answer do not hide how an export ended", async () => {
+  const { tab, result } = open();
+  const trouble = [lost, proxy(502), proxy(504), lost];
+  answers[END] = [...trouble, say(null), ...trouble, say({ rows: 0, error: "division by zero" })];
+  await finish((await prepare(tab, result, { format: "csv" }))());
+  expect(app.fileNotice).toContain("query1.csv is incomplete: division by zero");
+});
+
+test("the end of an export whose tab was closed is not known", async () => {
+  const { tab, result } = open();
+  answers[END] = [say(null), fail(404, "not_found", "The export was not found.")];
+  const done = (await prepare(tab, result, { format: "csv" }))();
+  tab.closed = true;
+  await finish(done);
+  expect(app.fileNotice).toMatch(/query1\.csv may be incomplete[^]*Its tab was closed\./);
 });
 
 test.each([
@@ -153,7 +174,7 @@ test("Stop while the server checks saves nothing, also when the answer was on it
 
 test("a tab exports one file at a time", async () => {
   const { tab } = open();
-  await Promise.all([exportResult(tab, "csv"), exportResult(tab, "json")]);
+  await finish(Promise.all([exportResult(tab, "csv"), exportResult(tab, "json")]));
   expect(log.filter((what) => what === PREPARE)).toHaveLength(1);
 });
 

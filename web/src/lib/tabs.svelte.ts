@@ -144,6 +144,7 @@ class Tabs {
     if (tab.sql.trim()) this.closed.push(tab);
     this.ensure();
     void tab.importing?.leave();
+    tab.closed = true;
     tab.stopExport?.();
     await tab.stopSaving();
     await api("DELETE", `/tabs/${tab.id}`);
@@ -158,6 +159,7 @@ class Tabs {
   forget(connectionId: string) {
     for (const tab of this.list) {
       if (tab.connectionId !== connectionId) continue;
+      tab.closed = true;
       void tab.stopSaving();
       void tab.importing?.leave();
     }
