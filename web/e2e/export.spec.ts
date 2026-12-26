@@ -557,6 +557,8 @@ test("a script of a result without columns is refused before it is asked for", a
   const panel = await exportPanel(page);
   await panel.getByRole("radio", { name: "INSERT" }).check();
   await expect(panel).toContainText("A result without columns can be exported only as CSV, JSON or JSONL.");
+  // What is said about a format is read out when another one is chosen.
+  await expect(panel.locator("[aria-live=polite]").first()).toHaveText(/^A script with its own transaction/);
 });
 
 test("Stop works at once while three tabs export", async ({ workspace: page }) => {

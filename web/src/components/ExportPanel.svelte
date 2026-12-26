@@ -148,7 +148,7 @@
         {/each}
       </div>
     </fieldset>
-    <p id="{uid}-about" class="muted">{about}</p>
+    <p id="{uid}-about" class="muted" aria-live="polite">{about}</p>
 
     {#if isScript(format)}
       <div class="two">
