@@ -33,6 +33,8 @@ impl Default for Limits {
 }
 
 struct Entry {
+    /// The id of the saved connection.
+    connection: String,
     config: ConnConfig,
     session: Arc<Session>,
     last_seen: Instant,
@@ -82,19 +84,21 @@ impl Registry {
     pub async fn get_or_open(
         &self,
         tab: &str,
+        connection: &str,
         config: &ConnConfig,
     ) -> Result<Arc<Session>, PgFail> {
-        self.reopen(tab, config, true).await
+        self.reopen(tab, connection, config, true).await
     }
 
     /// Like [`Registry::get_or_open`], but opens a lost session again only when `allowed`.
     pub async fn reopen(
         &self,
         tab: &str,
+        connection: &str,
         config: &ConnConfig,
         allowed: bool,
     ) -> Result<Arc<Session>, PgFail> {
-        let gone = match self.next(tab, config)? {
+        let gone = match self.next(tab, connection, config)? {
             Next::Session(session) => return Ok(session),
             Next::Open(gone) => gone,
         };
@@ -109,16 +113,20 @@ impl Registry {
         let opened = Arc::new(opened);
         opened.set_reopened(gone == Some(Gone::Quietly));
         // Another request may have opened one meanwhile. Keep the first.
-        if let Next::Session(session) = self.next(tab, config)? {
+        if let Next::Session(session) = self.next(tab, connection, config)? {
             return Ok(session);
         }
-        let entry =
-            Entry { config: config.clone(), session: opened.clone(), last_seen: Instant::now() };
+        let entry = Entry {
+            connection: connection.to_owned(),
+            config: config.clone(),
+            session: opened.clone(),
+            last_seen: Instant::now(),
+        };
         lock(&self.entries).entries.insert(tab.to_owned(), entry);
         Ok(opened)
     }
 
-    fn next(&self, tab: &str, config: &ConnConfig) -> Result<Next, PgFail> {
+    fn next(&self, tab: &str, connection: &str, config: &ConnConfig) -> Result<Next, PgFail> {
         let mut tabs = lock(&self.entries);
         let tabs = &mut *tabs;
         // Says once that a transaction was lost. The next statement was perhaps meant for it, so
@@ -140,7 +148,8 @@ impl Registry {
             return Ok(Next::Open(None));
         };
         entry.last_seen = Instant::now();
-        if entry.config != *config {
+        // Another connection may have the same settings. It is changed and deleted by itself.
+        if entry.connection != connection || entry.config != *config {
             let lost_transaction = entry.session.tx() != Tx::Auto;
             tabs.entries.remove(tab);
             let message = "The connection's settings were changed, so this tab's connection was \

@@ -111,7 +111,8 @@ pub async fn run(
     Json(body): Json<Run>,
 ) -> Result<Response> {
     let config = resolve(&app, &body.connection_id).await?;
-    let session = app.sessions.reopen(&id, &config, body.options.reconnect).await?;
+    let session =
+        app.sessions.reopen(&id, &body.connection_id, &config, body.options.reconnect).await?;
     if sql::split(&body.script).iter().any(|statement| sql::needs_table_alone(&statement.text)) {
         app.sessions.release_results(&id, &config).await;
     }
@@ -144,7 +145,8 @@ pub async fn refine(
     Json(body): Json<Refine>,
 ) -> Result<Response> {
     let config = resolve(&app, &body.connection_id).await?;
-    let session = app.sessions.reopen(&id, &config, body.options.reconnect).await?;
+    let session =
+        app.sessions.reopen(&id, &body.connection_id, &config, body.options.reconnect).await?;
     let (sender, receiver) = mpsc::channel(QUEUE);
     tokio::spawn(async move {
         session.refine(&body.statement, body.how, body.options, sender).await;
@@ -190,7 +192,7 @@ pub async fn table(
     let sql = edit::select_sql(&meta, editable, body.filter.as_deref(), body.sort.as_ref())
         .map_err(ApiError::invalid)?;
     let fills = meta.columns.iter().map(|column| column.fill).collect();
-    let session = app.sessions.get_or_open(&id, &config).await?;
+    let session = app.sessions.get_or_open(&id, &body.table.connection_id, &config).await?;
     let (sender, receiver) = mpsc::channel(QUEUE);
     tokio::spawn(async move {
         let event = Event::Table { editable, reason, meta: Box::new(meta) };
@@ -239,7 +241,7 @@ pub async fn apply_edits(
         let message = "The changes no longer match the SQL that was reviewed. Review them again.";
         return Err(ApiError::new(StatusCode::CONFLICT, "sql_changed", message));
     }
-    let session = app.sessions.get_or_open(&id, &config).await?;
+    let session = app.sessions.get_or_open(&id, &edits.table.connection_id, &config).await?;
     let (index, error) = match to_the_end(async move { session.apply(&sql).await }).await? {
         Ok(()) => return Ok(StatusCode::NO_CONTENT.into_response()),
         Err(ApplyFail::Error { index, error }) => (index, ApiError::from(*error)),
@@ -271,7 +273,8 @@ pub async fn explain(
     Json(body): Json<Explain>,
 ) -> Result<Json<Value>> {
     let config = resolve(&app, &body.connection_id).await?;
-    let session = app.sessions.reopen(&id, &config, body.options.reconnect).await?;
+    let session =
+        app.sessions.reopen(&id, &body.connection_id, &config, body.options.reconnect).await?;
     let (mut reply, plan) = oneshot::channel();
     tokio::spawn(async move {
         let plan = session.explain(&body.statement, body.analyze, reply.closed()).await;
@@ -296,7 +299,7 @@ pub async fn connect(
     Json(body): Json<Connect>,
 ) -> Result<StatusCode> {
     let config = resolve(&app, &body.connection_id).await?;
-    app.sessions.get_or_open(&id, &config).await?;
+    app.sessions.get_or_open(&id, &body.connection_id, &config).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

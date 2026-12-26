@@ -254,7 +254,7 @@ async fn abandoned_page_keeps_the_result() {
 async fn idle_cursor_closes() {
     both(|db| async move {
         let r = registry(1000, 60_000);
-        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         let id = result_id(&run(&s, MILLION).await.ok());
         assert_eq!(backends(&db).await, ["idle in transaction"]);
         eventually(|| async { backends(&db).await == ["idle"] }).await;
@@ -275,8 +275,8 @@ async fn idle_session_rolls_back_unless_pinged() {
     both(|db| async move {
         db.client().await.batch_execute("create table t(a int)").await.unwrap();
         let r = registry(60_000, 1000);
-        let idle = r.get_or_open("idle", &db.config).await.unwrap();
-        let kept = r.get_or_open("kept", &db.config).await.unwrap();
+        let idle = r.get_or_open("idle", "shop", &db.config).await.unwrap();
+        let kept = r.get_or_open("kept", "shop", &db.config).await.unwrap();
         run(&idle, "begin; insert into t values (1)").await.ok();
         run(&kept, "begin; insert into t values (2)").await.ok();
         drop((idle, kept));
@@ -296,7 +296,7 @@ async fn idle_session_rolls_back_unless_pinged() {
 async fn closing_a_tab_stops_its_query() {
     both(|db| async move {
         let r = registry(60_000, 60_000);
-        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         let task = tokio::spawn(async move { run(&s, "select pg_sleep(30)").await });
         sleep(Duration::from_millis(200)).await;
         r.close("tab").await;
@@ -311,10 +311,10 @@ async fn closing_a_tab_stops_its_query() {
 async fn sessions_are_reused_only_for_the_same_connection() {
     both(|mut db| async move {
         let r = registry(60_000, 60_000);
-        let first = r.get_or_open("tab", &db.config).await.unwrap();
-        assert!(Arc::ptr_eq(&first, &r.get_or_open("tab", &db.config).await.unwrap()));
+        let first = r.get_or_open("tab", "shop", &db.config).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &r.get_or_open("tab", "shop", &db.config).await.unwrap()));
         db.config.read_only = true;
-        assert!(!Arc::ptr_eq(&first, &r.get_or_open("tab", &db.config).await.unwrap()));
+        assert!(!Arc::ptr_eq(&first, &r.get_or_open("tab", "shop", &db.config).await.unwrap()));
     })
     .await;
 }
@@ -323,7 +323,7 @@ async fn sessions_are_reused_only_for_the_same_connection() {
 async fn backend_termination_is_reported() {
     both(|db| async move {
         let r = registry(60_000, 60_000);
-        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         run(&s, "set idle_in_transaction_session_timeout = 200").await.ok();
         let id = result_id(&run(&s, MILLION).await.ok());
         sleep(Duration::from_millis(600)).await;
@@ -334,7 +334,7 @@ async fn backend_termination_is_reported() {
         assert!(message.contains("idle-in-transaction"), "{message}");
         assert!(started.elapsed() < Duration::from_secs(2));
 
-        let fresh = r.get_or_open("tab", &db.config).await.unwrap();
+        let fresh = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         run(&fresh, "begin").await.ok();
         db.client()
             .await
@@ -347,7 +347,7 @@ async fn backend_termination_is_reported() {
         sleep(Duration::from_millis(100)).await;
         assert_eq!(failure(&run(&fresh, "select 1").await), "connection");
         assert_eq!(fresh.tx(), Tx::Auto);
-        run(&r.get_or_open("tab", &db.config).await.unwrap(), "select 1").await.ok();
+        run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "select 1").await.ok();
     })
     .await;
 }
@@ -359,23 +359,23 @@ async fn a_lost_transaction_is_reported_once() {
         let kill = "select pg_terminate_backend(pid) from pg_stat_activity
                     where application_name = 'Rustgres' and datname = current_database()";
         for lose_by_timeout in [false, true] {
-            run(&r.get_or_open("tab", &db.config).await.unwrap(), "begin").await.ok();
+            run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "begin").await.ok();
             if lose_by_timeout {
                 sleep(Duration::from_millis(1600)).await;
             } else {
                 db.client().await.batch_execute(kill).await.unwrap();
                 sleep(Duration::from_millis(100)).await;
             }
-            let fail = r.get_or_open("tab", &db.config).await.err().unwrap();
+            let fail = r.get_or_open("tab", "shop", &db.config).await.err().unwrap();
             assert_eq!(fail.kind, FailKind::Connection);
-            let fresh = r.get_or_open("tab", &db.config).await.unwrap();
+            let fresh = r.get_or_open("tab", "shop", &db.config).await.unwrap();
             assert_eq!(run(&fresh, "select 1").await.ok().all("notice").len(), 0);
         }
 
         // Without a transaction, only a notice says that the connection is new.
         db.client().await.batch_execute(kill).await.unwrap();
         sleep(Duration::from_millis(100)).await;
-        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         let out = run(&s, "select 1").await.ok();
         assert!(out.one("notice")["message"].as_str().unwrap().contains("reopened"));
         assert_eq!(run(&s, "select 1").await.ok().all("notice").len(), 0);
@@ -391,7 +391,7 @@ const WORK: &str = "create table done(n int);
 async fn side_effects_of_a_select_run_in_full_and_are_kept() {
     both(|db| async move {
         let r = registry(60_000, 60_000);
-        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         run(&s, WORK).await.ok();
         let done = async || -> i64 {
             db.client().await.query_one("select count(*) from done", &[]).await.unwrap().get(0)
@@ -433,17 +433,33 @@ async fn side_effects_of_a_select_run_in_full_and_are_kept() {
 async fn changed_settings_do_not_lose_a_transaction_silently() {
     both(|db| async move {
         let r = registry(60_000, 60_000);
-        run(&r.get_or_open("tab", &db.config).await.unwrap(), "begin").await.ok();
+        run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "begin").await.ok();
         let mut changed = db.config.clone();
         changed.read_only = true;
-        let fail = r.get_or_open("tab", &changed).await.err().unwrap();
+        let fail = r.get_or_open("tab", "shop", &changed).await.err().unwrap();
         assert_eq!(fail.kind, FailKind::Connection);
-        let s = r.get_or_open("tab", &changed).await.unwrap();
+        let s = r.get_or_open("tab", "shop", &changed).await.unwrap();
         run(&s, "set search_path = pg_catalog").await.ok();
 
-        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         let out = run(&s, "select 1").await.ok();
         assert!(out.one("notice")["message"].as_str().unwrap().contains("reopened"));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn connections_with_the_same_settings_share_no_session() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        let first = r.get_or_open("tab", "shop", &db.config).await.unwrap();
+        run(&first, "create temp table mine as select 1").await.ok();
+        let second = r.get_or_open("tab", "copy", &db.config).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert_eq!(
+            run(&second, "select * from mine").await.one("failed")["error"]["sqlstate"],
+            "42P01"
+        );
     })
     .await;
 }
@@ -452,9 +468,12 @@ async fn changed_settings_do_not_lose_a_transaction_silently() {
 async fn a_timed_out_session_says_that_its_settings_are_gone() {
     both(|db| async move {
         let r = registry(60_000, 800);
-        run(&r.get_or_open("tab", &db.config).await.unwrap(), "set work_mem = '5MB'").await.ok();
+        run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "set work_mem = '5MB'")
+            .await
+            .ok();
         sleep(Duration::from_millis(1400)).await;
-        let out = run(&r.get_or_open("tab", &db.config).await.unwrap(), "select 1").await.ok();
+        let out =
+            run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "select 1").await.ok();
         assert!(out.one("notice")["message"].as_str().unwrap().contains("reopened"));
     })
     .await;
@@ -464,7 +483,7 @@ async fn a_timed_out_session_says_that_its_settings_are_gone() {
 async fn slow_work_does_not_count_as_idle() {
     both(|db| async move {
         let r = registry(1000, 60_000);
-        let s = r.get_or_open("tab", &db.config).await.unwrap();
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
         let slow = |row| {
             format!("select g, case when g = {row} then pg_sleep(1.2) end from generate_series(1, 2000) g")
         };
