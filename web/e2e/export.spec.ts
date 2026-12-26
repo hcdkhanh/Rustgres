@@ -367,3 +367,25 @@ test("a tab and a page that still export are not closed without a question", asy
   await button(page, "Close tab").click();
   await expect(page.getByRole("alert")).toContainText("query1.csv");
 });
+
+test("a message about a broken file stays until it is dismissed, and names the file that was saved", async ({ workspace: page, backend }) => {
+  await backend.sql('create view "c/d" as select 1 / (60000 - g) as n, repeat(\'x\', 100) from generate_series(1, 90000) g');
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "Views").click();
+  await treeItem(page, "c/d").click();
+  await expect(button(page, "Export…")).toBeEnabled();
+  const download = page.waitForEvent("download");
+  await command(page, "Export CSV");
+  expect((await download).suggestedFilename()).toBe("c_d.csv");
+  const message = page.getByRole("alert");
+  await expect(message).toContainText("c_d.csv is incomplete: division by zero");
+  // Two other failures: the newer one replaces the older, and neither the message about the file.
+  await page.route("**/results/*/exports", (route) => route.abort());
+  await command(page, "Export JSON");
+  await expect(message).toContainText("Rustgres is not answering");
+  await expect(message).toContainText("c_d.csv is incomplete: division by zero");
+  await command(page, "Export JSON");
+  await expect(message).toHaveText(/^[^]*c_d\.csv is incomplete(?:(?!not answering)[^])*Rustgres is not answering(?:(?!not answering)[^])*$/);
+  await button(page, "Dismiss").click();
+  await expect(message).toHaveCount(0);
+});

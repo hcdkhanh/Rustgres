@@ -156,7 +156,7 @@ function nextAct(): AbortSignal {
 
 /** Adds to a message that is still there, because that can be about another file. */
 function tell(text: string) {
-  app.notice = app.notice ? `${app.notice}\n\n${text}` : text;
+  app.fileNotice = app.fileNotice ? `${app.fileNotice}\n\n${text}` : text;
 }
 
 /** Lets the browser download a file straight from the server. */

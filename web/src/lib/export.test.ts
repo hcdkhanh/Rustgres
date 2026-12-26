@@ -5,7 +5,7 @@ import { exportResult, incomplete, prepare } from "./export";
 import { Result } from "./result.svelte";
 import type { Tab } from "./tab.svelte";
 
-vi.mock("./app.svelte", () => ({ app: { notice: null, exportPanel: null }, ask: vi.fn(async () => true) }));
+vi.mock("./app.svelte", () => ({ app: { notice: null, fileNotice: null, exportPanel: null }, ask: vi.fn(async () => true) }));
 
 const CLOSED = "This result is closed. Run the query again to load more rows.";
 const FILE = "/api/tabs/t/exports/e1/file";
@@ -33,7 +33,7 @@ beforeEach(() => {
   log = [];
   bodies = {};
   answers = { [PREPARE]: [say({ key: "e1" })], [END]: [say({ rows: 2, error: null })] };
-  app.notice = app.exportPanel = null;
+  app.notice = app.fileNotice = app.exportPanel = null;
   user = new EventTarget();
   vi.stubGlobal("addEventListener", user.addEventListener.bind(user));
   vi.stubGlobal("removeEventListener", user.removeEventListener.bind(user));
@@ -75,7 +75,7 @@ test("the server checks an export, then the file is saved and its end is asked f
   await done;
   expect(log).toEqual([PREPARE, `save ${FILE}`, END]);
   expect(tab.exporting).toBe(false);
-  expect(app.notice).toBeNull();
+  expect(app.fileNotice).toBeNull();
 });
 
 test("a file is named as the browser names it", async () => {
@@ -85,7 +85,7 @@ test("a file is named as the browser names it", async () => {
   await (await prepare(tab, result, { format: "csv" }))();
   // The server does the same with the name that it gets.
   expect(bodies[PREPARE]).toMatchObject({ name: tab.title });
-  expect(app.notice).toContain("a_b_ _c_ 5_ שלום_.csv is incomplete");
+  expect(app.fileNotice).toContain("a_b_ _c_ 5_ שלום_.csv is incomplete");
 });
 
 test("a refused export saves nothing", async () => {
@@ -100,7 +100,7 @@ test("an export that breaks off is told with its file, its reason and what to do
   const { tab, result } = open();
   answers[END] = [say({ rows: 1, error: "division by zero" })];
   await (await prepare(tab, result, { format: "markdown" }))();
-  expect(app.notice).toBe("query1.md is incomplete: division by zero\nIf the browser kept the file, delete it.");
+  expect(app.fileNotice).toBe("query1.md is incomplete: division by zero\nIf the browser kept the file, delete it.");
 });
 
 test("a second message does not hide the first one", async () => {
@@ -108,7 +108,7 @@ test("a second message does not hide the first one", async () => {
   answers[END] = [say({ rows: 0, error: "first" }), say({ rows: 0, error: "second" })];
   await (await prepare(tab, result, { format: "csv" }))();
   await (await prepare(tab, result, { format: "tsv" }))();
-  expect(app.notice).toMatch(/query1\.csv is incomplete: first[^]*query1\.tsv is incomplete: second/);
+  expect(app.fileNotice).toMatch(/query1\.csv is incomplete: first[^]*query1\.tsv is incomplete: second/);
 });
 
 test("a proxy that gives up waiting does not hide how an export ended", async () => {
@@ -121,7 +121,7 @@ test("a proxy that gives up waiting does not hide how an export ended", async ()
   await vi.runAllTimersAsync();
   await done;
   expect(log.filter((what) => what === END)).toHaveLength(23);
-  expect(app.notice).toContain("division by zero");
+  expect(app.fileNotice).toContain("division by zero");
 });
 
 test.each([
@@ -133,7 +133,7 @@ test.each([
   const done = (await prepare(tab, result, { format: "csv" }))();
   await vi.runAllTimersAsync();
   await done;
-  expect(app.notice).toContain("query1.csv may be incomplete");
+  expect(app.fileNotice).toContain("query1.csv may be incomplete");
   expect(tab.exporting).toBe(false);
 });
 
@@ -148,7 +148,7 @@ test("Stop while the server checks saves nothing, also when the answer was on it
   await done;
   expect(log).toEqual([PREPARE]);
   expect(tab.exporting).toBe(false);
-  expect(app.notice).toBeNull();
+  expect(app.fileNotice).toBeNull();
 });
 
 test("a tab exports one file at a time", async () => {
@@ -168,7 +168,7 @@ for (const [name, answer] of [
     expect(log).toEqual([PREPARE]);
     expect(result.expired).toBe(true);
     expect(app.exportPanel).toEqual({ tab, result, format: "json" });
-    expect(app.notice).toBeNull();
+    expect(app.fileNotice).toBeNull();
   });
 }
 
@@ -180,7 +180,7 @@ test.each(["keydown", "pointerdown"])("the panel does not open late over what th
   }];
   await exportResult(tab, "json");
   expect(app.exportPanel).toBeNull();
-  expect(app.notice).toBe(`query1.json was not exported. ${CLOSED}`);
+  expect(app.fileNotice).toBe(`query1.json was not exported. ${CLOSED}`);
 });
 
 test("a result that is known to be closed opens the panel at once", async () => {

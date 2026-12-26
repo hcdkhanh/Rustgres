@@ -24,7 +24,7 @@
   const { onfocus, back } = wayBack();
 
   function dismiss() {
-    app.notice = null;
+    app.notice = app.fileNotice = null;
     back();
   }
 
@@ -68,9 +68,9 @@
   </div>
 {/if}
 
-{#if app.notice}
+{#if app.fileNotice || app.notice}
   <div class="notice" role="alert">
-    <span>{app.notice}</span>
+    <span>{[app.fileNotice, app.notice].filter(Boolean).join("\n\n")}</span>
     <button class="icon" aria-label="Dismiss" {onfocus} onclick={dismiss}><Icon name="close" /></button>
   </div>
 {/if}
