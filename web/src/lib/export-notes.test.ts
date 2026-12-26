@@ -71,3 +71,8 @@ test.each<[Styles, string]>([
   expect(refusal("copy", of([{}], { styles }))).toContain(way);
   expect(refusal("json", of([{}], { styles }))).toBeNull();
 });
+
+test("a result without columns is refused where the server refuses it", () => {
+  for (const format of ["tsv", "markdown", "insert", "copy"] as const) expect(refusal(format, of([]))).toContain("only as CSV, JSON or JSONL");
+  for (const format of ["csv", "json", "jsonl"] as const) expect(refusal(format, of([]))).toBeNull();
+});

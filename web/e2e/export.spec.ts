@@ -552,6 +552,13 @@ test("the panel goes away when the login ends", async ({ workspace: page }) => {
   await expect(page.getByRole("dialog")).toHaveCount(0);
 });
 
+test("a script of a result without columns is refused before it is asked for", async ({ workspace: page }) => {
+  await run(page, "select from generate_series(1, 2)");
+  const panel = await exportPanel(page);
+  await panel.getByRole("radio", { name: "INSERT" }).check();
+  await expect(panel).toContainText("A result without columns can be exported only as CSV, JSON or JSONL.");
+});
+
 test("Stop works at once while three tabs export", async ({ workspace: page }) => {
   for (let i = 0; i < 3; i++) {
     if (i) await page.keyboard.press("Alt+n");
