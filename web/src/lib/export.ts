@@ -26,7 +26,8 @@ const TOO_LARGE =
   + "and a proxy in front of it often less. Read them with a single SELECT, which has no such limit, or with fewer columns.";
 
 const nameOf = (tab: Tab) => tab.object?.name ?? tab.title;
-const fileOf = (tab: Tab, format: Format) => `${nameOf(tab)}.${EXTENSIONS[format]}`;
+/** The name that the file gets, without what no file name can hold: `attachment` in `http/tabs.rs`. */
+const fileOf = (tab: Tab, format: Format) => `${nameOf(tab).replace(/[\p{Cc}"\\/:*?<>|%]/gu, "_")}.${EXTENSIONS[format]}`;
 
 /** Exports the result on screen, without the panel unless there is something to decide. */
 export async function exportResult(tab: Tab, format: Format) {

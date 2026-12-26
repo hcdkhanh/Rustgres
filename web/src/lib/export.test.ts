@@ -78,6 +78,16 @@ test("the server checks an export, then the file is saved and its end is asked f
   expect(app.notice).toBeNull();
 });
 
+test("a file is named as the browser names it", async () => {
+  const { tab, result } = open();
+  tab.title = 'a/b: "c" 5% שלום\t';
+  answers[END] = [say({ rows: 1, error: "gone" })];
+  await (await prepare(tab, result, { format: "csv" }))();
+  // The server does the same with the name that it gets.
+  expect(bodies[PREPARE]).toMatchObject({ name: tab.title });
+  expect(app.notice).toContain("a_b_ _c_ 5_ שלום_.csv is incomplete");
+});
+
 test("a refused export saves nothing", async () => {
   const { tab, result } = open();
   answers[PREPARE] = [fail(422, "rejected", "The name of the table holds a zero character.")];
