@@ -24,6 +24,9 @@
     act();
   };
 
+  /** A click leaves the focus where it is, mostly in the text. Otherwise Space would run the query again. */
+  const onmousedown = (event: MouseEvent) => event.preventDefault();
+
   /** Its buttons are gone with the transaction, so the focus moves on at once. */
   const endWith = (sql: "commit" | "rollback") =>
     once(() => {
@@ -36,10 +39,10 @@
 </script>
 
 <div class="bar" role="toolbar" aria-label="Query">
-  <button class="primary" title="Run the selection, or the statement at the cursor" disabled={empty} {...resting(tab.running, once(() => run(tab)))}>
+  <button class="primary" title="Run the selection, or the statement at the cursor" disabled={empty} {onmousedown} {...resting(tab.running, once(() => run(tab)))}>
     <Icon name="play" filled />Run <kbd data-keys={shortcutText("Ctrl+Enter")}></kbd>
   </button>
-  <button title="Run everything ({shortcutText('Ctrl+Shift+Enter')})" disabled={empty} {...resting(tab.running, once(() => runAll(tab)))}>
+  <button title="Run everything ({shortcutText('Ctrl+Shift+Enter')})" disabled={empty} {onmousedown} {...resting(tab.running, once(() => runAll(tab)))}>
     <Icon name="forward" />Run all
   </button>
   <button title="Stop (Esc)" disabled={!busy} {onfocus} onclick={stop}><Icon name="stop" />Stop</button>

@@ -12,6 +12,10 @@ const alert = (page: Page) => page.getByRole("alert");
 /** The browser takes the focus from a disabled button only when it draws again. */
 const drawn = (page: Page) => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
 
+/** "Run" or "Run all". The name of the first one has its shortcut, too. */
+const starts = (page: Page, name: string) =>
+  page.getByRole("toolbar", { name: "Query" }).getByRole("button", { name: name === "Run" ? /^Run(?! all)/ : name });
+
 /** Opens a tab for each table, which has one row with its name. */
 async function open(page: Page, backend: Backend, names: string[]) {
   await backend.sql(names.map((name) => `create table ${name}(id int primary key, name text); insert into ${name} values (1, 'in ${name}')`).join(";"));
@@ -54,7 +58,7 @@ for (const name of ["Run", "Run all"]) {
   test(`"${name}" keeps the focus while the query runs, and runs once for each press`, async ({ workspace: page, backend }) => {
     await backend.sql("create table runs(at timestamptz)");
     await editor(page).fill("with once as (insert into runs values (now()) returning at) select pg_sleep(0.5) from once");
-    const start = page.getByRole("toolbar", { name: "Query" }).getByRole("button", { name: name === "Run" ? /^Run(?! all)/ : name });
+    const start = starts(page, name);
     await start.focus();
     await page.keyboard.down("Enter");
     await expect(status(page)).toContainText("Running");
@@ -73,6 +77,48 @@ for (const name of ["Run", "Run all"]) {
     await expect.poll(() => backend.sql("select count(*) from runs")).toEqual([["2"]]);
   });
 }
+
+test("a click on Run leaves the focus and the selection in the text", async ({ workspace: page, backend }) => {
+  await backend.sql("create table t(a int)");
+  await editor(page).fill("insert into t values (1);\nselect 22 as b");
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.press("Shift+End");
+  await starts(page, "Run").click();
+  await expect.poll(() => backend.sql("select count(*) from t")).toEqual([["1"]]);
+  await expect(starts(page, "Run")).toBeEnabled();
+  await expect(editor(page)).toBeFocused();
+  expect(await page.evaluate(() => getSelection()!.toString())).toBe("insert into t values (1);");
+
+  // What is typed goes on in the text, in place of the selection.
+  await page.keyboard.press("Space");
+  await page.keyboard.press("Enter");
+  await expect(editor(page)).not.toContainText("insert");
+  await starts(page, "Run all").click();
+  await expect(cell(page, "22")).toBeVisible();
+  await expect(editor(page)).toBeFocused();
+  // If a key had run something, that would have been before this.
+  expect(await backend.sql("select count(*) from t")).toEqual([["1"]]);
+});
+
+test("a click on Run gives the focus to nothing when nothing had it", async ({ workspace: page }) => {
+  await editor(page).fill("select 22 as b");
+  await editor(page).blur();
+  await starts(page, "Run").click();
+  await expect(cell(page, "22")).toBeVisible();
+  await expect(starts(page, "Run")).toBeEnabled();
+  await expect(page.locator("body")).toBeFocused();
+});
+
+test.describe("by touch", () => {
+  test.use({ hasTouch: true });
+
+  test("Run works", async ({ workspace: page }) => {
+    await editor(page).fill("select 22 as b");
+    await starts(page, "Run").tap();
+    await expect(cell(page, "22")).toBeVisible();
+    await expect(editor(page)).toBeFocused();
+  });
+});
 
 for (const name of ["Commit", "Roll back"]) {
   test(`"${name}" gives the focus to the text, because its button goes away`, async ({ workspace: page }) => {
