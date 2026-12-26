@@ -318,13 +318,23 @@ export class Tab {
       fail((e instanceof ApiFail && e.pg) || unknown);
     } finally {
       this.running = false;
-      for (const result of this.results) result.settle();
+      for (const result of this.results) {
+        if (!result.end) result.broken = this.endedEarly();
+        result.settle();
+      }
       if (this.schemaChanged && this.tx === "auto") {
         this.schemaChanged = false;
         if (this.connectionId === app.connectionId) void catalog.refresh();
       }
       if (action === "run") history.changed();
     }
+  }
+
+  /** Why a result of the last run has only some of its rows. */
+  private endedEarly(): string {
+    const text = this.cancelled ? undefined : this.failure?.text;
+    const ended = this.cancelled ? "was stopped" : text ? "failed" : "ended";
+    return `The query ${ended} before all of its rows were here${text ? `: ${text}` : ""}`.replace(/[^.!?]$/, "$&.");
   }
 
   /** An error's text. A lost connection takes an open transaction with it. */

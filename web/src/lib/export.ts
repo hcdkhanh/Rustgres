@@ -68,7 +68,7 @@ export async function exportResult(tab: Tab, format: Format) {
 export async function prepare(tab: Tab, result: Result, choice: Choice, signal?: AbortSignal): Promise<() => Promise<void>> {
   const name = nameOf(tab);
   const file = fileOf(tab, choice.format);
-  if (result.canOpenCells) {
+  if (result.onServer) {
     try {
       const path = `/tabs/${tab.id}/results/${result.resultId}/exports`;
       const { key } = await api<{ key: string }>("POST", path, { ...choice, name }, { signal });
@@ -133,28 +133,32 @@ async function end(tab: Tab, path: string): Promise<{ error: string | null }> {
 }
 
 /**
- * What an export lacks when only the browser holds the rows, or `null`. `again` says whether reading
- * them again could help.
+ * What an export lacks, or `null` when it is known to have everything: because Postgres holds the rows, or
+ * because all of them are here. `again` says whether reading them again could help.
  */
 export function incomplete(result: Result): { text: string; rows: number; again: boolean } | null {
-  if (result.canOpenCells) return null;
+  if (result.onServer) return null;
+  const { end, broken, total } = result;
   const held = result.held();
   const rows = held.length;
-  const first = `first ${rows === 1 ? "row" : `${rows.toLocaleString("en")} rows`}`;
+  const [first, are, were] = rows === 1 ? ["first row", "is", "was"] : [`first ${rows.toLocaleString("en")} rows`, "are", "were"];
   const short = held.flat().filter((cell) => cell !== null && typeof cell === "object").length;
   const texts: string[] = [];
-  if (result.end === "firstPage") {
-    texts.push(`Only the ${first} were loaded, because other statements follow this one. Run it alone to export every row.`);
-  } else if (result.end === "discarded") {
-    texts.push(`Only the ${first} were kept, because this statement cannot be read in pages.`);
-  } else if (result.end === "more" && rows !== result.total) {
-    texts.push(`This result is closed. ${rows ? `Only its ${first} are still here.` : "The page has none of its first rows any more."}`);
+  if (end !== "all" && rows !== total) {
+    if (broken) texts.push(`${broken} ${rows ? `Only the ${first} ${are} here.` : "None of them is here."}`);
+    else if (end === "firstPage") {
+      texts.push(`Only the ${first} ${were} loaded, because other statements follow this one. Run it alone to export every row.`);
+    } else if (end === "discarded") {
+      texts.push(`Only the ${first} ${were} kept, because this statement cannot be read in pages.`);
+    } else if (end === "more") {
+      texts.push(`This result is closed. ${rows ? `Only its ${first} ${are} still here.` : "The page has none of its first rows any more."}`);
+    } else texts.push(`The page cannot tell whether these are all rows. ${rows ? `Only the ${first} ${are} here.` : "None is here."}`);
   }
   if (short) {
     const values = short === 1 ? "1 long value was" : `${short.toLocaleString("en")} long values were`;
     texts.push(`${values} loaded only in part, and would be cut off in the file.`);
   }
-  return texts.length ? { text: texts.join(" "), rows, again: result.end !== "discarded" } : null;
+  return texts.length ? { text: texts.join(" "), rows, again: end !== "discarded" } : null;
 }
 
 /** Aborted as soon as the user presses a key or clicks. */

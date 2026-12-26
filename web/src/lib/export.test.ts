@@ -252,7 +252,32 @@ test("what the browser lacks is said, and whether reading again can help", () =>
   expect(of("more", undefined, true)).toMatchObject({ rows: 2, again: true, text: expect.stringContaining("Only its first 2 rows") });
   expect(of("more", [], true)).toMatchObject({ rows: 0, again: true, text: expect.stringContaining("none of its first rows") });
   expect(of("firstPage")).toMatchObject({ rows: 2, again: true });
+  // Nobody told the page about the end of these.
+  const { result: other } = open(undefined, "sampled" as End, false);
+  expect(incomplete(other)).toMatchObject({ rows: 2, again: true, text: expect.stringContaining("cannot tell whether these are all") });
   // These cannot be read twice.
   expect(of("discarded")).toMatchObject({ rows: 2, again: false });
   expect(of("all", [[{ short: "a", bytes: 9 }]])).toMatchObject({ rows: 1, again: true, text: expect.stringContaining("1 long value") });
+});
+
+test("rows of a query that ended early are never taken for all of them", async () => {
+  const { tab } = open();
+  const result = new Result("select 1", tab);
+  Object.assign(result, { resultId: 7, columns: [{ name: "a", typeName: "int4" }] });
+  result.draw([["1"], ["2"]]);
+  // Even before the page knows why.
+  expect(incomplete(result)).toMatchObject({ rows: 2, again: true });
+  result.broken = "The query was stopped before all of its rows were here.";
+  expect(incomplete(result)).toEqual({ rows: 2, again: true, text: `${result.broken} Only the first 2 rows are here.` });
+  tab.shown = result;
+  vi.mocked(ask).mockResolvedValueOnce(false);
+  await exportResult(tab, "csv");
+  expect(ask).toHaveBeenCalledOnce();
+  expect(log).toEqual([]);
+  // The server is not asked for rows that it cannot have.
+  vi.stubGlobal("URL", { createObjectURL: () => "blob:1", revokeObjectURL() {} });
+  answers["POST /api/export"] = [() => new Response("a\r\n1\r\n2\r\n")];
+  await exportResult(tab, "csv");
+  expect(ask).toHaveBeenCalledTimes(2);
+  expect(log).toEqual(["POST /api/export", "save blob:1"]);
 });

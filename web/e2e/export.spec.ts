@@ -372,6 +372,63 @@ test("a tab and a page that still export are not closed without a question", asy
   await expect(page.getByRole("alert")).toContainText("query1.csv");
 });
 
+/** Begins to run without waiting for the end. */
+async function begin(page: Page, sql: string) {
+  await editor(page).fill(sql);
+  await page.keyboard.press("Control+Shift+Enter");
+}
+
+for (const [how, sql, says, rows] of [
+  ["was stopped", "select g, case when g > 300 then pg_sleep(20) end from generate_series(1, 400) g", "The query was stopped before all of its rows were here. Only the first", undefined],
+  ["failed", "select 10 / (50 - g) as n from generate_series(1, 100) g", "The query failed before all of its rows were here: division by zero. Only the first 10 rows are here.", 10],
+] as const) {
+  test(`the rows of a query that ${how} are not exported as if they were all`, async ({ workspace: page }) => {
+    const files = watchFiles(page);
+    await begin(page, sql);
+    if (how === "was stopped") {
+      await expect(cell(page, "1").first()).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(status(page)).toContainText("Cancelled");
+    }
+    await page.getByRole("tab", { name: "Result", exact: true }).click();
+    // The second time as well.
+    for (const format of ["CSV", "JSON"]) {
+      await command(page, `Export ${format}`);
+      const question = page.getByRole("dialog", { name: "Export an incomplete result?" });
+      await expect(question).toContainText(says);
+      await question.getByRole("button", { name: "Cancel" }).click();
+    }
+    const panel = await exportPanel(page);
+    await expect(panel).toContainText(says);
+    await expect(panel).not.toContainText("All rows");
+    await expect(button(page, "Read again and export")).toBeVisible();
+    expect(files).toEqual([]);
+    if (!rows) return;
+    // Reading again fails in the same way, and the rows can still be had.
+    await page.keyboard.press("Enter");
+    await expect(panel.getByRole("alert")).toHaveText("division by zero");
+    const file = await saved(page, () => button(page, `Export the ${rows} loaded rows`).click());
+    expect(file.text.split("\r\n")).toHaveLength(rows + 2);
+  });
+}
+
+test("the rows of a table that were stopped are not on screen, and not offered as a file", async ({ workspace: page, backend }) => {
+  await backend.sql("create table slow as select g as id from generate_series(1, 1200) g; create view waits as select id, case when id > 300 and (select count(*) from slow) > 0 then pg_sleep(0.005) end::text as t from slow");
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "Views").click();
+  await treeItem(page, "waits").click();
+  await expect(cell(page, "1").first()).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(status(page)).toContainText("Cancelled");
+  await expect(page.getByRole("gridcell")).toHaveCount(0);
+  await expect(button(page, "Export…")).toHaveCount(0);
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("Export");
+  const offers = page.getByRole("option", { name: /^Export/ });
+  await expect(offers).toHaveCount(3);
+  for (const offer of await offers.all()) await expect(offer).toHaveAttribute("aria-disabled", "true");
+});
+
 test("a message about a broken file stays until it is dismissed, and names the file that was saved", async ({ workspace: page, backend }) => {
   await backend.sql('create view "c/d" as select 1 / (60000 - g) as n, repeat(\'x\', 100) from generate_series(1, 90000) g');
   await button(page, "Refresh all schemas").click();
