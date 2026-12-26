@@ -429,6 +429,39 @@ test("the rows of a table that were stopped are not on screen, and not offered a
   for (const offer of await offers.all()) await expect(offer).toHaveAttribute("aria-disabled", "true");
 });
 
+test("a table that is gone when its rows are read again is given as the reason", async ({ workspace: page, backend }) => {
+  await backend.sql("create table gone as select generate_series(1, 3000) as a");
+  await button(page, "Refresh all schemas").click();
+  const opened = page.waitForRequest(/tabs\/[^/]+\/table$/);
+  await treeItem(page, "gone").click();
+  await expect(cell(page, "1").first()).toBeVisible();
+  expect((await page.request.post((await opened).url().replace(/table$/, "disconnect"))).ok()).toBe(true);
+  await backend.sql("drop table gone");
+  await command(page, "Export CSV");
+  const panel = page.getByRole("dialog", { name: "Export gone" });
+  await button(page, "Read again and export").click();
+  await expect(panel.getByRole("alert")).toContainText("gone");
+  // What was loaded before can still be saved.
+  const file = await saved(page, () => button(page, "Export the 500 loaded rows").click());
+  expect(file.text.split("\r\n")).toHaveLength(502);
+});
+
+test("only what this reading said is given as its reason", async ({ workspace: page, backend }) => {
+  await backend.sql("create table gone as select generate_series(1, 3000) as a");
+  await run(page, "select * from gone");
+  // An error of something else, which stays in the messages.
+  await editor(page).fill("select nothing_here");
+  await command(page, "Explain");
+  await expect(page.getByRole("region", { name: "Results" })).toContainText("nothing_here");
+  await page.getByRole("tab", { name: "Result", exact: true }).click();
+  await expire(backend);
+  await backend.sql("drop table gone");
+  await command(page, "Export CSV");
+  const panel = page.getByRole("dialog", { name: "Export query1" });
+  await button(page, "Read again and export").click();
+  await expect(panel.getByRole("alert")).toHaveText('relation "gone" does not exist');
+});
+
 /** Holds back the code of the panel. */
 async function holdPanel(page: Page) {
   let arrive = () => {};

@@ -72,13 +72,16 @@
   /** Has Postgres read the rows once more. Returns whether they are there. */
   async function readAgain(): Promise<boolean> {
     const before = tab.shown;
+    const { failure } = tab;
+    result.problem = null;
     if (tab.table) await tab.table.reload();
     else await tab.refine(result, result.refinement);
     if (tab.shown?.end && tab.shown !== before) {
       result = tab.shown;
       return true;
     }
-    const problem = tab.failure?.text ?? result.problem;
+    // A failure from before is not the reason.
+    const problem = result.problem ?? (tab.failure === failure ? null : tab.failure?.text);
     // It is said here, so not behind the panel as well.
     result.problem = null;
     if (problem) throw new Error(problem);
