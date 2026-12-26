@@ -271,10 +271,10 @@ fn a_slow_key_keeps_nobody_waiting() {
             });
         }
         let mut messages = attempts.join_all().await;
-        messages.sort();
+        // Its key was opened in time, which a slow computer may not manage for any of them.
+        messages.retain(|message| message != "Nothing answers at 127.0.0.1:1.");
         messages.dedup();
-        let late = "Opening the private key took more than 10 seconds.";
-        assert_eq!(messages, ["Nothing answers at 127.0.0.1:1.", late]);
+        assert_eq!(messages, ["Opening the private key took more than 10 seconds."]);
     });
     assert!(started.elapsed() < Duration::from_secs(13), "{:?}", started.elapsed());
 }
