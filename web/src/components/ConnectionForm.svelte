@@ -33,17 +33,24 @@
 
   const refusedLocally = $derived(failure?.pg?.kind === "refused" && LOCAL.includes(fields.host.trim()));
 
+  /** The server reads the address, which can take a while. */
+  let reading = Promise.resolve();
+  let turn = 0;
+
   async function readAddress() {
+    const mine = ++turn;
     addressError = "";
     if (!address.trim()) return;
     try {
       const parsed = await api<ConnectionFields>("POST", "/connections/parse-url", { url: address });
+      // Answers can overtake each other, and only the last address counts.
+      if (mine !== turn) return;
       const { host, port, database, user, password, sslMode } = parsed;
       Object.assign(fields, { host, port, database, user, password: password ?? "", sslMode });
       errors = {};
       failure = null;
     } catch (e) {
-      addressError = errorText(e);
+      if (mine === turn) addressError = errorText(e);
     }
   }
 
@@ -62,10 +69,12 @@
   async function attempt(work: () => Promise<void>) {
     failure = null;
     success = "";
-    if (busy || !(await isComplete())) return;
+    if (busy) return;
     busy = true;
     try {
-      await work();
+      // The form is not filled in before.
+      await reading;
+      if (await isComplete()) await work();
     } catch (e) {
       failure = e instanceof ApiFail ? e : new ApiFail(0, "unknown", errorText(e));
     } finally {
@@ -136,7 +145,7 @@
           id="address"
           bind:this={first}
           bind:value={address}
-          oninput={readAddress}
+          oninput={() => (reading = readAddress())}
           placeholder="postgres://user:password@host:5432/database"
           autocomplete="off"
           spellcheck="false"
