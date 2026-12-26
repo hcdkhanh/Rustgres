@@ -6,7 +6,7 @@ mod common;
 use common::{
     app::{App, Response, form},
     both,
-    ssh::{HostKey, Odd, PASSWORD, Running, made_file, made_public, public_key},
+    ssh::{HostKey, Odd, Running, file, made_file, made_public, public_key},
 };
 use russh::MethodKind;
 use rustgres::pg::tunnel::host_key;
@@ -223,7 +223,7 @@ async fn a_connection_is_made_through_an_ssh_server() {
         let app = App::new().login().await;
         let mut form = form(&db);
         form["ssh"] = json!({
-            "host": "ssh", "port": 23, "user": "ana", "login": "password", "password": PASSWORD,
+            "host": "ssh", "port": 23, "user": "ana", "login": "password", "password": file("password"),
             "approvedKey": null,
         });
         let asked = app.post(TEST, form.clone()).await;

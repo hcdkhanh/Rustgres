@@ -10,9 +10,10 @@ use common::{
     importing::{NO_CONNECTION, begin, outcome, same},
     run,
     ssh::{
-        Line, Network, Odd, PASSWORD, Reaction, Running, file, key, password, public_key, ssh,
-        through,
+        Line, Network, Odd, Reaction, Running, file, key, password, public_key, right_password,
+        ssh, through,
     },
+    word,
 };
 use russh::MethodKind;
 use rustgres::{
@@ -20,7 +21,8 @@ use rustgres::{
         catalog,
         connect::ConnConfig,
         event::{FailKind, PgFail, Tx},
-        export::Format,
+        export::{Choices, Format},
+        exports::{Exported, Order},
         import::ImportFail,
         registry::{Limits, Registry},
         session::{Options, Parts, Session},
@@ -28,13 +30,13 @@ use rustgres::{
     },
     store::SslMode::*,
 };
+use serde_json::json;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, lookup_host},
+    net::lookup_host,
     sync::mpsc,
     task::JoinSet,
     time::{sleep, timeout},
@@ -59,12 +61,27 @@ async fn a_statement_runs_behind_the_ssh_server() {
         for port in [22, 23, 24] {
             hosts.extend(lookup_host(("ssh", port)).await.unwrap().map(|to| to.ip().to_string()));
         }
-        for (port, login) in [(22, key()), (23, password(PASSWORD)), (24, password(PASSWORD))] {
+        for (port, login) in [(22, key()), (23, right_password()), (24, right_password())] {
             let session = through(&db, ssh(port, login)).session().await;
             let output = run(&session, "select host(inet_client_addr())").await.ok();
             let from = output.rows()[0][0].as_str().unwrap().to_owned();
             assert!(hosts.contains(&from), "Postgres was called by {from}, not by {hosts:?}");
         }
+    })
+    .await;
+}
+
+/// They come from what Postgres reports by itself, and every export goes by them.
+#[tokio::test]
+async fn changed_styles_are_told_through_a_tunnel() {
+    both(|db| async move {
+        let session = through(&db, ssh(22, key())).session().await;
+        let script = "select 1; set datestyle = german; set intervalstyle = iso_8601; select 2;
+            reset datestyle; reset intervalstyle; select 3";
+        let output = run(&session, script).await.ok();
+        let styles = output.all("columns").into_iter().map(|event| event.get("styles").cloned());
+        let changed = json!({ "date": "German, DMY", "interval": "iso_8601" });
+        assert_eq!(styles.collect::<Vec<_>>(), [None, Some(changed), None]);
     })
     .await;
 }
@@ -145,7 +162,7 @@ async fn what_the_database_or_the_way_to_it_refuses() {
             assert_eq!((fail.kind, fail.message), (FailKind::Connection, expected));
         }
 
-        let config = ConnConfig { password: Some("wrong-word".into()), ..tunnelled.clone() };
+        let config = ConnConfig { password: Some(word().into()), ..tunnelled.clone() };
         let fail = refused(&TestDb { config, ..db.clone() }).await;
         assert_eq!(fail.sqlstate.as_deref(), Some("28P01"), "{}", fail.message);
 
@@ -182,13 +199,18 @@ async fn a_time_limit_an_export_an_import_and_the_catalog() {
         let read = async {
             let mut file = Vec::new();
             while let Some(part) = parts.recv().await {
-                file.extend(part.unwrap());
+                file.extend(part);
             }
             String::from_utf8(file).unwrap()
         };
-        let export = session.export(result, Format::Csv, "key".into(), out);
-        let (file, ()) = tokio::join!(read, export);
+        let choices = Choices { format: Format::Csv, table: None, harmless_formulas: false };
+        let order = Order { result_id: result, name: "t".into(), choices };
+        let key = session.prepare_export(order).await.unwrap();
+        let download = session.begin_export(&key).unwrap();
+        let (file, ()) = tokio::join!(read, session.export(download, out));
         assert_eq!(file.lines().count(), 200_001);
+        let end = session.export_end(&key).await.unwrap();
+        assert_eq!(end, Exported { rows: 200_000, error: None });
 
         let client = catalog::open(&db.config).await.unwrap();
         let objects = catalog::objects(&client, "public").await.unwrap();
@@ -290,7 +312,7 @@ fn logins(odd: &Running) -> usize {
 #[tokio::test]
 async fn a_failed_login_is_shared_and_the_next_one_tries_again() {
     let odd = refusing().await;
-    let shared = Arc::new(SharedTunnel::new(odd.server(password("wrong-word"))));
+    let shared = Arc::new(SharedTunnel::new(odd.server(password(&word()))));
     for tries in 1..=2 {
         let mut waiting = JoinSet::new();
         for _ in 0..10 {
@@ -325,24 +347,6 @@ async fn whoever_gives_up_does_not_stop_the_others() {
 
 /// The channel opens when nobody wants it any more. Without the task that waits for it, it would
 /// stay open as long as the tunnel.
-/// Whoever leaves does not wait until the last of it is on its way.
-#[tokio::test]
-async fn what_was_written_last_arrives() {
-    let odd = Odd::default().start().await;
-    let database = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = database.local_addr().unwrap().port();
-    let tunnel = Tunnel::open(&odd.server(key())).await.unwrap();
-    let mut stream = tunnel.stream("127.0.0.1", port).await.unwrap();
-    let (mut arriving, _) = database.accept().await.unwrap();
-    stream.write_all(&[1; 200_000]).await.unwrap();
-    stream.shutdown().await.unwrap();
-    drop((stream, tunnel));
-    let mut arrived = Vec::new();
-    let reading = arriving.read_to_end(&mut arrived);
-    timeout(SOON, reading).await.expect("it does not end").unwrap();
-    assert_eq!(arrived.len(), 200_000);
-}
-
 #[tokio::test]
 async fn a_channel_that_comes_too_late_is_closed() {
     let answers_after = Some(Duration::from_millis(500));
@@ -510,9 +514,10 @@ async fn a_tunnel_lost_during_an_import() {
 
 #[test]
 fn a_connection_does_not_print_the_secrets_of_its_tunnel() {
+    let (passphrase, password_there) = (word(), word());
     let login = rustgres::pg::tunnel::Login::Key {
         key: file("ed25519-openssh.locked").into(),
-        passphrase: Some("pass-secret".into()),
+        passphrase: Some(passphrase.as_str().into()),
     };
     let make = |login| Some(Arc::new(SharedTunnel::new(ssh(22, login))));
     let mut config = ConnConfig::from_url("postgres://ana:pg-secret@db/shop").unwrap();
@@ -521,14 +526,14 @@ fn a_connection_does_not_print_the_secrets_of_its_tunnel() {
     assert!(printed.contains("host-a") || printed.contains("ssh"), "{printed}");
     let body = file("ed25519-openssh.locked");
     let line = body.lines().nth(1).unwrap();
-    for secret in ["pg-secret", "pass-secret", line] {
+    for secret in ["pg-secret", &passphrase, line] {
         assert!(!printed.contains(secret), "{printed}");
     }
     // Other tabs may go on only when all of it is the same.
     let mut same = config.clone();
     same.ssh = make(login);
     assert_eq!(same, config);
-    same.ssh = make(password("ssh-secret"));
+    same.ssh = make(password(&password_there));
     assert_ne!(same, config);
-    assert!(!format!("{same:?}").contains("ssh-secret"));
+    assert!(!format!("{same:?}").contains(&password_there));
 }

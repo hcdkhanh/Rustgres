@@ -1,6 +1,9 @@
 //! How much memory the opening of private keys takes. Alone in its file, because it measures the
 //! whole process.
 
+mod common;
+
+use common::word;
 use rustgres::pg::{
     event::PgFail,
     tunnel::{Login, SshServer, Tunnel},
@@ -25,7 +28,7 @@ async fn only_two_keys_take_memory_at_once() {
         _ => format!("{line}\n"),
     });
     let login =
-        Login::Key { key: lines.collect::<String>().into(), passphrase: Some("right".into()) };
+        Login::Key { key: lines.collect::<String>().into(), passphrase: Some(word().into()) };
     let server =
         SshServer { host: "127.0.0.1".into(), port: 1, user: "ana".into(), login, approved: None };
     let before = peak();
@@ -36,7 +39,6 @@ async fn only_two_keys_take_memory_at_once() {
             .spawn(async move { PgFail::from(Tunnel::open(&server).await.err().unwrap()).message });
     }
     let said: BTreeSet<String> = attempts.join_all().await.into_iter().collect();
-    // The settings are not those of the key, so the passphrase no longer fits.
     let wrong = "The passphrase does not open the private key.";
     assert!(said.contains(wrong), "{said:?}");
     let taken = peak() - before;

@@ -11,7 +11,6 @@ use rustgres::{pg::tunnel::key::read, secret::Secret, store::Store};
 use serde_json::{Value, json};
 use std::path::Path;
 
-const KEY: [u8; 32] = [7; 32];
 const UNREADABLE: &str = "This is not a private key that Rustgres can read.";
 const NEEDS_PASSPHRASE: &str = "The private key needs its passphrase.";
 const WRONG_PASSPHRASE: &str = "The passphrase does not open the private key.";
@@ -46,7 +45,7 @@ impl Saved {
     async fn secrets(&mut self) -> [Option<String>; 4] {
         let nowhere = tempfile::tempdir().unwrap();
         self.app = open(nowhere.path()).await;
-        let store = Store::open(self.dir.path(), Some(KEY)).unwrap();
+        let store = Store::open(self.dir.path(), None).unwrap();
         let id = store.list_connections().unwrap()[0].id.clone();
         let stored = store.connection(&id).unwrap().unwrap();
         let secrets =
@@ -62,7 +61,6 @@ async fn open(dir: &Path) -> App {
     let dir = dir.to_owned();
     App::with(|config| {
         config.data_dir = dir;
-        config.key = Some(Secret::new(KEY));
     })
     .login()
     .await

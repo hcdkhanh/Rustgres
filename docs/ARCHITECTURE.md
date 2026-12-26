@@ -66,7 +66,14 @@ reviews it, and the same SQL comes back. If it differs, nothing runs. All of it
 is one transaction, and each statement must affect exactly one row.
 
 **Refining and exporting.** `pg/refine.rs` wraps a query to sort and filter it.
-`pg/export.rs` encodes rows one at a time, straight from the open cursor.
+`pg/export.rs` writes rows one at a time, straight from the open cursor, and
+`pg/export/script.rs` writes those formats that are SQL.
+
+An export takes two requests. The first checks the choices and the result, and
+returns a key. The second is the download, which `pg/exports.rs` gives out once for
+each key and only for 30 seconds. The reply breaks off unless the export says that
+it ended well, so that the browser never takes a part of a file for the whole. Rows
+that only the browser holds are sent to the server and come back as a file.
 
 **Importing.** A file arrives in numbered parts. `import/` turns each into rows,
 which go through `COPY` into a temporary table as JSON objects of texts, a small
@@ -108,6 +115,7 @@ what Postgres said, as received.
   covers the workspace.
 - `lib/grid/` holds what the grid knows and does, without any markup.
   `Grid.svelte` draws only the visible cells.
+- `lib/focus.svelte.ts` gives the focus back to the grid when rows are read again.
 - `lib/export.ts` saves a result as a file.
 
 **The grid.** `GridState` puts its parts together: `Cells` reads values, stored or
@@ -150,6 +158,9 @@ downloaded only when it is opened.
 - A saved secret goes only where it was entered for, and never in a less safe way.
   `http/connections/secrets.rs` decides that, for changing and for testing a
   connection. A new setting that says who receives a secret, or how, belongs there.
+- What an export writes must be read back as it was, whatever the names and values
+  are. In a script, a number stands without quotes only when `is_number` says so.
+  `tests/export_back.rs` runs the scripts with the real `psql`.
 - Every field that holds a password, a key, or a text with one in it, is a
   `Secret` from `secret.rs`. It prints as stars, so keep `derive(Debug)` on the
   type around it. Never put what `expose` returns, or a part of an address that

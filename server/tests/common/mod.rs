@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod importing;
+pub mod psql;
 pub mod ssh;
 
 use rustgres::{
@@ -14,6 +15,17 @@ use rustgres::{
 use serde_json::Value;
 use std::{future::Future, sync::Arc};
 use tokio::sync::mpsc;
+
+pub fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).unwrap();
+    bytes
+}
+
+/// For a password whose value does not matter.
+pub fn word() -> String {
+    format!("{:032x}", u128::from_be_bytes(random()))
+}
 
 /// A database that exists for one test.
 #[derive(Clone)]

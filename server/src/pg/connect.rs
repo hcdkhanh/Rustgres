@@ -1,9 +1,10 @@
 use super::{
     edit::quote,
-    event::{Event, FailKind, PgFail},
+    event::{Event, FailKind, PgFail, Styles},
     tunnel::{SharedTunnel, Tunnel, TunnelStream},
 };
 use crate::{secret::Secret, store::SslMode};
+use futures_util::StreamExt;
 use rustls::{
     ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -11,9 +12,9 @@ use rustls::{
     pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
 };
 use std::{
-    future::poll_fn,
     str::FromStr,
     sync::{Arc, Mutex, PoisonError, Weak},
+    task::Context,
     time::Duration,
 };
 use tokio::{
@@ -53,6 +54,8 @@ pub struct Connected {
     pub canceller: Canceller,
     pub notices: mpsc::Receiver<Event>,
     pub lost: Arc<Mutex<Option<PgFail>>>,
+    /// How the session writes dates and intervals now.
+    pub styles: Arc<Mutex<Styles>>,
 }
 
 /// The only way to stop what a connection is running. It knows how the server is reached.
@@ -288,8 +291,19 @@ impl ConnConfig {
         let (sender, notices) = mpsc::channel(NOTICE_LIMIT);
         let lost = Arc::new(Mutex::new(None));
         let reason = lost.clone();
+        let styles = Arc::new(Mutex::new(Styles::default()));
+        let latest = styles.clone();
         tokio::spawn(async move {
-            while let Some(message) = poll_fn(|cx| connection.poll_message(cx)).await {
+            let next = |cx: &mut Context<'_>| {
+                let message = connection.poll_message(cx);
+                // Postgres reports these by itself. A later request is sent only after this.
+                let value = |name| connection.parameter(name).unwrap_or_default();
+                let now = Styles::new(value("DateStyle"), value("IntervalStyle"));
+                *latest.lock().unwrap_or_else(PoisonError::into_inner) = now;
+                message
+            };
+            let mut messages = futures_util::stream::poll_fn(next);
+            while let Some(message) = messages.next().await {
                 match message {
                     Ok(AsyncMessage::Notice(notice)) => {
                         let _ = sender.try_send(Event::Notice {
@@ -310,7 +324,7 @@ impl ConnConfig {
                 }
             }
         });
-        Connected { client, canceller, notices, lost }
+        Connected { client, canceller, notices, lost, styles }
     }
 
     fn tls_config(&self) -> Result<ClientConfig, PgFail> {

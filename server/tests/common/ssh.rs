@@ -1,7 +1,7 @@
 //! SSH servers for the tests: the way to the one in `compose.test.yaml`, and one that does odd
 //! things which that one cannot be told to do.
 
-use super::TestDb;
+use super::{TestDb, random};
 use russh::{
     Channel, ChannelOpenFailure, Error, MethodKind, MethodSet, Preferred,
     keys::{
@@ -18,7 +18,7 @@ use std::{
     borrow::Cow,
     fs,
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -32,9 +32,6 @@ use tokio::{
     sync::watch,
 };
 
-/// The password of the user `ana`.
-pub const PASSWORD: &str = "ssh-word";
-
 /// A file that the test server made when it started.
 pub fn file(name: &str) -> String {
     fs::read_to_string(format!("/keys/{name}")).unwrap()
@@ -44,16 +41,20 @@ pub fn public_key(name: &str) -> PublicKey {
     PublicKey::from_openssh(&file(name)).unwrap()
 }
 
-/// A private key that no server knows, the same for the same number. It needs no file.
+/// A private key that no server knows. In one run it is the same for the same number.
 pub fn made_key(number: u8) -> PrivateKey {
-    PrivateKey::from(Ed25519Keypair::from_seed(&[number; 32]))
+    static SEED: LazyLock<[u8; 32]> = LazyLock::new(random);
+    let mut seed = *SEED;
+    seed[0] = number;
+    PrivateKey::from(Ed25519Keypair::from_seed(&seed))
 }
 
-/// The file of such a key.
+/// The file of such a key, the same for the same passphrase.
 pub fn made_file(number: u8, passphrase: Option<&str>) -> String {
     let mut key = made_key(number);
     if let Some(passphrase) = passphrase {
-        let kdf = Kdf::Bcrypt { salt: vec![7; 16], rounds: 1 };
+        static SALT: LazyLock<[u8; 16]> = LazyLock::new(random);
+        let kdf = Kdf::Bcrypt { salt: SALT.to_vec(), rounds: 1 };
         key = key.encrypt_with(Cipher::Aes256Ctr, kdf, 7, passphrase).unwrap();
     }
     key.to_openssh(LineEnding::LF).unwrap().to_string()
@@ -71,6 +72,11 @@ pub fn key() -> Login {
 
 pub fn password(text: &str) -> Login {
     Login::Password(text.into())
+}
+
+/// The login with the password of the user `ana`.
+pub fn right_password() -> Login {
+    password(&file("password"))
 }
 
 /// The server of `compose.test.yaml`, with its key approved.
