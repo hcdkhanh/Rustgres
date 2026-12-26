@@ -539,6 +539,19 @@ test("a message about a broken file stays until it is dismissed, and names the f
   await expect(message).toHaveCount(0);
 });
 
+test("the panel goes away when the login ends", async ({ workspace: page }) => {
+  await run(page, MANY);
+  await exportPanel(page);
+  expect((await page.request.post("/api/logout")).ok()).toBe(true);
+  await page.keyboard.press("Enter");
+  await expect(page.getByLabel("Password")).toBeFocused();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.keyboard.type("test");
+  await page.keyboard.press("Enter");
+  await expect(button(page, "Export…")).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+});
+
 test("Stop works at once while three tabs export", async ({ workspace: page }) => {
   for (let i = 0; i < 3; i++) {
     if (i) await page.keyboard.press("Alt+n");

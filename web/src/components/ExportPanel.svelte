@@ -57,6 +57,8 @@
   $effect(() => {
     dialog.showModal();
     dialog.querySelector<HTMLInputElement>("input:checked")!.focus();
+    // It also goes away when the login ends.
+    return () => closed.abort();
   });
 
   const about = $derived(FORMATS.find(({ value }) => value === format)!.about);
