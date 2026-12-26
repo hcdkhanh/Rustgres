@@ -197,7 +197,7 @@ fn what_was_run_or_saved_is_not_printed() {
     let query = json!({ "name": "a", "sql": "alter role me password 'sql-secret'" });
     let query: NewSavedQuery = serde_json::from_value(query).unwrap();
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path(), Some([7; 32])).unwrap();
+    let store = Store::open(dir.path(), None).unwrap();
     let saved = store.create_saved_query(&query).unwrap();
     let tab = EditorTab {
         id: "t".into(),
