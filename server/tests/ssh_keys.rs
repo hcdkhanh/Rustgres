@@ -1,6 +1,9 @@
 //! Reading private keys, as `ssh-keygen`, `openssl` and `puttygen` write them.
 
-use data_encoding::BASE64;
+mod common;
+
+use common::{random, ssh::file, word};
+use data_encoding::{BASE64, HEXUPPER};
 use russh::keys::{decode_secret_key, ssh_key::LineEnding};
 use rustgres::{
     pg::{
@@ -22,10 +25,6 @@ const OLD_ENCRYPTION: &str =
     "The private key is encrypted in an old way. Convert it with: ssh-keygen -p -f <file>";
 const TOO_COSTLY: &str = "Opening this private key would take too much time or memory. Encrypt it \
                           again with the usual settings.";
-
-fn file(name: &str) -> String {
-    fs::read_to_string(format!("/keys/{name}")).unwrap()
-}
 
 /// The names of all files with this ending that can be read.
 fn files(ending: &str) -> Vec<String> {
@@ -63,16 +62,17 @@ fn a_key_without_a_passphrase() {
 fn a_key_with_a_passphrase() {
     let names = files(".locked");
     assert_eq!(names.len(), 5 * 3 + 11, "{names:?}");
+    let (right, wrong) = (&file("passphrase"), &word());
     std::thread::scope(|scope| {
         for name in &names {
             scope.spawn(move || {
                 let text = file(name);
-                assert_eq!(try_read(&text, Some("right")), Ok(()), "{name}");
+                assert_eq!(try_read(&text, Some(right)), Ok(()), "{name}");
                 assert_eq!(try_read(&text, None), Err(NEEDS_PASSPHRASE), "{name}");
-                assert_eq!(try_read(&text, Some("wrong")), Err(WRONG_PASSPHRASE), "{name}");
+                assert_eq!(try_read(&text, Some(wrong)), Err(WRONG_PASSPHRASE), "{name}");
                 assert_eq!(try_read(&text, Some("")), Err(WRONG_PASSPHRASE), "{name}");
                 let pasted = text.replace('\n', "\r\n");
-                assert_eq!(try_read(&pasted, Some("right")), Ok(()), "{name}");
+                assert_eq!(try_read(&pasted, Some(right)), Ok(()), "{name}");
             });
         }
     });
@@ -102,20 +102,20 @@ fn pkcs8(way: &[u8], settings: &[Vec<u8>]) -> String {
     let settings: Vec<&[u8]> = settings.iter().map(Vec::as_slice).collect();
     let way = der(0x30, &[&der(6, &[way]), &der(0x30, &settings)]);
     let aes = der(6, &[&[0x60, 0x86, 0x48, 1, 0x65, 3, 4, 1, 0x2a]]);
-    let aes = der(0x30, &[&aes, &der(4, &[&[7; 16]])]);
+    let aes = der(0x30, &[&aes, &der(4, &[&random::<16>()])]);
     let both = der(6, &[&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 5, 0x0d]]);
     let both = der(0x30, &[&both, &der(0x30, &[&way, &aes])]);
-    pem("ENCRYPTED PRIVATE KEY", &der(0x30, &[&both, &der(4, &[&[9; 64]])]))
+    pem("ENCRYPTED PRIVATE KEY", &der(0x30, &[&both, &der(4, &[&random::<64>()])]))
 }
 
 fn scrypt(n: u64, r: u64, p: u64) -> String {
-    let settings = [der(4, &[&[5; 16]]), number(n), number(r), number(p)];
+    let settings = [der(4, &[&random::<16>()]), number(n), number(r), number(p)];
     pkcs8(&[0x2b, 6, 1, 4, 1, 0xda, 0x47, 4, 0x0b], &settings)
 }
 
 fn pbkdf2(rounds: u64) -> String {
     let sha256 = der(6, &[&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 2, 9]]);
-    let settings = [der(4, &[&[5; 16]]), number(rounds), der(0x30, &[&sha256, &[5, 0]])];
+    let settings = [der(4, &[&random::<16>()]), number(rounds), der(0x30, &[&sha256, &[5, 0]])];
     pkcs8(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 5, 0x0c], &settings)
 }
 
@@ -167,7 +167,7 @@ fn a_key_that_takes_too_much_is_refused() {
         assert_eq!(try_read(&usual, None), Err(NEEDS_PASSPHRASE), "{name}");
         assert_eq!(try_read(&too_much, None), Err(TOO_COSTLY), "{name}");
         // Only what was refused, so that a mistake in the reader costs nothing.
-        assert_eq!(try_read(&too_much, Some("right")), Err(TOO_COSTLY), "{name}");
+        assert_eq!(try_read(&too_much, Some(&word())), Err(TOO_COSTLY), "{name}");
     }
 }
 
@@ -183,7 +183,7 @@ fn a_file_with_two_beginnings_is_not_a_key() {
         assert_eq!(try_read(&other, None), Err(UNREADABLE), "{first}");
     }
     // The library takes the passphrase of the first for the second.
-    let iv = "0".repeat(32);
+    let iv = HEXUPPER.encode(&random::<16>());
     let both = format!("-----BEGIN RSA PRIVATE KEY-----\nDEK-Info: AES-128-CBC,{iv}\n{costly}");
     assert_eq!(try_read(&both, None), Err(UNREADABLE));
 }
@@ -218,7 +218,7 @@ fn many_wrong_passphrases() {
 fn an_old_encryption_names_the_way_out() {
     let names = ["ecdsa256-sec1.locked", "ecdsa384-sec1.locked", "ecdsa521-sec1.locked"];
     for name in names.into_iter().chain(["rsa-aes256.locked"]) {
-        for passphrase in [None, Some("right"), Some("wrong")] {
+        for passphrase in [None, Some(&*file("passphrase")), Some(&*word())] {
             assert_eq!(try_read(&file(name), passphrase), Err(OLD_ENCRYPTION), "{name}");
         }
     }
@@ -231,7 +231,7 @@ fn what_is_not_a_key_that_can_be_used() {
     let public = file("ed25519-openssh.plain.pub");
     let certificate = file("pg/ca.crt");
     for text in ["", "hello", half, &public, &certificate, &file("dsa.plain")] {
-        for passphrase in [None, Some("right")] {
+        for passphrase in [None, Some(&*word())] {
             assert_eq!(try_read(text, passphrase), Err(UNREADABLE), "{text}");
         }
     }
@@ -246,7 +246,7 @@ fn a_slow_key_keeps_nobody_waiting() {
         user: "ana".into(),
         login: Login::Key {
             key: file("ed25519-rounds.locked").into(),
-            passphrase: Some("right".into()),
+            passphrase: Some(file("passphrase").into()),
         },
         approved: None,
     };

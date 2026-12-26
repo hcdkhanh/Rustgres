@@ -174,11 +174,12 @@ mod tests {
         let mut seed = [0; 32];
         getrandom::fill(&mut seed).unwrap();
         let key = PrivateKey::from(Ed25519Keypair::from_seed(&seed));
+        let password = Secret::from(format!("{:x}", getrandom::u64().unwrap()));
         let server = SshServer {
             host: "nowhere.invalid".into(),
             port: 22,
             user: "ana".into(),
-            login: Login::Password("secret".into()),
+            login: Login::Password(password.clone()),
             approved: Some(key.public_key().clone()),
         };
         let mut config = server::Config::default();
@@ -216,7 +217,6 @@ mod tests {
         let serving = server::run_stream(Arc::new(config), far, handler);
         let (serving, handle) = tokio::join!(serving, server.greet(near, KEY_KINDS.to_vec()));
         let Ok((handle, cut)) = handle else { panic!("the server was not accepted") };
-        let password = Secret::from("secret");
         let tunnel =
             Tunnel::log_in(&server, handle, cut, Proof::Password(&password)).await.unwrap();
         (server, tunnel, serving.unwrap())

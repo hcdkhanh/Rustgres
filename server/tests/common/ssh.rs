@@ -29,9 +29,6 @@ use tokio::{
     sync::watch,
 };
 
-/// The password of the user `ana`.
-pub const PASSWORD: &str = "ssh-word";
-
 /// A file that the test server made when it started.
 pub fn file(name: &str) -> String {
     fs::read_to_string(format!("/keys/{name}")).unwrap()
@@ -48,6 +45,11 @@ pub fn key() -> Login {
 
 pub fn password(text: &str) -> Login {
     Login::Password(text.into())
+}
+
+/// The login with the password of the user `ana`.
+pub fn right_password() -> Login {
+    password(&file("password"))
 }
 
 /// The server of `compose.test.yaml`, with its key approved.

@@ -1,13 +1,19 @@
 # Makes keys with the programs that people use, and serves SSH on several ports.
 #   /keys/<kind>-<format>.plain    a private key of the user `ana`
-#   /keys/<kind>-<format>.locked   the same kind, encrypted with the passphrase `right`
+#   /keys/<kind>-<format>.locked   the same kind, encrypted with the passphrase
+#   /keys/passphrase               that passphrase
+#   /keys/password                 the password of the user `ana`
 #   /keys/host-<a|b>-<kind>.pub    the keys of the SSH servers
 #   /keys/pg/                      what the Postgres servers with TLS need
 set -e
 rm -rf /tmp/ready /keys/*
 mkdir -p /keys/pg
 cd /keys
-printf right > /tmp/passphrase
+# Nobody has to know them, so they are different after each start.
+passphrase=$(openssl rand -hex 16)
+password=$(openssl rand -hex 16)
+printf %s "$passphrase" > passphrase
+printf %s "$password" > password
 : > /tmp/none
 : > authorized
 
@@ -15,7 +21,7 @@ printf right > /tmp/passphrase
 both() {
   name=$1; shift
   "$@" "$name.plain" ""
-  "$@" "$name.locked" right
+  "$@" "$name.locked" "$passphrase"
 }
 openssh() { # the options of ssh-keygen, file, passphrase
   ssh-keygen -q -t "$1" -b "$2" -f "$3" -N "$4" -C test
@@ -39,30 +45,31 @@ for kind in ed25519 ecdsa256 ecdsa384 ecdsa521 rsa; do
     puttygen $kind-openssh.plain -O private --ppk-param version=$version \
       --new-passphrase /tmp/none -o $kind-ppk$version.plain
     puttygen $kind-openssh.plain -O private --ppk-param version=$version \
-      --new-passphrase /tmp/passphrase -o $kind-ppk$version.locked
+      --new-passphrase /keys/passphrase -o $kind-ppk$version.locked
   done
 done
 # ssh-keygen does not write these three.
 openssl genpkey -algorithm ed25519 -out ed25519-pkcs8.plain
 openssl pkcs8 -topk8 -in ed25519-pkcs8.plain -out ed25519-pkcs8.locked \
-  -passout file:/tmp/passphrase
+  -passout file:/keys/passphrase
 openssl rsa -in rsa-pkcs1.plain -traditional -aes256 -out rsa-aes256.locked \
-  -passout file:/tmp/passphrase
+  -passout file:/keys/passphrase
 # Text around the key, as from a file with a certificate.
 openssl req -x509 -key rsa-pkcs1.plain -days 3650 -subj /CN=ana -out /tmp/ana.crt
-openssl pkcs12 -export -inkey rsa-pkcs1.plain -in /tmp/ana.crt -passout file:/tmp/passphrase \
+openssl pkcs12 -export -inkey rsa-pkcs1.plain -in /tmp/ana.crt -passout file:/keys/passphrase \
   -out /tmp/ana.p12
-openssl pkcs12 -in /tmp/ana.p12 -passin file:/tmp/passphrase -nodes -out rsa-bag.plain
-openssl pkcs12 -in /tmp/ana.p12 -passin pass:right -passout pass:right -out rsa-bag.locked
+openssl pkcs12 -in /tmp/ana.p12 -passin file:/keys/passphrase -nodes -out rsa-bag.plain
+openssl pkcs12 -in /tmp/ana.p12 -passin file:/keys/passphrase \
+  -passout "pass:$passphrase" -out rsa-bag.locked
 # Encryption that takes more work or memory than usual.
-ssh-keygen -q -t ed25519 -a 200 -f ed25519-rounds.locked -N right -C test
+ssh-keygen -q -t ed25519 -a 200 -f ed25519-rounds.locked -N "$passphrase" -C test
 cat ed25519-rounds.locked.pub >> authorized
 openssl pkcs8 -topk8 -scrypt -in ed25519-pkcs8.plain -out ed25519-scrypt.locked \
-  -passout file:/tmp/passphrase
+  -passout file:/keys/passphrase
 openssl pkcs8 -topk8 -iter 1000000 -in ed25519-pkcs8.plain -out ed25519-iter.locked \
-  -passout file:/tmp/passphrase
+  -passout file:/keys/passphrase
 puttygen ed25519-openssh.plain -O private --ppk-param memory=65536,passes=4 \
-  --new-passphrase /tmp/passphrase -o ed25519-memory.locked
+  --new-passphrase /keys/passphrase -o ed25519-memory.locked
 openssl dsaparam -genkey -noout -out dsa.plain 2048
 {
   printf 'ssh-ed25519 '
@@ -85,7 +92,7 @@ chown 70:70 pg/server.key
 chmod 600 pg/server.key
 
 id ana 2> /dev/null || adduser -D ana
-echo 'ana:ssh-word' | chpasswd
+echo "ana:$password" | chpasswd
 cat > /etc/pam.d/sshd << 'PAM'
 auth required pam_unix.so
 account required pam_unix.so

@@ -2,7 +2,10 @@
 
 mod common;
 
-use common::ssh::{Odd, PASSWORD, Reaction, file, key, password, public_key, ssh};
+use common::{
+    ssh::{Odd, Reaction, file, key, password, public_key, right_password, ssh},
+    word,
+};
 use russh::{
     MethodKind::{KeyboardInteractive, Password, PublicKey},
     Preferred, kex,
@@ -23,10 +26,13 @@ use tokio::{io::AsyncWriteExt, net::TcpListener, sync::Semaphore, task::JoinSet,
 /// Why nobody could log in. What the user reads never has a secret in it.
 async fn fail(server: &SshServer) -> TunnelFail {
     let Err(fail) = Tunnel::open(server).await else { panic!("{} let us in", server.port) };
-    let mut secrets = vec![PASSWORD, "right", "wrong-word"];
-    if let Login::Key { key, .. } = &server.login {
-        secrets.extend(key.expose().lines().filter(|line| line.len() > 40));
-    }
+    let secrets: Vec<&str> = match &server.login {
+        Login::Password(password) => vec![password.expose()],
+        Login::Key { key, passphrase } => {
+            let lines = key.expose().lines().filter(|line| line.len() > 40);
+            lines.chain(passphrase.iter().map(|passphrase| passphrase.expose().as_str())).collect()
+        }
+    };
     for text in [format!("{fail:?}"), PgFail::from(fail.clone()).message, format!("{server:?}")] {
         for secret in &secrets {
             assert!(!text.contains(secret), "a secret is in: {text}");
@@ -54,7 +60,8 @@ async fn every_kind_of_key_logs_in() {
         if !is_key || old || name == "dsa.plain" {
             continue;
         }
-        let login = Login::Key { key: file(&name).into(), passphrase: Some("right".into()) };
+        let login =
+            Login::Key { key: file(&name).into(), passphrase: Some(file("passphrase").into()) };
         let places = places.clone();
         logins.spawn(async move {
             let _place = places.acquire().await;
@@ -71,7 +78,7 @@ async fn every_kind_of_key_logs_in() {
 #[tokio::test]
 async fn a_password_logs_in() {
     for port in [22, 23, 24] {
-        Tunnel::open(&ssh(port, password(PASSWORD))).await.unwrap();
+        Tunnel::open(&ssh(port, right_password())).await.unwrap();
     }
 }
 
@@ -79,10 +86,10 @@ async fn a_password_logs_in() {
 async fn a_refused_login_names_what_is_accepted() {
     let nobody = |port, login| SshServer { user: "bob".into(), ..ssh(port, login) };
     for (server, user, accepted) in [
-        (ssh(22, password("wrong-word")), "ana", "key, password"),
-        (ssh(23, password("wrong-word")), "ana", "password"),
-        (ssh(24, password("wrong-word")), "ana", "password"),
-        (ssh(25, password(PASSWORD)), "ana", "key"),
+        (ssh(22, password(&word())), "ana", "key, password"),
+        (ssh(23, password(&word())), "ana", "password"),
+        (ssh(24, password(&word())), "ana", "password"),
+        (ssh(25, right_password()), "ana", "key"),
         (ssh(23, key()), "ana", "password"),
         (nobody(22, key()), "bob", "key, password"),
     ] {
@@ -95,16 +102,17 @@ async fn a_refused_login_names_what_is_accepted() {
 /// Servers that count failed logins would count each of them.
 #[tokio::test]
 async fn a_password_is_sent_once() {
+    let word = word();
     for (methods, sent) in [
-        (vec![Password, KeyboardInteractive], "password wrong-word"),
-        (vec![KeyboardInteractive], "answers [\"wrong-word\"]"),
+        (vec![Password, KeyboardInteractive], format!("password {word}")),
+        (vec![KeyboardInteractive], format!("answers [\"{word}\"]")),
     ] {
         let questions = &[("Password: ", false)];
         let odd = Odd { methods, questions, login: Reaction::Refuse, ..Odd::default() };
         let odd = odd.start().await;
-        let text = message(&odd.server(password("wrong-word"))).await;
+        let text = message(&odd.server(password(&word))).await;
         assert!(text.starts_with("The SSH server refused the login of ana."), "{text}");
-        assert_eq!(odd.heard(), ["connected", "user ana", sent]);
+        assert_eq!(odd.heard(), ["connected", "user ana", &sent]);
     }
 }
 
@@ -112,7 +120,7 @@ async fn a_password_is_sent_once() {
 #[tokio::test]
 async fn a_password_stays_here_when_only_keys_are_accepted() {
     let odd = Odd { methods: vec![PublicKey], ..Odd::default() }.start().await;
-    message(&odd.server(password(PASSWORD))).await;
+    message(&odd.server(right_password())).await;
     assert_eq!(odd.heard(), ["connected", "user ana"]);
 }
 
@@ -128,11 +136,11 @@ async fn more_than_a_password_is_not_supported() {
     };
     for questions in [&[("Password: ", false), ("Code: ", false)][..], &[("Name: ", true)]] {
         let odd = ask(questions, Reaction::Accept).start().await;
-        assert_eq!(message(&odd.server(password(PASSWORD))).await, MORE);
+        assert_eq!(message(&odd.server(right_password())).await, MORE);
         assert_eq!(odd.heard(), ["connected", "user ana"], "nothing may be answered");
     }
     let odd = ask(&[("Password: ", false)], Reaction::WantMore).start().await;
-    assert_eq!(message(&odd.server(password(PASSWORD))).await, MORE);
+    assert_eq!(message(&odd.server(right_password())).await, MORE);
     let odd = Odd { methods: vec![PublicKey], login: Reaction::WantMore, ..Odd::default() };
     let odd = odd.start().await;
     assert_eq!(message(&odd.server(key())).await, MORE);
@@ -142,7 +150,7 @@ async fn more_than_a_password_is_not_supported() {
 #[tokio::test]
 async fn a_message_without_a_question_is_answered() {
     let odd = Odd { methods: vec![KeyboardInteractive], ..Odd::default() }.start().await;
-    Tunnel::open(&odd.server(password(PASSWORD))).await.unwrap();
+    Tunnel::open(&odd.server(right_password())).await.unwrap();
     assert_eq!(odd.heard(), ["connected", "user ana", "answers []"]);
 }
 
@@ -151,7 +159,7 @@ async fn an_unknown_key_ends_the_login_before_it_begins() {
     for (approved, how) in
         [(None, "is not approved"), (Some(public_key("host-b-ed25519.pub")), "has changed")]
     {
-        for login in [password(PASSWORD), key()] {
+        for login in [right_password(), key()] {
             let odd = Odd { methods: vec![Password, PublicKey], ..Odd::default() }.start().await;
             let server = SshServer { approved: approved.clone(), ..odd.server(login) };
             let TunnelFail::UnknownKey { key, message } = fail(&server).await else {
@@ -172,7 +180,7 @@ async fn a_key_of_another_kind_is_a_changed_key() {
     let odd = Odd { key: "ecdsa256-openssh.plain", methods: vec![Password], ..Odd::default() };
     let odd = odd.start().await;
     let approved = Some(public_key("host-a-ed25519.pub"));
-    let server = SshServer { approved, ..odd.server(password(PASSWORD)) };
+    let server = SshServer { approved, ..odd.server(right_password()) };
     let TunnelFail::UnknownKey { key, message } = fail(&server).await else {
         panic!("not an unknown key");
     };
@@ -211,8 +219,8 @@ async fn old_methods_are_refused() {
     let rsa = Login::Key { key: file("rsa-openssh.plain").into(), passphrase: None };
     // With a password, only the server's own signature can be the reason.
     for (preferred, own, method, with) in [
-        (exchange, "ed25519-openssh.plain", Password, password(PASSWORD)),
-        (own_key, "rsa-openssh.plain", Password, password(PASSWORD)),
+        (exchange, "ed25519-openssh.plain", Password, right_password()),
+        (own_key, "rsa-openssh.plain", Password, right_password()),
         (login, "ed25519-openssh.plain", PublicKey, rsa),
     ] {
         let odd = Odd { key: own, preferred, methods: vec![method], ..Odd::default() };
@@ -240,7 +248,7 @@ async fn a_key_is_read_before_anything_is_sent() {
     for (login, expected) in [
         (login("ed25519-openssh.locked", None), "The private key needs its passphrase."),
         (
-            login("ed25519-openssh.locked", Some("wrong-word")),
+            login("ed25519-openssh.locked", Some(&word())),
             "The passphrase does not open the private key.",
         ),
         (login("dsa.plain", None), "This is not a private key that Rustgres can read."),
@@ -317,7 +325,7 @@ async fn a_refusal_that_names_nothing_is_a_refusal() {
     let odd = Odd { methods: vec![Password], login: Reaction::RefuseAll, ..Odd::default() };
     let odd = odd.start().await;
     let refused = "The SSH server refused the login of ana.";
-    assert_eq!(message(&odd.server(password("wrong-word"))).await, refused);
+    assert_eq!(message(&odd.server(password(&word()))).await, refused);
     assert_eq!(message(&odd.server(key())).await, refused);
 }
 
@@ -326,13 +334,13 @@ async fn a_connection_that_ends_during_the_login() {
     let odd = Odd { methods: vec![Password], login: Reaction::HangUp, ..Odd::default() };
     let odd = odd.start().await;
     let lost = format!("The SSH connection to 127.0.0.1:{} was lost.", odd.port);
-    assert_eq!(message(&odd.server(password(PASSWORD))).await, lost);
+    assert_eq!(message(&odd.server(right_password())).await, lost);
 }
 
 #[tokio::test]
 async fn the_server_cannot_open_a_channel() {
     let odd = Odd { opens_channel: true, ..Odd::default() }.start().await;
-    let _tunnel = Tunnel::open(&odd.server(password(PASSWORD))).await.unwrap();
+    let _tunnel = Tunnel::open(&odd.server(right_password())).await.unwrap();
     for _ in 0..100 {
         if odd.heard().len() == 3 {
             break;

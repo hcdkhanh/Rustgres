@@ -10,9 +10,10 @@ use common::{
     importing::{NO_CONNECTION, begin, outcome, same},
     run,
     ssh::{
-        Line, Network, Odd, PASSWORD, Reaction, Running, file, key, password, public_key, ssh,
-        through,
+        Line, Network, Odd, Reaction, Running, file, key, password, public_key, right_password,
+        ssh, through,
     },
+    word,
 };
 use russh::MethodKind;
 use rustgres::{
@@ -60,7 +61,7 @@ async fn a_statement_runs_behind_the_ssh_server() {
         for port in [22, 23, 24] {
             hosts.extend(lookup_host(("ssh", port)).await.unwrap().map(|to| to.ip().to_string()));
         }
-        for (port, login) in [(22, key()), (23, password(PASSWORD)), (24, password(PASSWORD))] {
+        for (port, login) in [(22, key()), (23, right_password()), (24, right_password())] {
             let session = through(&db, ssh(port, login)).session().await;
             let output = run(&session, "select host(inet_client_addr())").await.ok();
             let from = output.rows()[0][0].as_str().unwrap().to_owned();
@@ -161,7 +162,7 @@ async fn what_the_database_or_the_way_to_it_refuses() {
             assert_eq!((fail.kind, fail.message), (FailKind::Connection, expected));
         }
 
-        let config = ConnConfig { password: Some("wrong-word".into()), ..tunnelled.clone() };
+        let config = ConnConfig { password: Some(word().into()), ..tunnelled.clone() };
         let fail = refused(&TestDb { config, ..db.clone() }).await;
         assert_eq!(fail.sqlstate.as_deref(), Some("28P01"), "{}", fail.message);
 
@@ -311,7 +312,7 @@ fn logins(odd: &Running) -> usize {
 #[tokio::test]
 async fn a_failed_login_is_shared_and_the_next_one_tries_again() {
     let odd = refusing().await;
-    let shared = Arc::new(SharedTunnel::new(odd.server(password("wrong-word"))));
+    let shared = Arc::new(SharedTunnel::new(odd.server(password(&word()))));
     for tries in 1..=2 {
         let mut waiting = JoinSet::new();
         for _ in 0..10 {
@@ -513,9 +514,10 @@ async fn a_tunnel_lost_during_an_import() {
 
 #[test]
 fn a_connection_does_not_print_the_secrets_of_its_tunnel() {
+    let (passphrase, password_there) = (word(), word());
     let login = rustgres::pg::tunnel::Login::Key {
         key: file("ed25519-openssh.locked").into(),
-        passphrase: Some("pass-secret".into()),
+        passphrase: Some(passphrase.as_str().into()),
     };
     let make = |login| Some(Arc::new(SharedTunnel::new(ssh(22, login))));
     let mut config = ConnConfig::from_url("postgres://ana:pg-secret@db/shop").unwrap();
@@ -524,14 +526,14 @@ fn a_connection_does_not_print_the_secrets_of_its_tunnel() {
     assert!(printed.contains("host-a") || printed.contains("ssh"), "{printed}");
     let body = file("ed25519-openssh.locked");
     let line = body.lines().nth(1).unwrap();
-    for secret in ["pg-secret", "pass-secret", line] {
+    for secret in ["pg-secret", &passphrase, line] {
         assert!(!printed.contains(secret), "{printed}");
     }
     // Other tabs may go on only when all of it is the same.
     let mut same = config.clone();
     same.ssh = make(login);
     assert_eq!(same, config);
-    same.ssh = make(password("ssh-secret"));
+    same.ssh = make(password(&password_there));
     assert_ne!(same, config);
-    assert!(!format!("{same:?}").contains("ssh-secret"));
+    assert!(!format!("{same:?}").contains(&password_there));
 }
