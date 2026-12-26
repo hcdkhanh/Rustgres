@@ -375,3 +375,20 @@ test("a menu that closes by itself gives the focus back", async ({ workspace: pa
     await expect(grid(page)).toBeFocused();
   }
 });
+
+test("the focus is not lost when nothing had it before a message was dismissed", async ({ workspace: page }) => {
+  const dismissed = async () => {
+    await page.route("**/api/settings/theme", (route) => route.abort());
+    await command(page, "Change theme");
+    await expect(alert(page)).toBeVisible();
+    await page.evaluate(() => (document.activeElement as HTMLElement).blur());
+    await button(page, "Dismiss").click();
+    await expect(alert(page)).toHaveCount(0);
+  };
+  await dismissed();
+  await expect(editor(page)).toBeFocused();
+  await run(page, MANY);
+  await expect(grid(page)).toBeVisible();
+  await dismissed();
+  await expect(grid(page)).toBeFocused();
+});
