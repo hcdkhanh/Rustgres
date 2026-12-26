@@ -454,9 +454,14 @@ test("what a file lacks since the rows were read again is seen before it is save
   await command(page, "Export CSV");
   const panel = page.getByRole("dialog", { name: "Export query1" });
   await expect(panel).not.toContainText("row limit");
-  await button(page, "Read again and export").click();
+  // A key that is held presses the button again and again, and must not press the next one.
+  const next = panel.getByRole("status");
+  await button(page, "Read again and export").focus();
+  while (!(await next.textContent())?.includes("were read again")) await page.keyboard.down("Enter");
+  for (let i = 0; i < 20; i++) await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
   await expect(panel).toContainText("The file has at most 1,000 rows, because of the row limit in Settings.");
-  await expect(panel.getByRole("status")).toHaveText("The rows were read again. Look at what is new above, then export them.");
+  await expect(next).toHaveText("The rows were read again. Look at what is new above, then export them.");
   expect(files).toEqual([]);
   const file = await saved(page, () => button(page, "Export").click());
   expect(file.text.split("\r\n")).toHaveLength(1002);
