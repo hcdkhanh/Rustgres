@@ -324,8 +324,9 @@ pub async fn split(Json(body): Json<Script>) -> Json<Value> {
     Json(sql::split(&body.script).into_iter().map(describe).collect())
 }
 
+/// The session that has a result of this tab open. Without one, the result is closed too.
 fn session(app: &AppState, tab: &str) -> Result<Arc<Session>> {
-    app.sessions.get(tab).ok_or_else(|| ApiError::not_found("The tab's session"))
+    Ok(app.sessions.get(tab).ok_or_else(expired)?)
 }
 
 #[derive(Deserialize)]
@@ -338,9 +339,16 @@ pub async fn rows(
     Path((id, result)): Path<(String, u64)>,
     Query(query): Query<Offset>,
 ) -> Result<Response> {
-    let session = session(&app, &id)?;
     let (sender, receiver) = mpsc::channel(QUEUE);
-    tokio::spawn(async move { session.rows(result, query.offset, sender).await });
+    let session = app.sessions.get(&id);
+    tokio::spawn(async move {
+        match session {
+            Some(session) => session.rows(result, query.offset, sender).await,
+            None => {
+                let _ = sender.send(Event::Failed { index: 0, error: expired(), ms: 0 }).await;
+            }
+        }
+    });
     Ok(stream(receiver, None))
 }
 
@@ -389,8 +397,7 @@ pub async fn prepare_export(
     Path((id, result_id)): Path<(String, u64)>,
     Json(body): Json<NewExport>,
 ) -> Result<Json<Value>> {
-    // A tab without a session has no open result either.
-    let session = app.sessions.get(&id).ok_or_else(expired)?;
+    let session = session(&app, &id)?;
     let NewExport { format, name, table, harmless_formulas } = body;
     let choices = Choices { format, table, harmless_formulas };
     let order = Order { result_id, name, choices };

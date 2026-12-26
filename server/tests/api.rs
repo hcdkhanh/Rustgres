@@ -128,7 +128,11 @@ async fn results_are_paged_counted_and_cancelled() {
 
         let r = app.get("/api/tabs/t/results/0/count").await;
         assert_eq!((r.status.as_u16(), &r.json()["error"]["pg"]["kind"]), (422, &json!("expired")));
-        assert_eq!(app.get("/api/tabs/none/results/0/count").await.status, 404);
+        // A tab without a session answers in the same way, because its result closed with it.
+        let r = app.get("/api/tabs/none/results/0/count").await;
+        assert_eq!((r.status.as_u16(), &r.json()["error"]["pg"]["kind"]), (422, &json!("expired")));
+        let r = app.get("/api/tabs/none/results/0/rows?offset=500").await.ok().lines();
+        assert_eq!(r.one("failed")["error"]["kind"], "expired");
 
         let (out, _) = tokio::join!(run(&app, "t", &id, "select pg_sleep(30)"), async {
             tokio::time::sleep(Duration::from_millis(300)).await;
