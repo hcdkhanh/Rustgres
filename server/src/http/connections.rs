@@ -412,13 +412,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_form_does_not_print_its_password() {
+    fn the_form_does_not_print_its_secrets() {
         let form = json!({ "name": "shop", "host": "db", "port": 5432, "database": "shop",
             "user": "ana", "password": "hidden", "sslMode": "disable", "caCert": null,
-            "readOnly": false, "color": null });
+            "readOnly": false, "color": null, "ssh": { "host": "bastion", "port": 22,
+            "user": "ana", "login": "key", "password": "hidden", "privateKey": "hidden",
+            "passphrase": "hidden" } });
         let form: Form = serde_json::from_value(form).unwrap();
         let printed = format!("{form:?} {form:#?}");
-        assert!(printed.contains("shop"), "{printed}");
+        assert!(printed.contains("shop") && printed.contains("bastion"), "{printed}");
         assert!(!printed.contains("hidden"), "{printed}");
     }
 }
