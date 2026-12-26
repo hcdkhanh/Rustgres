@@ -117,5 +117,5 @@ copy(grid, { as, rows, headers })
 
 ## Task 7: finish
 
-- [ ] `ARCHITECTURE.md`, `README.md` where it lists what copying does, row 1.2 of the roadmap. All checks, new tests ten times, breakages, the first page load, 10,000 rows copied in a measured time.
+- [x] `ARCHITECTURE.md`, `README.md` where it lists what copying does, row 1.2 of the roadmap. All checks, new tests ten times, breakages, the first page load, 10,000 rows copied in a measured time. On this computer, 10,000 rows of 10 columns take about half a second in each format.
 - [ ] By hand, because the automatic tests run only in Chromium: copying with and without long values in Firefox and Safari, and pasting into Excel, LibreOffice and Google Sheets.
