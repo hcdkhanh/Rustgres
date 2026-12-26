@@ -1,5 +1,6 @@
 import { api, ApiFail, errorText, request, wordless } from "./api";
 import { app, ask } from "./app.svelte";
+import { load } from "./load";
 import type { Result } from "./result.svelte";
 import type { Tab } from "./tab.svelte";
 
@@ -32,17 +33,36 @@ const nameOf = (tab: Tab) => tab.object?.name ?? tab.title;
 /** The name that the file gets, without what no file name can hold: `attachment` in `http/tabs.rs`. */
 const fileOf = (tab: Tab, format: Format) => `${nameOf(tab).replace(/[\p{Cc}"\\/:*?<>|%]/gu, "_")}.${EXTENSIONS[format]}`;
 
+let openings = 0;
+
+/**
+ * Opens the panel, once its code is here. Who has gone on with something else by then gets a message
+ * instead, because a key would act in the panel that was meant for what lies behind it.
+ */
+export async function openExportPanel(
+  of: { tab: Tab; result: Result; format?: Format },
+  wentOn = nextAct(),
+  otherwise = "The panel for the export was not opened, because you went on with something else while it was loading.",
+) {
+  const mine = ++openings;
+  await load(() => import("../components/ExportPanel.svelte"));
+  if (!wentOn.aborted) app.exportPanel = of;
+  // Or the user has just asked for it once more.
+  else if (mine === openings) tell(otherwise);
+}
+
 /** Exports the result on screen, without the panel unless there is something to decide. */
 export async function exportResult(tab: Tab, format: Format) {
   const result = tab.shown;
   if (!result || tab.running || tab.exporting) return;
-  const openPanel = () => (app.exportPanel = { tab, result, format });
+  const wentOn = nextAct();
+  const openPanel = (why: string) =>
+    openExportPanel({ tab, result, format }, wentOn, `${fileOf(tab, format)} was not exported. ${why}`);
   const missing = incomplete(result);
-  if (missing && result.expired) return void openPanel();
+  if (missing && result.expired) return openPanel(missing.text);
   if (missing && !(await ask({ title: "Export an incomplete result?", text: missing.text, confirm: "Export anyway" }))) return;
 
   const stop = new AbortController();
-  const wentOn = nextAct();
   tab.exporting = true;
   tab.stopExport = () => stop.abort();
   let save: () => Promise<void>;
@@ -51,9 +71,7 @@ export async function exportResult(tab: Tab, format: Format) {
   } catch (e) {
     if (stop.signal.aborted) return;
     if (!result.expired) throw e;
-    // The panel must not open over what the user does by now.
-    if (wentOn.aborted) return tell(`${fileOf(tab, format)} was not exported. ${errorText(e)}`);
-    return void openPanel();
+    return openPanel(errorText(e));
   } finally {
     tab.exporting = false;
     tab.stopExport = undefined;
@@ -161,10 +179,11 @@ export function incomplete(result: Result): { text: string; rows: number; again:
   return texts.length ? { text: texts.join(" "), rows, again: end !== "discarded" } : null;
 }
 
-/** Aborted as soon as the user presses a key or clicks. */
+/** Aborted as soon as the user presses a key or clicks. A key that is still held is not a new one. */
 function nextAct(): AbortSignal {
   const act = new AbortController();
-  for (const type of ["keydown", "pointerdown"]) addEventListener(type, () => act.abort(), { capture: true, signal: act.signal });
+  const went = (event: Event) => (event as KeyboardEvent).repeat || act.abort();
+  for (const type of ["keydown", "pointerdown"]) addEventListener(type, went, { capture: true, signal: act.signal });
   return act.signal;
 }
 

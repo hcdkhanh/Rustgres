@@ -1,11 +1,21 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { Cell, End } from "./api";
 import { app, ask } from "./app.svelte";
-import { exportResult, incomplete, prepare } from "./export";
+import { exportResult, incomplete, openExportPanel, prepare } from "./export";
 import { Result } from "./result.svelte";
 import type { Tab } from "./tab.svelte";
 
 vi.mock("./app.svelte", () => ({ app: { notice: null, fileNotice: null, exportPanel: null }, ask: vi.fn(async () => true) }));
+
+vi.mock("../components/ExportPanel.svelte", () => ({ default: {} }));
+/** Runs while the code of the panel is downloaded. */
+let whileLoading = () => {};
+vi.mock("./load", () => ({
+  load: async (part: () => Promise<unknown>) => {
+    whileLoading();
+    return part();
+  },
+}));
 
 const CLOSED = "This result is closed. Run the query again to load more rows.";
 const FILE = "/api/tabs/t/exports/e1/file";
@@ -40,6 +50,7 @@ beforeEach(() => {
   bodies = {};
   answers = { [PREPARE]: [say({ key: "e1" })], [END]: [say({ rows: 2, error: null })] };
   app.notice = app.fileNotice = app.exportPanel = null;
+  whileLoading = () => {};
   user = new EventTarget();
   vi.stubGlobal("addEventListener", user.addEventListener.bind(user));
   vi.stubGlobal("removeEventListener", user.removeEventListener.bind(user));
@@ -202,6 +213,40 @@ test.each(["keydown", "pointerdown"])("the panel does not open late over what th
   await exportResult(tab, "json");
   expect(app.exportPanel).toBeNull();
   expect(app.fileNotice).toBe(`query1.json was not exported. ${CLOSED}`);
+});
+
+/** What the user does. */
+const act = (type: string, repeat = false) => user.dispatchEvent(Object.assign(new Event(type), { repeat }));
+
+test("the panel does not open when the user went on while its code was downloaded", async () => {
+  const { tab, result } = open();
+  whileLoading = () => act("keydown");
+  result.expired = true;
+  await exportResult(tab, "json");
+  expect(app.exportPanel).toBeNull();
+  expect(app.fileNotice).toMatch(/^query1\.json was not exported\. This result is closed\./);
+  app.fileNotice = null;
+  await openExportPanel({ tab, result });
+  expect(app.exportPanel).toBeNull();
+  expect(app.fileNotice).toContain("The panel for the export was not opened");
+});
+
+test("a key that is still held, or a second click on the button, does not keep the panel away", async () => {
+  const { tab, result } = open();
+  whileLoading = () => act("keydown", true);
+  await openExportPanel({ tab, result });
+  expect(app.exportPanel).toEqual({ tab, result });
+  app.exportPanel = null;
+  let second: Promise<void> | undefined;
+  whileLoading = () => {
+    whileLoading = () => {};
+    act("pointerdown");
+    second = openExportPanel({ tab, result });
+  };
+  await openExportPanel({ tab, result });
+  await second;
+  expect(app.exportPanel).toEqual({ tab, result });
+  expect(app.fileNotice).toBeNull();
 });
 
 test("a result that is known to be closed opens the panel at once", async () => {

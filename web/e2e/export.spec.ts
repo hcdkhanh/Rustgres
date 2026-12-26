@@ -429,6 +429,45 @@ test("the rows of a table that were stopped are not on screen, and not offered a
   for (const offer of await offers.all()) await expect(offer).toHaveAttribute("aria-disabled", "true");
 });
 
+/** Holds back the code of the panel. */
+async function holdPanel(page: Page) {
+  let arrive = () => {};
+  const held = new Promise<void>((resolve) => (arrive = resolve));
+  let asked = () => {};
+  const waiting = new Promise<void>((resolve) => (asked = resolve));
+  await page.route(/ExportPanel.*\.js$/, async (route) => {
+    asked();
+    await held;
+    await route.continue();
+  });
+  return { arrive, waiting };
+}
+
+for (const [from, start, says] of [
+  ["an export that finds the result closed", "Export CSV", "query1.csv was not exported. This result is closed."],
+  ["its command", "Export…", "The panel for the export was not opened"],
+] as const) {
+  test(`a panel that arrives late from ${from} does not take the keys of who types`, async ({ workspace: page, backend }) => {
+    const files = watchFiles(page);
+    await run(page, MANY);
+    await expire(backend);
+    const { arrive, waiting } = await holdPanel(page);
+    await editor(page).press("Control+End");
+    await command(page, start);
+    await waiting;
+    await page.keyboard.type(" -- a");
+    arrive();
+    await expect(page.getByRole("alert")).toContainText(says);
+    await page.keyboard.type("b");
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await expect(editor(page)).toContainText(`${MANY} -- ab`);
+    expect(files).toEqual([]);
+    // It opens when it is asked for again.
+    await exportPanel(page);
+  });
+}
+
 test("a message about a broken file stays until it is dismissed, and names the file that was saved", async ({ workspace: page, backend }) => {
   await backend.sql('create view "c/d" as select 1 / (60000 - g) as n, repeat(\'x\', 100) from generate_series(1, 90000) g');
   await button(page, "Refresh all schemas").click();
