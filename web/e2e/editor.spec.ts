@@ -3,6 +3,7 @@ import { expect, login, test } from "./fixtures";
 import { textSaved } from "./helpers";
 
 const editor = (page: Page) => page.getByRole("textbox", { name: "SQL" });
+/** Says how long a run took once it has ended. What it did to the transaction is known a little earlier. */
 const status = (page: Page) => page.getByRole("status", { name: "Tab status" });
 
 async function write(page: Page, sql: string) {
@@ -95,12 +96,12 @@ test("Escape cancels a running query", async ({ workspace: page }) => {
 test("an open transaction can be committed or rolled back", async ({ workspace: page, backend }) => {
   await backend.sql("create table t(a int)");
   await runAll(page, "begin; insert into t values (1)");
-  await expect(status(page)).toContainText("Transaction open");
+  await expect(status(page)).toContainText(" ms · Transaction open");
   await page.getByRole("button", { name: "Commit" }).click();
-  await expect(status(page)).toContainText("Auto-commit");
+  await expect(status(page)).toContainText(" ms · Auto-commit");
   await runAll(page, "begin; insert into t values (2)");
   await page.getByRole("button", { name: "Roll back" }).click();
-  await expect(status(page)).toContainText("Auto-commit");
+  await expect(status(page)).toContainText(" ms · Auto-commit");
   expect(await backend.sql("select a from t")).toEqual([["1"]]);
   await runAll(page, "begin; select nope");
   await expect(status(page)).toContainText("Transaction failed");
@@ -109,7 +110,7 @@ test("an open transaction can be committed or rolled back", async ({ workspace: 
 
 test("closing a tab with an open transaction asks first", async ({ workspace: page }) => {
   await runAll(page, "begin");
-  await expect(status(page)).toContainText("Transaction open");
+  await expect(status(page)).toContainText(" ms · Transaction open");
   await page.getByRole("button", { name: "Close query1" }).click();
   await expect(page.getByRole("dialog")).toContainText("roll back");
   await page.getByRole("button", { name: "Cancel" }).click();
@@ -163,7 +164,7 @@ test("two windows never overwrite each other", async ({ workspace: page, context
 
 test("a lost connection keeps the text and can be reopened", async ({ workspace: page, backend }) => {
   await runAll(page, "begin; select 'kept'");
-  await expect(status(page)).toContainText("Transaction open");
+  await expect(status(page)).toContainText(" ms · Transaction open");
   await backend.sql(
     "select pg_terminate_backend(pid) from pg_stat_activity where pid <> pg_backend_pid() and datname = current_database()",
   );
