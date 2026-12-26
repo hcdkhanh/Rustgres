@@ -87,13 +87,19 @@ The panel takes the selection once, when it opens. After "Read again and export"
 
 - One row too many or too few: the first and the last selected row, with and without new rows above (1, 2).
 - Only the selected columns count in the notes, the refusals and the script (3, 4).
-- A query whose values change each time they are read, such as `random()`. A cursor that goes back may compute them again, so the file could differ from the screen. This would be so today for pages and whole exports. Task 1 finds out, and the result goes into this plan before task 2 begins.
+- A query whose values change each time they are read, such as `random()` (1). The server is guarded already: `Session::declare` looks for volatile functions in the plan of each query, and has Postgres keep the rows when it finds one. So a part is what the page showed, and a test holds that.
+
+## A limit that stays
+
+Only a volatile function that the plan names is found. `EXPLAIN` writes an operator as an operator, not as the function behind it, and a function that is declared stable but calls a volatile one looks stable. The rows of such a query are not kept. When the cursor goes back, Postgres works them out again, and a file can then differ from the screen without a word. This is so for pages and whole exports too, and this step does not change it.
+
+A plan that cannot be read does not lead there. When `EXPLAIN` fails, no cursor is opened: the query fails with that error, or, when Postgres says that it does not support this, runs without a cursor. Then the browser holds the rows, and an export writes those.
 
 ## Tasks
 
 Tests come first in each task, and each ends with a commit.
 
-- [ ] **1. The server** (`pg/exports.rs`, `pg/session.rs`, `http/tabs.rs`; `tests/export.rs`, `tests/export_back.rs`). On 15 and 19: the first, the last and middle rows; more rows than one `FETCH` takes; a part that begins before the place where the cursor stands; columns in another order; repeated names; each refusal above; fewer rows than asked for; Stop during the way to a row far down; inside a transaction of the user; the open result can still be paged afterwards. A part of each format is the same as those rows and columns of the whole file. `random()` as described above.
+- [ ] **1. The server** (`pg/exports.rs`, `pg/session.rs`, `http/tabs.rs`; `tests/export.rs`, `tests/export_back.rs`). On 15 and 19: the first, the last and middle rows; more rows than one `FETCH` takes; a part that begins before the place where the cursor stands; columns in another order; repeated names; each refusal above; fewer rows than asked for; Stop during the way to a row far down; inside a transaction of the user; the open result can still be paged afterwards. A part of each format is the same as those rows and columns of the whole file. An exported part of `select random()` with rows far apart equals what the page showed.
 - [ ] **2. What is selected** (`selection.svelte.ts`, `copy.ts`, `state.svelte.ts`, `table.svelte.ts`). First move the code out of `copy.ts`, with the tests of copying unchanged. Then `changesIn`: changes inside and outside the selection, in a column that is not selected, a deletion, and a row that is not here any more.
 - [ ] **3. The request** (`lib/export.ts`, `export-notes.ts` and their tests). The part, the name of the file, and a closed result: everything here, a row missing in the middle, a long value inside and outside the selection. When the server says only then that the result is closed, the same rules hold.
 - [ ] **4. The panel** (`ExportPanel.svelte`, `menu.ts`, `commands.ts`; `e2e/export.spec.ts`). Radio buttons "All rows" and "Selection". With the keyboard only: select, open the menu, export, and the focus is in the grid again. A selection over 20,000 rows of which the middle is not loaded; new and changed rows; only a new row; a result that has expired; a script of two columns that is run again.
