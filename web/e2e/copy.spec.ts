@@ -172,6 +172,83 @@ for (const how of ["Stop", "Escape"]) {
   });
 }
 
+for (const what of ["values", "rows"] as const) {
+  test(`Escape ends a copy at once, before it is shown that it waits for ${what}`, async ({ workspace: page, backend }) => {
+    if (what === "rows") await selectMany(page, backend);
+    else {
+      await openNotes(page, backend);
+      await selectAll(page, 5);
+    }
+    let cancelled = 0;
+    page.on("request", (request) => void (request.url().endsWith("/cancel") && cancelled++));
+    const { asked, go } = await hold(page, what === "rows" ? /\/rows\?/ : "**/cells");
+    await page.keyboard.press("Control+c");
+    await asked;
+    await page.keyboard.press("Escape");
+    // Rows that are on their way still arrive. Stopping Postgres would close the result.
+    if (what === "rows") go();
+    await expect(alert(page)).toHaveText("Nothing was copied, because it was stopped.");
+    await expect(grid(page)).toBeFocused();
+    go();
+    await page.unrouteAll({ behavior: "wait" });
+    expect(await copied(page)).toBe("before");
+    expect(cancelled).toBe(0);
+    await page.keyboard.press("Control+c");
+    await expect.poll(async () => (await copied(page)).split("\n").length).toBe(what === "rows" ? 2000 : 5);
+  });
+
+  test(`closing the tab ends a copy that waits for ${what}, and says so`, async ({ workspace: page, backend }) => {
+    if (what === "rows") await selectMany(page, backend);
+    else {
+      await openNotes(page, backend);
+      await selectAll(page, 5);
+    }
+    const { asked, go } = await hold(page, what === "rows" ? /\/rows\?/ : "**/cells");
+    await page.keyboard.press("Control+c");
+    await asked;
+    const closed = page.waitForResponse((response) => response.request().method() === "DELETE");
+    await page.keyboard.press("Alt+w");
+    await closed;
+    go();
+    await expect(alert(page)).toHaveText("Nothing was copied, because the tab was closed.");
+    await page.unrouteAll({ behavior: "wait" });
+    await page.waitForTimeout(300);
+    await expect(alert(page)).toHaveText("Nothing was copied, because the tab was closed.");
+    expect(await copied(page)).toBe("before");
+  });
+}
+
+test("Escape in the grid still does nothing when no copy waits", async ({ workspace: page, backend }) => {
+  await selectMany(page, backend);
+  await goToEnd(page, 2000);
+  let cancelled = 0;
+  page.on("request", (request) => void (request.url().endsWith("/cancel") && cancelled++));
+  // The rows in the middle are asked for by scrolling.
+  const { asked, go } = await hold(page, /\/rows\?/);
+  await grid(page).evaluate((box) => (box.scrollTop = box.scrollHeight / 2));
+  await asked;
+  await page.keyboard.press("Escape");
+  go();
+  await expect(cell(page, "name 1000")).toBeVisible();
+  await expect(alert(page)).toHaveCount(0);
+  expect(cancelled).toBe(0);
+});
+
+test("rows that arrive for a closed tab say nothing", async ({ workspace: page, backend }) => {
+  await selectMany(page, backend);
+  await goToEnd(page, 2000);
+  const { asked, go } = await hold(page, /\/rows\?/);
+  await grid(page).evaluate((box) => (box.scrollTop = box.scrollHeight / 2));
+  await asked;
+  const closed = page.waitForResponse((response) => response.request().method() === "DELETE");
+  await page.keyboard.press("Alt+w");
+  await closed;
+  go();
+  await page.unrouteAll({ behavior: "wait" });
+  await page.waitForTimeout(300);
+  await expect(alert(page)).toHaveCount(0);
+});
+
 test("a copy ends with the result that it waits for", async ({ workspace: page }) => {
   const query = `select g as n, repeat('x', ${LONG}) as body from generate_series(1, 2) g`;
   await run(page, query);

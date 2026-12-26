@@ -141,6 +141,7 @@ class Tabs {
     if (tab.sql.trim()) this.closed.push(tab);
     this.ensure();
     void tab.importing?.leave();
+    tab.leave();
     await tab.stopSaving();
     await api("DELETE", `/tabs/${tab.id}`);
   }

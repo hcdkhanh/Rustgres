@@ -25,25 +25,31 @@ interface How {
 export async function copy(grid: GridState, how: How = {}) {
   const stop = new AbortController();
   const text = collect(grid, how, stop.signal).catch((e) => {
-    throw stop.signal.aborted ? new Error("Nothing was copied, because it was stopped.") : e;
+    throw stop.signal.aborted ? new Error(`Nothing was copied, because ${stop.signal.reason}.`) : e;
   });
-  await copyLater(grid.of.tab.waitFor(text, () => stop.abort()));
+  await copyLater(grid.of.tab.waitFor(text, (why) => stop.abort(why)));
 }
 
-async function collect({ of, cells, selection }: GridState, { as, rows: whole, headers }: How, signal: AbortSignal): Promise<string> {
+/** The cells that a copy is about. */
+function selected({ of, selection }: GridState, { rows }: How) {
+  const { range } = selection;
+  return rows ? { ...range, left: 0, right: of.result.columns.length - 1 } : range;
+}
+
+async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<string> {
+  const { of, cells } = grid;
+  const { as, headers } = how;
   const { result, table } = of;
   if (!cells.total) {
     if (result.end === undefined) throw new Error("Nothing was copied, because no rows are here yet.");
     if (!as || as === "insert") throw new Error("There are no rows to copy.");
     return encode(as, result.columns, [], signal);
   }
-  const { top, bottom } = selection.range;
-  const [left, right] = whole ? [0, result.columns.length - 1] : [selection.range.left, selection.range.right];
+  const { top, bottom, left, right } = selected(grid, how);
   if (bottom - top >= MOST_ROWS) throw new Error("Copy up to 10,000 rows at a time, or export the result.");
   // These changes are in the copy, whatever is staged or shown while it waits.
   const changes = table?.changes;
-  await cells.load(top, bottom, "Nothing was copied");
-  signal.throwIfAborted();
+  await cells.load(top, bottom, "Nothing was copied", signal);
   // More rows can be added while long values are read.
   const { lead } = cells;
   // Postgres takes no value for these from an `INSERT`, or only when it insists.

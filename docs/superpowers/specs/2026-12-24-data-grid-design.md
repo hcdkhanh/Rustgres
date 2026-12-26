@@ -31,7 +31,8 @@ JSON, written by the code that writes exported files. A table tab also offers
 - Long values are read in full first. If they cannot be read any more, nothing is
   copied. What the user changes meanwhile does not get into the copy.
 - A copy that still waits gives way to a newer one. It ends with a message when the
-  user leaves the window, because another program may have copied something.
+  user leaves the window, because another program may have copied something, and
+  when the tab is closed. `Esc` ends it at any time.
 - In an `INSERT`, a cell of a new row that is still open is `DEFAULT`. When another
   session could read a value as something else, nothing is copied and the message
   says why. That includes a date that the user has typed in any other way than

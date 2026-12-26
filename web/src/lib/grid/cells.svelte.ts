@@ -67,10 +67,10 @@ export class Cells {
   }
 
   /** Loads some rows. When one of them cannot be had, fails and says what that means. */
-  async load(top: number, bottom: number, otherwise: string) {
+  async load(top: number, bottom: number, otherwise: string, signal?: AbortSignal) {
     const before = this.lead;
     const { result } = this.of;
-    if (result.canPage && bottom >= before) await result.pages.fetch(Math.max(0, top - before), bottom - before);
+    if (result.canPage && bottom >= before) await result.pages.fetch(Math.max(0, top - before), bottom - before, signal);
     // Meanwhile the rows may have moved, or been loaded again.
     if (this.lead !== before || this.of.tab.shown !== this.of.result) {
       throw new Error(`${otherwise}, because the rows changed meanwhile.`);

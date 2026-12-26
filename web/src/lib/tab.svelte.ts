@@ -71,7 +71,7 @@ export class Tab {
   loading = $state(false);
   private waiting = 0;
   /** Each ends something that waits only in the browser. */
-  private readonly stops = new Set<() => void>();
+  private readonly stops = new Set<(why: string) => void>();
   results = $state<Result[]>([]);
   shown = $state<Result>();
   pane = $state<Pane>("result");
@@ -153,7 +153,8 @@ export class Tab {
 
   /** Whether something goes on here that the user can stop. */
   get canStop() {
-    return this.running || this.exporting || this.loading || !!this.importing?.busy;
+    // What ends in the browser harms nothing, so it can be stopped before it is shown.
+    return this.running || this.exporting || this.loading || this.stops.size > 0 || !!this.importing?.busy;
   }
 
   /** Whether the server does not have the tab as it is here. */
@@ -393,17 +394,30 @@ export class Tab {
 
   async cancel() {
     if (this.importing?.busy) return this.importing.cancel();
-    for (const stop of this.stops) stop();
+    // Stopping rows on their way closes their result, so that is only for what the user can see.
+    const onServer = this.running || this.loading;
+    this.stopWaiting("it was stopped");
     if (this.exporting) await api("POST", `/tabs/${this.id}/cancel`);
     // A request that arrives before the statement starts has no effect, so repeat it.
-    while (this.running || this.waiting) {
+    while (onServer && (this.running || this.waiting)) {
       await api("POST", `/tabs/${this.id}/cancel`);
       for (let i = 0; i < 20 && (this.running || this.waiting); i++) await new Promise((resolve) => setTimeout(resolve, 10));
     }
   }
 
+  /** Ends the work that can be stopped in the browser, and tells it why. */
+  private stopWaiting(why: string) {
+    for (const stop of this.stops) stop(why);
+  }
+
+  /** Ends what waits for this tab, which is closed. What still arrives for its results does not matter. */
+  leave() {
+    this.stopWaiting("the tab was closed");
+    for (const result of this.results) result.pages.clear();
+  }
+
   /** Counts `work` as loading, which can be cancelled: by `stop`, or else by stopping the server. */
-  async waitFor<T>(work: Promise<T>, stop?: () => void): Promise<T> {
+  async waitFor<T>(work: Promise<T>, stop?: (why: string) => void): Promise<T> {
     if (stop) this.stops.add(stop);
     else this.waiting++;
     const timer = setTimeout(() => (this.loading = true), SHOW_LOADING);

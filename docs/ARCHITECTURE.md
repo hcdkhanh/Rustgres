@@ -115,10 +115,13 @@ the server read long values in full (`Session::cells`), and writes tab-separated
 text itself. CSV, JSON and `INSERT` come from the code that writes files. For an
 `INSERT` the server gets the columns as they came with the rows, because they tell
 what another session could misread. It has not seen staged values, so
-`grid/dates.ts` checks the dates among them. A copy has everything or fails. `grid/clipboard.ts` asks for the clipboard at once, before the
-text is there, because browsers forget a key press after a few seconds. The newest
-copy wins, even when an older one ends later. A copy that waits is shown as
-loading, and Stop ends it in the browser, so that the result stays open.
+`grid/dates.ts` checks the dates among them. A copy has everything or fails.
+`grid/clipboard.ts` asks for the clipboard at once, before the text is there,
+because browsers forget a key press after a few seconds. The newest copy wins,
+even when an older one ends later. A copy that waits is soon shown as loading. Stop
+ends it in the browser, so that the result stays open, and `Esc` does so even
+before it is shown. Rows on their way are different: stopping them closes their
+result, so nothing does that before the page shows that it loads.
 
 **Importing a file.** `lib/import/` reads the file piece by piece, matches its
 columns with those of the table or drafts a new one, and sends the parts one after
