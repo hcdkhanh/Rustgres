@@ -33,7 +33,8 @@ impl fmt::Display for StoreError {
         match self {
             StoreError::WrongKey => f.write_str(
                 "The saved secrets cannot be decrypted, because the encryption key has changed. \
-                 Restore the original key, or enter them again.",
+                 Restore the original key, or enter them again. What you enter now is lost if you \
+                 restore the key later.",
             ),
             StoreError::Other(message) => f.write_str(message),
         }
@@ -77,9 +78,17 @@ pub struct Store {
 impl Store {
     pub fn open(dir: &Path, key: Option<[u8; 32]>) -> Result<Store> {
         check_writable(dir)?;
-        let key = match key {
-            Some(key) => key,
-            None => crypto::load_or_create_key(&dir.join("key"))?,
+        let file = dir.join("key");
+        let (key, problem) = match key {
+            Some(key) => (key, "RUSTGRES_KEY is not the key they were saved with".to_owned()),
+            None if file.exists() => {
+                let problem = format!("{} is not the key they were saved with", file.display());
+                (crypto::load_key(&file)?, problem)
+            }
+            None => {
+                let problem = format!("the key file {} is missing", file.display());
+                (crypto::create_key(&file)?, problem)
+            }
         };
         let path = dir.join("rustgres.db");
         keep_private(&path)?;
@@ -95,7 +104,17 @@ impl Store {
         // into one.
         db.pragma_update(None, "temp_store_directory", dir.to_string_lossy())?;
         upgrade::run(&mut db)?;
-        Ok(Store { db: Mutex::new(db), cipher: Cipher::new(key) })
+        let store = Store { db: Mutex::new(db), cipher: Cipher::new(key) };
+        // Everything else can still be used, so this does not stop the start.
+        if store.has_unreadable_secrets()? {
+            eprintln!(
+                "Some saved passwords or keys cannot be read, because {problem}. To get them back, \
+                 stop Rustgres, put the old key file back or set RUSTGRES_KEY as before, and start it \
+                 again. Do that before you save new ones: they are encrypted with the new key, and \
+                 cannot be read with the old one. If the old key is lost, enter them again."
+            );
+        }
+        Ok(store)
     }
 
     pub(crate) fn cipher(&self) -> Cipher {

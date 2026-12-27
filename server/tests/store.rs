@@ -172,7 +172,8 @@ fn wrong_key_gives_clear_error() {
     let error = password(&store, "a").unwrap_err();
     assert!(matches!(error, StoreError::WrongKey));
     let message = "The saved secrets cannot be decrypted, because the encryption key has changed. \
-                   Restore the original key, or enter them again.";
+                   Restore the original key, or enter them again. What you enter now is lost if \
+                   you restore the key later.";
     assert_eq!(error.to_string(), message);
     assert_eq!(store.list_connections().unwrap().len(), 1);
 }

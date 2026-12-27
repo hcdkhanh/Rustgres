@@ -265,8 +265,9 @@ it: `sudo chown 10001:10001 <folder>`.
   otherwise, where an export that fails midway looks like a whole file.
 - **The generated key is stored beside what it protects.** Saved database
   passwords are encrypted, but anyone who copies the whole volume can decrypt
-  them, unless you supply `RUSTGRES_KEY` from somewhere else. If you lose the
-  key, you have to enter the passwords again.
+  them, unless you supply `RUSTGRES_KEY` from somewhere else. If the key is
+  missing, Rustgres starts with a new one and says so in its log. Put the old one
+  back before you save new passwords, or enter all of them again if it is lost.
 - **History is not encrypted.** The last 1,000 statements of each connection are
   stored, and pinned ones are kept for longer. Rustgres replaces the password in
   `PASSWORD '…'` and in connection strings with stars first, and does not run

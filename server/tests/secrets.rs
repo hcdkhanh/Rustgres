@@ -8,7 +8,10 @@ use common::{
 };
 use rustgres::{
     pg::connect::ConnConfig,
-    store::{EditorTab, HistoryStatus, NewHistory, NewSavedQuery, Store},
+    store::{
+        EditorTab, HistoryStatus, NewHistory, NewSavedQuery, SavedConnection, Secrets, SslMode,
+        Store,
+    },
 };
 use serde_json::{Value, json};
 use std::{
@@ -189,6 +192,77 @@ async fn a_file_that_cannot_be_cleaned_is_cleaned_at_a_later_start() {
     let printed = Running::start(data.path(), "").await.end();
     assert!(!printed.contains("Cannot clean"), "{printed}");
     assert!(!contains(data.path(), &secret));
+}
+
+/// It starts all the same, because everything else can still be used.
+#[tokio::test]
+async fn a_lost_key_is_told_at_every_start_until_nothing_needs_it() {
+    let data = tempfile::tempdir().unwrap();
+    let (key, kept) = (data.path().join("key"), data.path().join("kept"));
+    let start = async |own_key: bool| {
+        let port = free_port().await;
+        let mut command = program(data.path(), port, "");
+        if !own_key {
+            command.env_remove("RUSTGRES_KEY");
+        }
+        Running::started(&mut command, port).await.end()
+    };
+    let save = |password: &str| {
+        let secrets = Secrets { password: Some(password.into()), ..Secrets::default() };
+        Store::open(data.path(), None).unwrap().save_connection(&shop(), &secrets).unwrap();
+    };
+    let read = || {
+        let stored = Store::open(data.path(), None).unwrap().connection("a").unwrap().unwrap();
+        stored.password().ok().flatten().map(|password| password.expose().clone())
+    };
+    let missing = format!("because the key file {} is missing.", key.display());
+    let other = format!("because {} is not the key they were saved with.", key.display());
+    let given = "because RUSTGRES_KEY is not the key they were saved with.";
+
+    // Without anything to read, a new key is nothing to talk about.
+    assert!(!start(false).await.contains("cannot be read"));
+    let password = common::word();
+    save(&password);
+    assert!(!start(false).await.contains("cannot be read"));
+
+    std::fs::rename(&key, &kept).unwrap();
+    let printed = start(false).await;
+    assert!(printed.contains(&missing) && printed.contains("put the old key file back"));
+    assert!(printed.contains("Rustgres is ready on port"));
+    assert_absent(&printed, &[&password]);
+    assert!(start(false).await.contains(&other));
+    assert!(start(true).await.contains(given));
+
+    // The way back.
+    std::fs::rename(&kept, &key).unwrap();
+    assert!(!start(false).await.contains("cannot be read"));
+    assert!(read() == Some(password));
+
+    // The other way.
+    std::fs::remove_file(&key).unwrap();
+    assert!(start(false).await.contains(&missing));
+    let password = common::word();
+    save(&password);
+    assert!(!start(false).await.contains("cannot be read"));
+    assert!(read() == Some(password));
+}
+
+fn shop() -> SavedConnection {
+    SavedConnection {
+        id: "a".into(),
+        name: "shop".into(),
+        host: "db".into(),
+        port: 5432,
+        database: "shop".into(),
+        user: "ana".into(),
+        ssl_mode: SslMode::Disable,
+        ca_cert: None,
+        read_only: false,
+        color: None,
+        default_schema: None,
+        has_password: false,
+        ssh: None,
+    }
 }
 
 #[test]
