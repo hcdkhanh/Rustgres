@@ -22,6 +22,8 @@ const LOOK_AGAIN: Duration = Duration::from_millis(100);
 const RELEASE_LIMIT: Duration = Duration::from_secs(5);
 const CHANGED: &str =
     "The connection's settings were changed, so this tab's connection was closed.";
+const CLOSED: &str = "This tab's connection was closed, so nothing was run.";
+const DELETED: &str = "The connection was deleted, so nothing was run.";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -246,7 +248,7 @@ impl Registry {
             tabs.entries.remove(tab)
         };
         if let Some(entry) = entry {
-            end(entry.session).await;
+            entry.session.end(CLOSED).await;
         }
     }
 
@@ -257,7 +259,8 @@ impl Registry {
         lock(&self.entries).entries.retain(|_, entry| {
             let keep = entry.connection != connection;
             if !keep {
-                ending.spawn(end(entry.session.clone()));
+                let session = entry.session.clone();
+                ending.spawn(async move { session.end(DELETED).await });
             }
             keep
         });
@@ -300,12 +303,6 @@ impl Registry {
         };
         let _ = timeout(RELEASE_LIMIT, closed).await;
     }
-}
-
-async fn end(session: Arc<Session>) {
-    let _ = session.cancel().await;
-    // Commits what a query may have changed in ways that were not foreseen.
-    session.close_idle_cursor(Duration::ZERO).await;
 }
 
 /// Closes a result that has not been used for `limit`, by itself, because the server may not answer.

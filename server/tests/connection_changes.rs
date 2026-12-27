@@ -282,6 +282,44 @@ async fn deleting_a_connection_closes_every_session_of_it() {
     .await;
 }
 
+/// It has its session, but waits for a result of a tab whose server is silent.
+#[tokio::test]
+async fn a_statement_that_waits_is_not_run_after_its_tab_or_connection_has_ended() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int)").await.unwrap();
+        let (tab, disconnect) = ("/api/tabs/t", "/api/tabs/t/disconnect");
+        for how in ["close the tab", "disconnect", "delete the connection"] {
+            let way = Way::to(&db).await;
+            let mut settings = form(&db);
+            (settings["host"], settings["port"]) = (json!(way.config.host), json!(way.config.port));
+            let app = App::new().login().await;
+            let saved = app.post("/api/connections", settings).await.ok().json();
+            let id = saved["id"].as_str().unwrap();
+            open(&app, id, "silent").await;
+            way.hold();
+            run(&app, id, "t", "select 1").await.ok();
+
+            let end = async {
+                sleep(Duration::from_millis(500)).await;
+                match how {
+                    "close the tab" => app.delete(tab).await.ok(),
+                    "disconnect" => app.post(disconnect, json!({})).await.ok(),
+                    _ => app.delete(&format!("/api/connections/{id}")).await.ok(),
+                }
+            };
+            let (out, _) = tokio::join!(run(&app, id, "t", "drop table t"), end);
+            let why = match how {
+                "delete the connection" => "The connection was deleted, so nothing was run.",
+                _ => "This tab's connection was closed, so nothing was run.",
+            };
+            assert_eq!(out.one("failed")["error"]["message"], why, "{how}");
+            client.query("select from t", &[]).await.unwrap();
+        }
+    })
+    .await;
+}
+
 /// The deletion cannot see them yet.
 #[tokio::test]
 async fn what_was_opening_when_the_connection_was_deleted_is_refused() {

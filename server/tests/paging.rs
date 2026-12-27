@@ -2,12 +2,17 @@ mod common;
 
 use common::{Output, TestDb, both, collect, run, way::Way};
 use rustgres::pg::{
+    edit::ApplyFail,
     event::{FailKind, Tx},
+    export::{Choices, Format},
+    exports::Order,
+    refine::Refinement,
     registry::{Limits, Registry},
     session::{Options, Session},
 };
 use serde_json::json;
 use std::{
+    future::pending,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -310,6 +315,66 @@ async fn closing_a_tab_stops_its_query() {
         assert!(r.get("tab").is_none());
         task.await.unwrap();
         eventually(|| async { backends(&db).await.is_empty() }).await;
+    })
+    .await;
+}
+
+/// Each of these has the session already, and only waits for its turn.
+#[tokio::test]
+async fn nothing_begins_on_a_session_that_has_ended() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int); insert into t values (1)").await.unwrap();
+        for closed in [true, false] {
+            let r = registry(60_000, 60_000);
+            let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
+            let id = result_id(&run(&s, MILLION).await.ok());
+            let order = || {
+                let choices =
+                    Choices { format: Format::Csv, table: None, harmless_formulas: false };
+                Order { result_id: id, name: "t".into(), choices }
+            };
+            let key = s.prepare_export(order()).await.unwrap();
+            let download = s.begin_export(&key).unwrap();
+            let why = if closed {
+                r.close("tab").await;
+                "This tab's connection was closed, so nothing was run."
+            } else {
+                r.close_all("shop").await;
+                "The connection was deleted, so nothing was run."
+            };
+
+            let delete = "delete from t";
+            let events = [
+                run(&s, delete).await,
+                collect(|out| s.browse(MILLION.into(), 0, Vec::new(), out)).await,
+                collect(|out| s.refine(MILLION, Refinement::default(), Options::default(), out))
+                    .await,
+                rows(&s, id, 0).await,
+            ];
+            for out in events {
+                assert_eq!(out.one("failed")["error"]["message"], why);
+                // Its transaction, if it had one, ends with it.
+                assert_eq!(out.one("tx")["state"], "auto");
+            }
+            let ApplyFail::Error { index: 0, error } = s.apply(&[delete.into()]).await.unwrap_err()
+            else {
+                panic!("no error of the first statement");
+            };
+            let (parts, mut file) = mpsc::channel(4);
+            s.export(download, parts).await;
+            assert!(file.recv().await.is_none());
+            let messages = [
+                error.message,
+                s.explain(delete, true, pending()).await.unwrap_err().message,
+                s.count(id).await.unwrap_err().message,
+                s.cell(id, 0, 0).await.unwrap_err().message,
+                s.prepare_export(order()).await.unwrap_err().message,
+                s.export_end(&key).await.unwrap().error.unwrap(),
+            ];
+            assert_eq!(messages, [why; 6]);
+            assert_eq!(client.query("select from t", &[]).await.unwrap().len(), 1);
+        }
     })
     .await;
 }
