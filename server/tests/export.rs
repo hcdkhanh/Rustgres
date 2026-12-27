@@ -1733,6 +1733,117 @@ async fn a_part_has_the_values_that_were_shown() {
 }
 
 #[tokio::test]
+async fn a_part_reaches_the_last_row_of_a_row_limit_and_not_further() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        // Within the 2000 rows of one step, at its end and past it.
+        for limit in [700, 2000, 2300] {
+            let body =
+                json!({ "connectionId": id, "script": NUMBERED, "options": { "rowLimit": limit } });
+            let out = app.post("/api/tabs/t/run", body).await.ok().lines().ok();
+            assert_eq!(out.one("columns")["limit"], limit);
+            let result = &out.one("columns")["resultId"];
+            for (first, rows) in [(limit - 1, 1), (limit - 10, 10), (0, limit)] {
+                let part = json!({ "first": first, "rows": rows, "columns": [0] });
+                let body = json!({ "format": "csv", "name": "x", "part": part });
+                let (path, end) = prepared(&app, result, body).await;
+                let text = String::from_utf8(app.get(&path).await.ok().body).unwrap();
+                let expected: String =
+                    (first + 1..=first + rows).map(|id| format!("{id}\r\n")).collect();
+                assert!(text == format!("id\r\n{expected}"), "{first}, {rows}: {text}");
+                assert_eq!(ended(&app, &end).await, json!({ "rows": rows, "error": null }));
+            }
+            let part = json!({ "first": limit - 5, "rows": 6, "columns": [0] });
+            let body = json!({ "format": "csv", "name": "x", "part": part });
+            let (path, end) = prepared(&app, result, body).await;
+            app.get(&path).await;
+            let message = "Postgres gave only 5 of the 6 selected rows. Run the query again.";
+            assert_eq!(ended(&app, &end).await, json!({ "rows": 5, "error": message }));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_between_two_steps_of_a_part_harms_no_transaction() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let run = async |script: &str| {
+            let body = json!({ "connectionId": id, "script": script });
+            app.post("/api/tabs/t/run", body).await.ok().lines().ok()
+        };
+        run("begin; create table kept(a int)").await;
+        // More than the browser takes, but little enough for Postgres to be done with it.
+        let sql = "select g, repeat('x', 300) from generate_series(1, 5000) g";
+        let result = open(&app, &id, sql).await;
+        let part = json!({ "first": 100, "rows": 4800, "columns": [1] });
+        let body = json!({ "format": "csv", "name": "x", "part": part });
+        let (path, end) = prepared(&app, &result, body).await;
+        let response = app.start("GET", &path, None, &[]).await;
+        let idle = "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+            AND state = 'idle in transaction' AND query LIKE 'FETCH 2000%')";
+        until(&db.client().await, idle).await;
+        app.post("/api/tabs/t/cancel", json!({})).await.ok();
+        assert_eq!(ended(&app, &end).await["error"], "The export was cancelled.");
+        assert!(response.into_body().collect().await.is_err(), "the file looks whole");
+        // The cursor stands somewhere in the part. Pages and further parts find their own way.
+        for (offset, rows) in [(500, 500), (4999, 1), (0, 500)] {
+            let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset={offset}")).await;
+            let page = page.ok().lines().ok();
+            assert_eq!((page.rows().len(), &page.one("tx")["state"]), (rows, &json!("open")));
+            assert_eq!(page.rows()[0][0], (offset + 1).to_string());
+        }
+        let part = json!({ "first": 2500, "rows": 2, "columns": [0] });
+        let text = file(&app, &result, json!({ "format": "csv", "name": "x", "part": part })).await;
+        assert_eq!(text, "g\r\n2501\r\n2502\r\n");
+        assert_eq!(run("commit").await.one("tx")["state"], "auto");
+        db.client().await.batch_execute("table kept").await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stop_while_postgres_reads_a_part_fails_the_transaction_and_says_so() {
+    both(|db| async move {
+        let (app, id) = connected(&db).await;
+        let client = db.client().await;
+        client.batch_execute("create table kept(a int)").await.unwrap();
+        let run = async |script: &str| {
+            let body = json!({ "connectionId": id, "script": script });
+            app.post("/api/tabs/t/run", body).await.ok().lines()
+        };
+        run("begin; insert into kept values (1)").await.ok();
+        let result = open(&app, &id, SLOW).await;
+        let part = json!({ "first": 100, "rows": 2400, "columns": [0] });
+        let body = json!({ "format": "csv", "name": "x", "part": part });
+        let (path, end) = prepared(&app, &result, body).await;
+        let cancel = async {
+            until(&client, &running("FETCH 2000")).await;
+            app.post("/api/tabs/t/cancel", json!({})).await.ok()
+        };
+        let (file, _) = tokio::join!(app.get(&path), cancel);
+        assert_eq!(file.status, 422);
+        assert_eq!(
+            ended(&app, &end).await,
+            json!({ "rows": 0, "error": "The statement was cancelled." })
+        );
+        // The cursor went with the transaction, so neither pages nor parts are there any more.
+        let page = app.get(&format!("/api/tabs/t/results/{result}/rows?offset=0")).await.ok();
+        assert_eq!(page.lines().one("failed")["error"]["kind"], "expired");
+        let body = json!({ "format": "csv", "name": "x" });
+        let again = app.post(&format!("/api/tabs/t/results/{result}/exports"), body).await;
+        assert_eq!(again.json()["error"]["code"], "expired");
+        let out = run("select 1").await;
+        assert_eq!(out.one("failed")["error"]["sqlstate"], "25P02");
+        assert_eq!(out.one("tx")["state"], "failed");
+        assert_eq!(run("rollback").await.ok().one("tx")["state"], "auto");
+        let count = client.query_one("select count(*) from kept", &[]).await.unwrap();
+        assert_eq!(count.get::<_, i64>(0), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn the_way_to_a_part_can_be_cancelled() {
     both(|db| async move {
         let (app, id) = connected(&db).await;
