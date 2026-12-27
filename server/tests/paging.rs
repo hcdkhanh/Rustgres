@@ -462,12 +462,15 @@ async fn connections_with_the_same_settings_share_no_session() {
             run(&second, "select * from mine").await.one("failed")["error"]["sqlstate"],
             "42P01"
         );
-        // A change of one leaves the other as it is.
+        // A change of one leaves the other as it is, also when nothing uses it.
+        run(&second, "create temp table mine as select 1").await.ok();
+        drop(second);
         let mut changed = db.config.clone();
         changed.read_only = true;
         r.follow("shop", Some(&changed));
         sleep(Duration::from_millis(300)).await;
-        assert!(Arc::ptr_eq(&second, &r.get_or_open("tab", "copy", &db.config).await.unwrap()));
+        let second = r.get_or_open("tab", "copy", &db.config).await.unwrap();
+        run(&second, "select * from mine").await.ok();
     })
     .await;
 }
@@ -537,6 +540,22 @@ async fn a_transaction_that_was_lost_before_the_change_is_told() {
         let fail = r.get_or_open("tab", "shop", &changed).await.err().unwrap();
         assert_eq!(fail.message, CHANGED);
         r.get_or_open("tab", "shop", &changed).await.unwrap();
+    })
+    .await;
+}
+
+/// The loss belongs to the connection that the tab has left.
+#[tokio::test]
+async fn a_tab_that_moves_after_a_loss_can_run_at_once() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "begin").await.ok();
+        let kill = "select pg_terminate_backend(pid) from pg_stat_activity
+                    where application_name = 'Rustgres' and datname = current_database()";
+        db.client().await.batch_execute(kill).await.unwrap();
+        sleep(Duration::from_millis(200)).await;
+        let moved = r.get_or_open("tab", "copy", &db.config).await.unwrap();
+        run(&moved, "select 1").await.ok();
     })
     .await;
 }
