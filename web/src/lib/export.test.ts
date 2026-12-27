@@ -147,6 +147,37 @@ test("a few questions without an answer do not hide how an export ended", async 
   expect(app.fileNotice).toContain("query1.csv is incomplete: division by zero");
 });
 
+test("a minute without a network, as after sleep, does not make a good file doubtful", async () => {
+  const { tab, result } = open();
+  answers[END] = [say(null), ...Array(50).fill(lost), say({ rows: 2, error: null })];
+  // Sleep takes the clock along, so only the questions count.
+  const done = (await prepare(tab, result, { format: "csv" }))();
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(tab.exporting).toBe(true);
+  vi.setSystemTime(Date.now() + 8 * 3_600_000);
+  await finish(done);
+  expect(app.fileNotice).toBeNull();
+});
+
+test.each([
+  ["empty", () => new Response("")],
+  ["not about an export", say({})],
+  ["the page of a proxy", () => new Response("<html>Log in</html>")],
+])("an answer that is %s does not count as going on, nor as a good end", async (_, answer) => {
+  const { tab, result } = open();
+  answers[END] = [answer];
+  const done = (await prepare(tab, result, { format: "csv" }))();
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(tab.exporting).toBe(false);
+  await done;
+  expect(app.fileNotice).toContain("query1.csv may be incomplete");
+  // One such answer among good ones does no harm.
+  app.fileNotice = null;
+  answers[END] = [answer, say(null), answer, say({ rows: 2, error: null })];
+  await finish((await prepare(tab, result, { format: "csv" }))());
+  expect(app.fileNotice).toBeNull();
+});
+
 test("the end of an export whose tab was closed is not known", async () => {
   const { tab, result } = open();
   answers[END] = [say(null), fail(404, "not_found", "The export was not found.")];

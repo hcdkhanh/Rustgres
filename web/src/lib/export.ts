@@ -20,8 +20,10 @@ export interface Choice {
 const FIRST_PAUSE = 25;
 const LONGEST_PAUSE = 500;
 const PAUSE_AFTER_FAILURE = 1_000;
-/** How often in a row without an answer. */
+/** How often without an answer that makes sense. */
 const ASK_TIMES = 5;
+/** How often without any, which is about a minute. After sleep the network takes a while to come back. */
+const ASK_TIMES_OFFLINE = 60;
 
 /** The most that the server takes back of rows that only the browser holds: `EXPORT_BODY_LIMIT` in `http/tabs.rs`. */
 const BODY_LIMIT = 64 * 1024 * 1024;
@@ -133,18 +135,21 @@ async function download(tab: Tab, key: string, file: string) {
  */
 async function end(tab: Tab, path: string): Promise<{ error: string | null }> {
   let pause = FIRST_PAUSE;
-  for (let failures = 0; ; ) {
+  for (let failures = 0, offline = 0; ; ) {
     await new Promise((resolve) => setTimeout(resolve, pause));
     try {
-      const ended = await api<{ error: string | null } | null>("GET", path);
-      if (ended) return ended;
-      failures = 0;
+      const ended = await api<{ error: string | null } | null | undefined>("GET", path);
+      if (ended?.error !== undefined) return ended;
+      if (ended !== null) throw wordless(200);
+      failures = offline = 0;
       pause = Math.min(2 * pause, LONGEST_PAUSE);
     } catch (e) {
       // The server forgets the exports of a tab with the tab.
       if (tab.closed) throw new Error("Its tab was closed.");
       // What Rustgres itself says is final.
-      if (!(e instanceof ApiFail && (e.code === "offline" || e.code === "unknown")) || ++failures === ASK_TIMES) throw e;
+      if (!(e instanceof ApiFail)) throw e;
+      const patience = e.code === "offline" ? ++offline < ASK_TIMES_OFFLINE : e.code === "unknown" && ++failures < ASK_TIMES;
+      if (!patience) throw e;
       pause = PAUSE_AFTER_FAILURE;
     }
   }
