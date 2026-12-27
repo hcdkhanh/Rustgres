@@ -12,6 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How long closing a tab waits for the statement that it stops.
+const LEAVE_WITHIN: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// How long an unused result may hold its cursor.
@@ -184,11 +187,10 @@ impl Registry {
             tabs.gone.remove(tab);
             tabs.entries.remove(tab)
         };
-        if let Some(entry) = entry {
-            let _ = entry.session.cancel().await;
-            // Commits what a query may have changed in ways that were not foreseen.
-            entry.session.close_idle_cursor(Duration::ZERO).await;
-        }
+        let Some(entry) = entry else { return };
+        // Goes on by itself, because the server may not answer.
+        let leaving = tokio::spawn(async move { entry.session.leave().await });
+        let _ = tokio::time::timeout(LEAVE_WITHIN, leaving).await;
     }
 
     /// Closes the results that other tabs of this connection hold open but are not reading.

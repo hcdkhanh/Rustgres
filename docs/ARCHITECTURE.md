@@ -37,6 +37,14 @@ connection is running. Both give up after 10 seconds without an answer.
   undoes it. When Postgres does not stop within 10 seconds, the import ends
   without its answer.
 
+**Stopping.** Postgres stops whatever runs when it gets a request to stop. It
+closes the connection of the request when it has passed it on, and until then
+nothing else of that tab goes to Postgres: `Requests` in `pg/requests.rs` counts
+the requests, and `Session::client` waits for them. If Postgres does not close it
+within 10 seconds, the session is in doubt, and `Session::ready` decides about
+the next statement. With an open transaction it is refused until Postgres has
+answered or the user rolls back. Without one the tab gets a new connection.
+
 **SSH tunnels.** When `ConnConfig` has a `SharedTunnel`, `connect` opens a channel
 through that SSH server and gives it to the library as its connection. The
 sessions, imports and catalog of a saved connection share one SSH connection.
@@ -166,7 +174,11 @@ downloaded only when it is opened.
   type around it. Never put what `expose` returns, or a part of an address that
   could not be read, into a message.
 - Stop a statement with the `Canceller`, never with the cancel token of the
-  library. That one can only connect directly, and not through an SSH tunnel.
+  library. That one can only connect directly, and does not tell when Postgres
+  has got the request.
+- In a `Session`, send everything through `client()`, and wait for `ready()`
+  before work that the user asks for. What must not be stopped goes through
+  `clean_up`.
 - Never put what an SSH server says into a message: a banner, the title of a
   question, or the reason why it closed a connection or refused a channel. And
   do not give up a request for a channel without somebody who closes it when it

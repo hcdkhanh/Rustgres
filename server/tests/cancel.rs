@@ -3,23 +3,28 @@
 mod common;
 
 use common::{
-    TestDb,
+    Output, TestDb,
     app::{App, form, running, until},
-    both,
+    both, collect,
     importing::{NO_CONNECTION, begin, same},
-    run,
+    run, word,
 };
 use rustgres::{
     pg::{
         connect::ConnConfig,
-        event::{Event, FailKind, Tx},
+        event::{Event, FailKind, PgFail, Tx},
+        export::{Choices, Format},
+        exports::Order,
         import::ImportFail,
-        session::{Options, Session},
+        registry::{Limits, Registry},
+        session::{Options, Parts, Session},
     },
     store::SslMode,
 };
 use serde_json::json;
 use std::{
+    future::pending,
+    net::SocketAddr,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -28,10 +33,10 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, copy_bidirectional},
-    net::{TcpListener, TcpStream},
-    sync::mpsc,
-    task::JoinSet,
-    time::timeout,
+    net::{TcpListener, TcpStream, UnixListener, lookup_host},
+    sync::{Notify, mpsc},
+    task::{JoinHandle, JoinSet},
+    time::{sleep, timeout},
 };
 
 /// The numbers with which Postgres tells these requests from a login.
@@ -40,6 +45,9 @@ const TLS_REQUEST: u32 = 80_877_103;
 
 /// What Postgres runs while a query with a cursor works out its first rows.
 const FIRST_ROWS: &str = "FETCH 10 ";
+
+/// Ends by itself before a request that is late can stop it. Nothing has to be sent after it.
+const ENDS: &str = "do 'begin perform pg_sleep(1); end'";
 
 /// Longer than the limit of 10 seconds, and much shorter than the statements here.
 const LATE: Duration = Duration::from_secs(20);
@@ -58,6 +66,9 @@ struct Between {
     db: TestDb,
     /// How many of the next connections get no answer.
     silent: Arc<AtomicUsize>,
+    /// How many of the next connections are held back until `let_go`.
+    held: Arc<AtomicUsize>,
+    go: Arc<Notify>,
     /// What the silent ones asked for first.
     asked: Arc<Mutex<Vec<u32>>>,
 }
@@ -70,7 +81,14 @@ impl Between {
         db.config.port = listener.local_addr().unwrap().port();
         db.config.ssl_mode = ssl_mode;
         let (silent, asked) = (Arc::new(AtomicUsize::new(0)), Arc::<Mutex<Vec<u32>>>::default());
-        let between = Between { db, silent: silent.clone(), asked: asked.clone() };
+        let (held, go) = (Arc::new(AtomicUsize::new(0)), Arc::new(Notify::new()));
+        let between = Between {
+            db,
+            silent: silent.clone(),
+            held: held.clone(),
+            go: go.clone(),
+            asked: asked.clone(),
+        };
         tokio::spawn(async move {
             loop {
                 let (mut from, _) = listener.accept().await.unwrap();
@@ -86,8 +104,15 @@ impl Between {
                     });
                     continue;
                 }
-                let mut to = TcpStream::connect((host.as_str(), port)).await.unwrap();
-                tokio::spawn(async move { copy_bidirectional(&mut from, &mut to).await });
+                let wait = held.try_update(Ordering::SeqCst, Ordering::SeqCst, less).is_ok();
+                let (host, go) = (host.clone(), go.clone());
+                tokio::spawn(async move {
+                    if wait {
+                        go.notified().await;
+                    }
+                    let mut to = TcpStream::connect((host.as_str(), port)).await.unwrap();
+                    copy_bidirectional(&mut from, &mut to).await
+                });
             }
         });
         between
@@ -104,6 +129,31 @@ impl Between {
     fn asked(&self) -> Vec<u32> {
         self.asked.lock().unwrap().clone()
     }
+
+    /// Holds back the next connection, as a slow way does.
+    fn hold(&self) {
+        self.held.store(1, Ordering::SeqCst);
+    }
+
+    fn let_go(&self) {
+        self.go.notify_one();
+    }
+
+    /// Stops a statement that ends by itself before the request is there. Returns what the
+    /// statement sent, and how the request ends, for which nobody has waited yet.
+    async fn stop_late(
+        &self,
+        session: &Arc<Session>,
+        script: &'static str,
+    ) -> (Output, JoinHandle<Result<(), PgFail>>) {
+        let client = self.db.client().await;
+        let events = start(session, script, Options::default());
+        until(&client, &sleeping(1)).await;
+        self.hold();
+        let session = session.clone();
+        let stopped = tokio::spawn(async move { session.cancel().await });
+        (ended(events).await.ok(), stopped)
+    }
 }
 
 /// Starts a script whose events nobody reads yet.
@@ -112,6 +162,15 @@ fn start(session: &Arc<Session>, script: &'static str, options: Options) -> mpsc
     let session = session.clone();
     tokio::spawn(async move { session.run(script, options, out).await });
     events
+}
+
+/// Everything that the script sends, up to its end.
+async fn ended(mut events: mpsc::Receiver<Event>) -> Output {
+    let mut values = Vec::new();
+    while let Some(event) = events.recv().await {
+        values.push(serde_json::from_slice(&event.to_line()).unwrap());
+    }
+    Output::new(values)
 }
 
 /// How the script ended.
@@ -179,6 +238,366 @@ async fn a_tab_can_be_used_after_a_stop_without_an_answer() {
         let next = timeout(LATE, run(&s, "select 1")).await.expect("the tab must be free again");
         next.ok();
         assert_eq!(between.asked(), [TLS_REQUEST]);
+    })
+    .await;
+}
+
+/// Postgres stops whatever runs when the request arrives, not what ran when it was sent.
+#[tokio::test]
+async fn a_request_that_is_late_does_not_stop_the_next_statement() {
+    both(|db| async move {
+        for ssl_mode in [SslMode::Disable, SslMode::Prefer] {
+            let between = Between::new(db.clone(), ssl_mode).await;
+            let s = between.session().await;
+            let (_, stopped) = between.stop_late(&s, ENDS).await;
+            let (out, ()) = tokio::join!(run(&s, "select pg_sleep(1)"), async {
+                sleep(Duration::from_millis(500)).await;
+                between.let_go();
+            });
+            out.ok();
+            stopped.await.unwrap().unwrap();
+        }
+    })
+    .await;
+}
+
+/// The next statement waits for the request, and that can be stopped too.
+#[tokio::test]
+async fn waiting_for_a_late_request_can_end_early() {
+    both(|db| async move {
+        let between = Between::new(db.clone(), SslMode::Disable).await;
+        let s = between.session().await;
+        let began = Instant::now();
+        let (_, first) = between.stop_late(&s, ENDS).await;
+
+        let limit = Options { timeout_ms: Some(300), ..Options::default() };
+        let (_, message) = failure(start(&s, "create table a()", limit)).await;
+        assert_eq!(message, "Stopped after 0.3 s, the time limit in Settings.");
+
+        // The browser goes, and the tab is free at once.
+        let mut events = start(&s, "create table b()", Options::default());
+        assert!(matches!(events.recv().await, Some(Event::Statement { .. })));
+        drop(events);
+        let events = start(&s, "create table c()", Options::default());
+        sleep(Duration::from_millis(300)).await;
+        // This press waits for the first request, not for one more.
+        let second = tokio::spawn({
+            let s = s.clone();
+            async move { s.cancel().await }
+        });
+        let (kind, message) = failure(events).await;
+        assert_eq!(kind, FailKind::Cancelled);
+        assert_eq!(message, "Cancelled before this statement ran.");
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+
+        for stopped in [first, second] {
+            assert_eq!(stopped.await.unwrap().unwrap_err().kind, FailKind::Connection);
+        }
+        assert!(began.elapsed() < Duration::from_secs(15), "{:?}", began.elapsed());
+        between.let_go();
+        let made = "select from pg_class where relname in ('a', 'b', 'c')";
+        assert_eq!(db.client().await.query(made, &[]).await.unwrap().len(), 0);
+    })
+    .await;
+}
+
+const REFUSED: &str = "Postgres has not confirmed yet that it got the request to stop, which could \
+                       still stop this statement. The transaction is still open. Try again in a \
+                       moment, or roll back to give it up.";
+
+#[tokio::test]
+async fn an_open_transaction_is_kept_until_the_request_is_confirmed() {
+    both(|db| async move {
+        let between = Between::new(db.clone(), SslMode::Disable).await;
+        let s = between.session().await;
+        run(&s, "begin; create table kept(a int); insert into kept values (1)").await.ok();
+        let script = "select g from generate_series(1, 600) g, pg_sleep(1)";
+        let (out, stopped) = between.stop_late(&s, script).await;
+        let result = out.one("columns")["resultId"].as_u64().unwrap();
+        stopped.await.unwrap().unwrap_err();
+
+        for script in ["insert into kept values (2)", "commit", "rollback to savepoint a"] {
+            let out = run(&s, script).await;
+            let error = &out.one("failed")["error"];
+            assert_eq!((&error["kind"], &error["message"]), (&json!("rejected"), &json!(REFUSED)));
+            assert_eq!(out.one("tx")["state"], "open");
+        }
+        let page = collect(|out| s.rows(result, 500, out)).await;
+        assert_eq!(page.one("failed")["error"]["message"], REFUSED);
+        assert_eq!(s.tx(), Tx::Open);
+
+        between.let_go();
+        sleep(Duration::from_secs(1)).await;
+        // The result is still open too.
+        assert_eq!(collect(|out| s.rows(result, 500, out)).await.ok().rows().len(), 100);
+        run(&s, "commit").await.ok();
+        let kept = db.client().await.query("select from kept", &[]).await.unwrap();
+        assert_eq!(kept.len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_rollback_in_doubt_closes_the_connection() {
+    both(|db| async move {
+        let between = Between::new(db.clone(), SslMode::Disable).await;
+        let registry = Registry::new(Limits::default());
+        let s = registry.get_or_open("t", &between.db.config).await.unwrap();
+        run(&s, "begin; create table undone()").await.ok();
+        between.stop_late(&s, ENDS).await.1.await.unwrap().unwrap_err();
+        let out = run(&s, "rollback").await.ok();
+        let message = "Postgres did not confirm that it got the request to stop. It could still \
+                       stop a later statement, so this tab's connection was closed, which rolled \
+                       the transaction back. Try again to get a new one.";
+        assert_eq!(out.one("notice")["message"], message);
+        assert_eq!(out.one("tx")["state"], "auto");
+        assert!(s.is_lost());
+
+        // The user knows, so the next statement just runs.
+        let s = registry.get_or_open("t", &between.db.config).await.unwrap();
+        let out = run(&s, "select to_regclass('undone')").await.ok();
+        assert_eq!(out.rows(), [&json!([null])]);
+    })
+    .await;
+}
+
+/// Doubt after this script, without a transaction. `too` is what is said of its result.
+async fn doubt_after(db: TestDb, script: &'static str, too: &str) {
+    let between = Between::new(db, SslMode::Disable).await;
+    let registry = Registry::new(Limits::default());
+    let s = registry.get_or_open("t", &between.db.config).await.unwrap();
+    let (_, stopped) = between.stop_late(&s, script).await;
+    stopped.await.unwrap().unwrap_err();
+
+    let out = run(&s, "create table never()").await;
+    let error = &out.one("failed")["error"];
+    let message = format!(
+        "Postgres did not confirm that it got the request to stop. It could still stop a later \
+         statement, so this tab's connection was closed{too}. Try again to get a new one."
+    );
+    assert_eq!((&error["kind"], &error["message"]), (&json!("connection"), &json!(message)));
+    assert!(s.is_lost());
+    let s = registry.get_or_open("t", &between.db.config).await.unwrap();
+    let out = run(&s, "select to_regclass('never')").await.ok();
+    assert_eq!(out.rows(), [&json!([null])]);
+}
+
+#[tokio::test]
+async fn without_a_transaction_doubt_costs_the_connection() {
+    both(|db| doubt_after(db, ENDS, "")).await;
+}
+
+#[tokio::test]
+async fn doubt_costs_an_open_result_too() {
+    let script = "select g from generate_series(1, 600) g, pg_sleep(1)";
+    both(|db| doubt_after(db, script, ", and its open result with it")).await;
+}
+
+/// Nobody waits for the server, whatever the tab was doing.
+#[tokio::test]
+async fn closing_a_tab_does_not_wait_for_a_late_request() {
+    both(|db| async move {
+        for (before, runs_on) in [("select 1", false), ("begin", false), ("select 1", true)] {
+            let between = Between::new(db.clone(), SslMode::Disable).await;
+            let registry = Registry::new(Limits::default());
+            let s = registry.get_or_open("t", &between.db.config).await.unwrap();
+            run(&s, before).await.ok();
+            let _events = if runs_on {
+                let script = "do 'begin perform pg_sleep(4); end'";
+                let events = start(&s, script, Options::default());
+                until(&db.client().await, &sleeping(1)).await;
+                between.hold();
+                Some(events)
+            } else {
+                between.stop_late(&s, ENDS).await;
+                None
+            };
+            drop(s);
+            let began = Instant::now();
+            registry.close("t").await;
+            assert!(began.elapsed() < Duration::from_secs(3), "{:?}", began.elapsed());
+            // Its connection ends as soon as its statement does, and not when the request does.
+            until(&db.client().await, NO_CONNECTION).await;
+            assert!(began.elapsed() < Duration::from_secs(8), "{:?}", began.elapsed());
+        }
+    })
+    .await;
+}
+
+/// A name can have several addresses, and the first ones need not work.
+#[tokio::test]
+async fn a_host_is_tried_at_all_of_its_addresses() {
+    both(|db| async move {
+        let found: Vec<_> = lookup_host(("localhost", 0)).await.unwrap().collect();
+        let [first, .., last] = found.as_slice() else { panic!("one address only: {found:?}") };
+        let target = (db.config.host.clone(), db.config.port);
+        for hangs_up in [false, true] {
+            let works = TcpListener::bind(last).await.unwrap();
+            let port = works.local_addr().unwrap().port();
+            let calls = pass_on(works, target.clone());
+            let other = SocketAddr::new(first.ip(), port);
+            if hangs_up {
+                let listener = TcpListener::bind(other).await.unwrap();
+                tokio::spawn(async move {
+                    loop {
+                        drop(listener.accept().await);
+                    }
+                });
+            } else {
+                assert!(TcpStream::connect(other).await.is_err());
+            }
+            let config = ConnConfig { host: "localhost".into(), port, ..db.config.clone() };
+            let s = TestDb { config, ..db.clone() }.session().await;
+            let events = start(&s, "select pg_sleep(60)", Options::default());
+            until(&db.client().await, &running(FIRST_ROWS)).await;
+            s.cancel().await.unwrap();
+            let (kind, _) = timeout(LATE, failure(events)).await.expect("it must be stopped");
+            assert_eq!(kind, FailKind::Cancelled);
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "the request goes where Postgres is");
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_statement_is_stopped_through_a_unix_socket() {
+    both(|db| async move {
+        let dir = std::env::temp_dir().join(word());
+        std::fs::create_dir(&dir).unwrap();
+        let listener = UnixListener::bind(dir.join(".s.PGSQL.77")).unwrap();
+        let target = (db.config.host.clone(), db.config.port);
+        tokio::spawn(async move {
+            while let Ok((mut from, _)) = listener.accept().await {
+                let mut to = TcpStream::connect(target.clone()).await.unwrap();
+                tokio::spawn(async move { copy_bidirectional(&mut from, &mut to).await });
+            }
+        });
+        for ssl_mode in [SslMode::Disable, SslMode::Prefer] {
+            let host = dir.to_str().unwrap().to_owned();
+            let config = ConnConfig { host, port: 77, ssl_mode, ..db.config.clone() };
+            let s = TestDb { config, ..db.clone() }.session().await;
+            let events = start(&s, "select pg_sleep(60)", Options::default());
+            until(&db.client().await, &running(FIRST_ROWS)).await;
+            s.cancel().await.unwrap();
+            let (kind, _) = timeout(LATE, failure(events)).await.expect("it must be stopped");
+            assert_eq!(kind, FailKind::Cancelled);
+            run(&s, "select 1").await.ok();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    })
+    .await;
+}
+
+/// Passes connections on, and counts them.
+fn pass_on(listener: TcpListener, target: (String, u16)) -> Arc<AtomicUsize> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    tokio::spawn(async move {
+        while let Ok((mut from, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::SeqCst);
+            let mut to = TcpStream::connect(target.clone()).await.unwrap();
+            tokio::spawn(async move { copy_bidirectional(&mut from, &mut to).await });
+        }
+    });
+    calls
+}
+
+/// The time limit of one statement must not end the next one, which has its own.
+#[tokio::test]
+async fn a_limit_that_came_too_late_is_over() {
+    both(|db| async move {
+        let between = Between::new(db.clone(), SslMode::Disable).await;
+        let s = between.session().await;
+        between.hold();
+        let options = Options { timeout_ms: Some(700), ..Options::default() };
+        let script = "do 'begin perform pg_sleep(1); end'; select 1";
+        let events = start(&s, script, options);
+        sleep(Duration::from_millis(1200)).await;
+        between.let_go();
+        assert_eq!(ended(events).await.ok().rows(), [&json!(["1"])]);
+    })
+    .await;
+}
+
+/// Whatever moment a stop hits, the tab knows what became of its transaction, and what comes next
+/// is not stopped.
+#[tokio::test]
+async fn a_stop_at_any_moment_leaves_the_tab_in_order() {
+    both(|db| async move {
+        let s = db.session().await;
+        // Nearly all of their time goes into what Rustgres sends around the statements.
+        let small = "select 1; select 2; select 3; select 4; select 5; select 6; select 7";
+        let mut stopped = 0;
+        for round in 0..600_u64 {
+            let begun = round % 2 == 0;
+            if begun {
+                run(&s, "begin").await.ok();
+            }
+            let work = async {
+                if round % 4 < 2 {
+                    return !run(&s, small).await.all("failed").is_empty();
+                }
+                let mut failed = false;
+                for _ in 0..3 {
+                    failed |= s.explain("select 1", false, pending()).await.is_err();
+                }
+                failed
+            };
+            let (failed, ()) = tokio::join!(work, async {
+                sleep(Duration::from_micros(round * 7919 % 10_000)).await;
+                s.cancel().await.unwrap();
+            });
+            stopped += usize::from(failed);
+            let tx = s.tx();
+            let next = run(&s, "select 8").await;
+            if tx == Tx::Failed {
+                assert!(failed);
+                assert_eq!(next.one("failed")["error"]["sqlstate"], "25P02", "round {round}");
+            } else {
+                next.ok();
+            }
+            if begun {
+                run(&s, "rollback").await.ok();
+            }
+            assert_eq!(s.tx(), Tx::Auto, "round {round}");
+            // Postgres warns when a transaction is open already.
+            let fresh = run(&s, "begin; rollback").await.ok();
+            assert!(fresh.all("notice").is_empty(), "round {round}: {fresh:?}");
+        }
+        assert!(stopped > 50, "only {stopped} were stopped");
+    })
+    .await;
+}
+
+/// An export that is stopped ends without Postgres, so the next statement can come first.
+#[tokio::test]
+async fn the_stop_of_an_export_does_not_reach_the_next_statement() {
+    both(|db| async move {
+        let s = db.session().await;
+        let mut stopped = 0;
+        for round in 0..200_u64 {
+            let out = run(&s, "select g from generate_series(1, 10000) g").await.ok();
+            let result_id = out.one("columns")["resultId"].as_u64().unwrap();
+            let choices = Choices { format: Format::Csv, table: None, harmless_formulas: false };
+            let order = Order { result_id, name: "t".into(), choices };
+            let key = s.prepare_export(order).await.unwrap();
+            let download = s.begin_export(&key).unwrap();
+            let (out, mut parts): (Parts, _) = mpsc::channel(4);
+            let read = async { while parts.recv().await.is_some() {} };
+            let cancel = async {
+                sleep(Duration::from_micros(round * 7919 % 20_000)).await;
+                s.cancel().await.unwrap();
+            };
+            // This waits until the export has ended.
+            let next = run(&s, "select pg_sleep(0.01)");
+            let ((), (), (), next) = tokio::join!(s.export(download, out), read, cancel, next);
+            let end = s.export_end(&key).unwrap().unwrap();
+            if end.error.as_deref() == Some("The export was cancelled.") {
+                next.ok();
+                stopped += 1;
+            }
+        }
+        assert!(stopped > 10, "only {stopped} were stopped between two statements");
     })
     .await;
 }
@@ -412,7 +831,6 @@ async fn an_import_that_is_given_up_while_saving_is_not_called_undone() {
     .await;
 }
 
-/// Without TLS there is no answer to wait for, so the request is sent and that is all.
 #[tokio::test]
 async fn the_request_keeps_the_tls_mode() {
     both(|db| async move {
@@ -421,7 +839,7 @@ async fn the_request_keeps_the_tls_mode() {
         let events = start(&s, "select pg_sleep(60)", Options::default());
         until(&db.client().await, &running(FIRST_ROWS)).await;
         between.be_silent(1);
-        timeout(Duration::from_secs(5), s.cancel()).await.expect("nothing to wait for").unwrap();
+        let _ = timeout(LATE, s.cancel()).await.expect("the request must end");
         let (kind, _) = timeout(LATE, failure(events)).await.expect("it must be stopped");
         assert_eq!(kind, FailKind::Cancelled);
         assert_eq!(between.asked(), [CANCEL_REQUEST]);

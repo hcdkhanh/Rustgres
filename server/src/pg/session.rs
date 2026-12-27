@@ -3,7 +3,7 @@
 //! Large results stay in Postgres behind a `SCROLL` cursor and are read a page at a time.
 
 use super::{
-    connect::{Canceller, ConnConfig, Connected},
+    connect::{ConnConfig, Connected, Line},
     edit::ApplyFail,
     event::{
         Cell, ColumnInfo, Depends, End, Event, FailKind, Fill, LONG_VALUES, PgFail, Styles, Tx,
@@ -12,6 +12,7 @@ use super::{
     export::Encoder,
     exports::{BEGIN_WITHIN, Download, Exported, Exports, NotBegun, Order},
     refine::Refinement,
+    requests::{Doubt, Request, Requests},
 };
 use crate::sql::{self, Kind, Statement};
 use futures_util::StreamExt;
@@ -41,8 +42,6 @@ const EXPORT_PART: usize = 64 * 1024;
 const DIRECT_LIMIT: u64 = 10_000;
 /// How long a statement gets to stop before it is asked again.
 const CANCEL_AGAIN: Duration = Duration::from_secs(1);
-/// How long Postgres gets to act on a cancel after it was sent. It does not say when it has.
-const CANCEL_ARRIVES: Duration = Duration::from_millis(100);
 const CURSOR: &str = "rustgres_c";
 const DOWNLOAD_STOPPED: &str = "The download was stopped.";
 /// A savepoint around the work of sorting or filtering, which must not cost the user a transaction.
@@ -132,17 +131,18 @@ impl From<PgFail> for Stop {
 }
 
 pub struct Session {
-    client: Client,
-    canceller: Canceller,
+    /// Use `client()`, or a request to stop that is late can stop what is sent.
+    unguarded: Client,
+    line: Line,
+    requests: Requests,
     lost: Arc<SyncMutex<Option<PgFail>>>,
     styles: Arc<SyncMutex<Styles>>,
     tx: SyncMutex<Tx>,
     reopened: AtomicBool,
     /// Tells a cancel from a timeout, which Postgres reports alike.
     stopped: watch::Sender<Option<Stopped>>,
-    /// Held while a cancel is on its way to Postgres.
-    cancelling: Mutex<()>,
-    /// Whether Postgres has done what an export asked for, so that there is nothing to stop.
+    /// Whether nothing may be stopped now: Postgres has done what an export asked for, or the open
+    /// result is being closed.
     postgres_done: AtomicBool,
     exports: Exports,
     state: Mutex<State>,
@@ -193,16 +193,16 @@ enum Holder {
 
 impl Session {
     pub async fn open(config: &ConnConfig) -> Result<Session, PgFail> {
-        let Connected { client, canceller, notices, lost, styles } = config.connect().await?;
+        let Connected { client, canceller, notices, lost, styles, line } = config.connect().await?;
         Ok(Session {
-            client,
-            canceller,
+            unguarded: client,
+            requests: Requests::new(canceller, line.clone()),
+            line,
             lost,
             styles,
             tx: SyncMutex::new(Tx::Auto),
             reopened: AtomicBool::new(false),
             stopped: watch::Sender::new(None),
-            cancelling: Mutex::default(),
             postgres_done: AtomicBool::new(false),
             exports: Exports::new(BEGIN_WITHIN),
             state: Mutex::new(State {
@@ -217,7 +217,7 @@ impl Session {
     }
 
     pub fn is_lost(&self) -> bool {
-        self.client.is_closed()
+        self.unguarded.is_closed()
     }
 
     /// Marks a session that replaces one the tab lost, which the next run mentions.
@@ -239,6 +239,71 @@ impl Session {
         let reason = self.lost.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let unknown = || PgFail::new(FailKind::Connection, "The connection was lost.");
         Some(PgFail { kind: FailKind::Connection, ..reason.unwrap_or_else(unknown) })
+    }
+
+    /// The connection, as soon as no request to stop can arrive any more that began before.
+    async fn client(&self) -> &Client {
+        self.requests.settled().await;
+        &self.unguarded
+    }
+
+    /// Waits until no earlier request to stop can reach what comes next, before anything of that
+    /// has begun. Fails when it is stopped itself meanwhile, and when Postgres does not confirm
+    /// that it got a request. May be dropped.
+    async fn ready(&self, state: &mut State) -> Result<(), PgFail> {
+        // That limit was for the statement before this one.
+        self.stopped.send_if_modified(|why| {
+            let is_over = matches!(why, Some(Stopped::AfterMs(_)));
+            is_over && why.take().is_some()
+        });
+        let mut stopped = self.stopped.subscribe();
+        tokio::select! {
+            () = self.requests.settled() => {}
+            _ = stopped.wait_for(Option::is_some) => {}
+        }
+        match *self.stopped.borrow() {
+            Some(Stopped::AfterMs(ms)) => return Err(PgFail::new(FailKind::Sql, too_long(ms))),
+            Some(_) => {
+                let message = "Cancelled before this statement ran.";
+                return Err(PgFail::new(FailKind::Cancelled, message));
+            }
+            None => {}
+        }
+        // Then it is not stopped any more, and fails with the reason.
+        if self.is_lost() {
+            return Ok(());
+        }
+        let has_tx = self.tx() != Tx::Auto;
+        match self.requests.doubt() {
+            None => Ok(()),
+            Some(Doubt::ForNow) if has_tx => Err(rejected(
+                "Postgres has not confirmed yet that it got the request to stop, which could still \
+                 stop this statement. The transaction is still open. Try again in a moment, or \
+                 roll back to give it up.",
+            )),
+            // Waiting would not help, and refusing would lose the transaction for certain. If the
+            // request does arrive, the statement that it stops says so.
+            Some(Doubt::ForEver) if has_tx => Ok(()),
+            Some(_) => Err(self.give_up(state).await),
+        }
+    }
+
+    /// Closes a connection that could still get a request to stop, and returns what to say.
+    async fn give_up(&self, state: &mut State) -> PgFail {
+        let open = state.cursor.take().is_some_and(|cursor| cursor.result_id.is_some());
+        let too = match (self.tx() != Tx::Auto, open) {
+            (true, _) => ", which rolled the transaction back",
+            (false, true) => ", and its open result with it",
+            (false, false) => "",
+        };
+        self.set_tx(Tx::Auto);
+        let message = format!(
+            "Postgres did not confirm that it got the request to stop. It could still stop a later \
+             statement, so this tab's connection was closed{too}. Try again to get a new one."
+        );
+        let fail = PgFail::new(FailKind::Connection, message);
+        self.line.close(fail.clone()).await;
+        fail
     }
 
     fn styles(&self) -> Styles {
@@ -285,7 +350,15 @@ impl Session {
     /// Runs one query again, sorted and filtered. Refuses anything that may change data.
     pub async fn refine(&self, statement: &str, how: Refinement, options: Options, out: Out) {
         let state = &mut *self.start().await;
-        match self.refined(state, statement, &how).await {
+        let ready = tokio::select! {
+            ready = self.limited(options.timeout_ms, self.ready(state)) => ready,
+            () = out.closed() => return,
+        };
+        let refined = match ready {
+            Ok(()) => self.refined(state, statement, &how).await,
+            Err(fail) => Err(fail),
+        };
+        match refined {
             Ok(query) => {
                 let end = query.encode_utf16().count();
                 let statement = Statement { text: query, start: 0, end, kind: Kind::Cursor };
@@ -312,11 +385,13 @@ impl Session {
             return;
         }
         if self.tx() == Tx::Failed
-            && self.clean_up(&format!("ROLLBACK TO SAVEPOINT {REFINE}")).await
+            && self.clean_up(&format!("ROLLBACK TO SAVEPOINT {REFINE}")).await.is_ok()
         {
             self.set_tx(Tx::Open);
         }
-        self.clean_up(&format!("RELEASE SAVEPOINT {REFINE}")).await;
+        if self.clean_up(&format!("RELEASE SAVEPOINT {REFINE}")).await.is_err() {
+            self.set_tx(Tx::Failed);
+        }
     }
 
     /// Writes the new query, and makes sure that Postgres accepts it. The open result stays open.
@@ -342,25 +417,29 @@ impl Session {
         let holder = state.cursor.as_ref().map(|cursor| cursor.holder);
         let guard = self.tx() != Tx::Auto || holder == Some(Holder::Rustgres);
         if guard {
-            self.exec(&format!("SAVEPOINT {REFINE}")).await.map_err(|e| self.fail(e))?;
+            let guarded = self.exec(&format!("SAVEPOINT {REFINE}")).await;
+            if let Err(e) = guarded {
+                return Err(self.failed_statement(false, e).await);
+            }
         }
         let checked = self.checked(text, how).await;
         if guard {
             let undo = format!("ROLLBACK TO SAVEPOINT {REFINE}; RELEASE SAVEPOINT {REFINE}");
-            self.exec(&undo).await.map_err(|e| self.fail(e))?;
+            self.clean_up(&undo).await.map_err(|e| self.fail(e))?;
         }
         checked
     }
 
     async fn checked(&self, text: &str, how: &Refinement) -> Result<String, PgFail> {
-        let (prepared, plan) = tokio::join!(self.client.prepare(text), self.plan(text, true));
+        let (prepared, plan) =
+            tokio::join!(async { self.client().await.prepare(text).await }, self.plan(text, true));
         let prepared = prepared.map_err(|e| self.fail(e))?;
         if self.side_effects(plan).await.map_err(|e| self.fail(e))? == Some(true) {
             return Err(not_again("calls a function that may change data", how));
         }
         let names: Vec<&str> = prepared.columns().iter().map(|column| column.name()).collect();
         let query = how.query(text, &names).map_err(|message| rejected(&message))?;
-        self.client.prepare(&query).await.map_err(|e| self.fail(e))?;
+        self.client().await.prepare(&query).await.map_err(|e| self.fail(e))?;
         Ok(query)
     }
 
@@ -375,8 +454,18 @@ impl Session {
         for (index, statement) in statements.iter().enumerate() {
             let last = index + 1 == statements.len();
             let started = Instant::now();
-            let work = self.statement(state, index, statement, last, out);
-            match self.limited(options.timeout_ms, work).await {
+            let begin = self.limited(options.timeout_ms, self.begin(state, index, statement, out));
+            let result = match begin.await {
+                Ok(true) => {
+                    let work = self.statement(state, index, statement, last, out);
+                    self.limited(options.timeout_ms, work).await
+                }
+                Ok(false) => Ok(()),
+                // Nothing of it runs yet.
+                Err(Stop::Closed) => return,
+                Err(fail) => Err(fail),
+            };
+            match result {
                 Ok(()) => {}
                 Err(Stop::Closed) => return self.abandon(state).await,
                 Err(Stop::Fail(error)) => {
@@ -433,7 +522,7 @@ impl Session {
         tokio::select! {
             biased;
             result = &mut work => return result,
-            // `cancel` has already asked Postgres.
+            // Whoever set this has already asked Postgres.
             () = self.cancelled() => {
                 tokio::select! {
                     biased;
@@ -441,12 +530,12 @@ impl Session {
                     () = tokio::time::sleep(CANCEL_AGAIN) => {}
                 }
             }
-            why = signal => self.set_stopped(Some(why)),
+            why = signal => drop(self.stop(why)),
         }
         // A request that arrives between two steps of the work has no effect, so repeat it.
         loop {
             let ask = async {
-                let _ = self.ask_to_stop().await;
+                let _ = self.ask_to_stop(self.requests.begin()).await;
                 tokio::time::sleep(CANCEL_AGAIN).await;
             };
             tokio::select! {
@@ -457,6 +546,35 @@ impl Session {
         }
     }
 
+    /// Announces a statement and waits until it may run. False when that is not needed any more.
+    async fn begin(
+        &self,
+        state: &mut State,
+        index: usize,
+        statement: &Statement,
+        out: &Out,
+    ) -> Result<bool, Stop> {
+        let Statement { text, start, end, kind } = statement;
+        let ddl = sql::is_ddl(text);
+        let event = Event::Statement { index, start: *start, end: *end, sql: text.clone(), ddl };
+        send(out, event).await?;
+        let gives_up = matches!(kind, Kind::Rollback { .. }) && self.tx() != Tx::Auto;
+        tokio::select! {
+            ready = self.ready(state) => match ready {
+                Ok(()) => return Ok(true),
+                // It was refused only to save the transaction.
+                Err(fail) if gives_up && fail.kind == FailKind::Rejected => {}
+                Err(fail) => return Err(fail.into()),
+            },
+            () = out.closed() => return Err(Stop::Closed),
+        }
+        // The end of the connection rolls back, and nothing can stop that.
+        let message = self.give_up(state).await.message;
+        send(out, Event::Notice { severity: "WARNING".into(), message }).await?;
+        send(out, Event::Done { index, rows: 0, ms: 0, end: End::All, open: false }).await?;
+        Ok(false)
+    }
+
     async fn statement(
         &self,
         state: &mut State,
@@ -465,15 +583,7 @@ impl Session {
         last: bool,
         out: &Out,
     ) -> Result<(), Stop> {
-        let Statement { text, start, end, kind } = statement;
-        let ddl = sql::is_ddl(text);
-        let event = Event::Statement { index, start: *start, end: *end, sql: text.clone(), ddl };
-        send(out, event).await?;
-        // Postgres ignores a cancel that arrives while no statement runs.
-        if self.is_cancelled() {
-            let message = "Cancelled before this statement ran.";
-            return Err(PgFail::new(FailKind::Cancelled, message).into());
-        }
+        let Statement { text, kind, .. } = statement;
         self.close_cursor(state).await?;
         let started = Instant::now();
         if !state.options.autocommit && self.tx() == Tx::Auto && opens_transaction(statement) {
@@ -564,13 +674,15 @@ impl Session {
         let owns_tx = tx == Tx::Auto;
         if use_cursor {
             let guard = if owns_tx { "BEGIN".into() } else { format!("SAVEPOINT {CURSOR}") };
-            self.exec(&guard).await.map_err(|e| self.fail(e))?;
+            if let Err(e) = self.exec(&guard).await {
+                return Err(self.failed_statement(false, e).await.into());
+            }
         }
 
         // The requests are sent at once, so that they cost one round trip.
         let (rounded, prepared, plan) = tokio::join!(
             self.rounds_floats(),
-            self.client.prepare(text),
+            async { self.client().await.prepare(text).await },
             self.plan(text, use_cursor)
         );
         let prepared = match prepared {
@@ -614,7 +726,9 @@ impl Session {
                     limit = limit.filter(|_| !found);
                     if !owns_tx {
                         let release = format!("RELEASE SAVEPOINT {CURSOR}");
-                        self.exec(&release).await.map_err(|e| self.fail(e))?;
+                        if let Err(e) = self.exec(&release).await {
+                            return Err(self.failed_statement(false, e).await.into());
+                        }
                     }
                 }
                 // Declaring plans the query without running it, so running it now is safe.
@@ -691,7 +805,7 @@ impl Session {
         columns.iter().for_each(|column| unexplained(column.type_(), &mut ids));
         ids.retain(|id| !state.parts.contains_key(id));
         for id in ids {
-            let rows = self.client.query_typed(PARTS, &[(&id, Type::OID)]).await?;
+            let rows = self.client().await.query_typed(PARTS, &[(&id, Type::OID)]).await?;
             let types = rows.iter().filter_map(|row| Type::from_oid(row.try_get(0).ok()?));
             state.parts.insert(id, types.collect());
         }
@@ -702,7 +816,7 @@ impl Session {
     /// a change of this by itself.
     async fn rounds_floats(&self) -> bool {
         // It fails only in a failed transaction, where nothing can be read either.
-        let rows = self.client.query_typed("SHOW extra_float_digits", &[]).await;
+        let rows = self.client().await.query_typed("SHOW extra_float_digits", &[]).await;
         let digits = rows.ok().and_then(|rows| rows.first()?.try_get::<_, String>(0).ok());
         digits.and_then(|digits| digits.parse::<i32>().ok()).is_some_and(|digits| digits < 1)
     }
@@ -713,7 +827,7 @@ impl Session {
             return Ok(Vec::new());
         }
         // This protocol refuses text that holds several statements.
-        self.client.query_typed(&format!("EXPLAIN (VERBOSE, COSTS OFF) {text}"), &[]).await
+        self.client().await.query_typed(&format!("EXPLAIN (VERBOSE, COSTS OFF) {text}"), &[]).await
     }
 
     /// Whether a planned query may change data. Absent when it calls no volatile function.
@@ -733,7 +847,7 @@ impl Session {
                             OR proname <> ALL({HARMLESS}::name[]))
              FROM pg_catalog.pg_proc WHERE proname = ANY($1) AND provolatile = 'v'"
         );
-        let found = self.client.query_typed(&sql, &[(&names, Type::NAME_ARRAY)]).await?;
+        let found = self.client().await.query_typed(&sql, &[(&names, Type::NAME_ARRAY)]).await?;
         Ok(found.first().map(|row| row.try_get(0)).transpose()?.flatten())
     }
 
@@ -776,7 +890,7 @@ impl Session {
         columns: &[ColumnInfo],
         out: &Out,
     ) -> Result<(u64, End), Stop> {
-        let stream = self.client.simple_query_raw(text).await.map_err(|e| self.fail(e))?;
+        let stream = self.client().await.simple_query_raw(text).await.map_err(|e| self.fail(e))?;
         match self
             .read(state, stream, Page::default(), DIRECT_LIMIT, Some((index, columns)), out)
             .await
@@ -801,7 +915,8 @@ impl Session {
         // Every request is sent at once, so the steps do not wait for each other's replies.
         let mut streams = Vec::with_capacity(steps.len());
         for step in &steps {
-            streams.push(self.client.simple_query_raw(step).await.map_err(|e| self.fail(e))?);
+            streams
+                .push(self.client().await.simple_query_raw(step).await.map_err(|e| self.fail(e))?);
         }
         let mut page = Page::default();
         for stream in streams {
@@ -856,24 +971,24 @@ impl Session {
     }
 
     async fn exec(&self, text: &str) -> Result<(), tokio_postgres::Error> {
-        self.client.batch_execute(text).await
+        self.client().await.batch_execute(text).await
     }
 
     /// Ends a transaction that Rustgres opened.
     async fn roll_back(&self) {
-        self.clean_up("ROLLBACK").await;
+        let _ = self.clean_up("ROLLBACK").await;
     }
 
-    /// Runs a command that must not be stopped, and returns whether it worked.
-    async fn clean_up(&self, command: &str) -> bool {
-        // Postgres can deliver a cancel request twice. A late copy may stop the clean-up itself.
+    /// Runs a command that must not be stopped. A request to stop can begin right after this has
+    /// looked for one, so the command is repeated when it was stopped.
+    async fn clean_up(&self, command: &str) -> Result<(), tokio_postgres::Error> {
         for _ in 0..20 {
             match self.exec(command).await {
                 Err(e) if e.code() == Some(&SqlState::QUERY_CANCELED) => {}
-                result => return result.is_ok(),
+                result => return result,
             }
         }
-        false
+        self.exec(command).await
     }
 
     /// Undoes the `BEGIN` or savepoint made before declaring a cursor.
@@ -882,7 +997,7 @@ impl Session {
             true => "ROLLBACK".into(),
             false => undo_savepoint(),
         };
-        self.exec(&undo).await.map_err(|e| self.fail(e))
+        self.clean_up(&undo).await.map_err(|e| self.fail(e))
     }
 
     /// Cleans up after a failed statement: ends our own transaction, or marks the user's as failed.
@@ -900,7 +1015,7 @@ impl Session {
         match state.cursor.take().map(|cursor| cursor.holder) {
             Some(Holder::Rustgres) => self.roll_back().await,
             // It does not exist if the query itself failed.
-            Some(Holder::Complete) => drop(self.exec(&format!("CLOSE {CURSOR}")).await),
+            Some(Holder::Complete) => drop(self.clean_up(&format!("CLOSE {CURSOR}")).await),
             _ => self.set_tx(Tx::Failed),
         }
         fail
@@ -909,8 +1024,14 @@ impl Session {
     async fn close_cursor(&self, state: &mut State) -> Result<(), PgFail> {
         let Some(cursor) = state.cursor.take() else { return Ok(()) };
         let owns_tx = cursor.holder == Holder::Rustgres;
-        let close = if owns_tx { "COMMIT".into() } else { format!("CLOSE {CURSOR}") };
-        match self.exec(&close).await {
+        let close = format!("CLOSE {CURSOR}");
+        let closed = match cursor.holder {
+            // When this is stopped, the transaction is rolled back, and the statement has failed.
+            Holder::Rustgres => self.exec("COMMIT").await,
+            Holder::User => self.exec(&close).await,
+            Holder::Complete => self.clean_up(&close).await,
+        };
+        match closed {
             Ok(()) => Ok(()),
             Err(e) => Err(self.failed_statement(owns_tx, e).await),
         }
@@ -918,19 +1039,15 @@ impl Session {
 
     /// Stops work whose reader has gone, and waits until it has ended.
     async fn abandon(&self, state: &mut State) {
-        let _ = self.canceller.cancel().await;
-        // That request can get lost. This one has nothing in it that a repeated request could
-        // stop, and Postgres answers it as soon as the work has ended.
-        let ended = self.exec("");
-        let again = async {
-            tokio::time::sleep(CANCEL_AGAIN).await;
-            Stopped::ByUser
-        };
-        let _ = self.stop_when(again, ended).await;
+        drop(self.stop(Stopped::ByUser));
+        // That request can get lost, and then `stop_when` repeats it. This statement has nothing in
+        // it that a request could stop, so it does not wait for any. Postgres answers it as soon as
+        // the work has ended.
+        let _ = self.stop_when(pending(), self.unguarded.batch_execute("")).await;
         let check = match state.cursor.take().map(|cursor| cursor.holder) {
             Some(Holder::Rustgres) => return self.roll_back().await,
             Some(Holder::Complete) => {
-                let _ = self.exec(&format!("CLOSE {CURSOR}")).await;
+                let _ = self.clean_up(&format!("CLOSE {CURSOR}")).await;
                 return;
             }
             Some(Holder::User) => format!("CLOSE {CURSOR}"),
@@ -946,6 +1063,16 @@ impl Session {
     pub async fn rows(&self, result_id: u64, offset: u64, out: Out) {
         let state = &mut *self.start().await;
         let started = Instant::now();
+        let ready = tokio::select! {
+            ready = self.ready(state) => ready,
+            () = out.closed() => return,
+        };
+        if let Err(error) = ready {
+            let ms = started.elapsed().as_millis() as u64;
+            let _ = out.send(Event::Failed { index: 0, error, ms }).await;
+            let _ = out.send(Event::Tx { state: self.tx() }).await;
+            return;
+        }
         let result = async {
             self.use_cursor(state, result_id)?;
             self.exec(&format!("MOVE ABSOLUTE {offset} IN {CURSOR}"))
@@ -975,9 +1102,10 @@ impl Session {
     /// Counts all rows of an open result, which makes Postgres run the query to its end.
     pub async fn count(&self, result_id: u64) -> Result<u64, PgFail> {
         let state = &mut *self.start().await;
+        self.ready(state).await?;
         self.use_cursor(state, result_id)?;
         let count = format!("MOVE ABSOLUTE 0 IN {CURSOR}; MOVE FORWARD ALL IN {CURSOR}");
-        let messages = match self.client.simple_query(&count).await {
+        let messages = match self.client().await.simple_query(&count).await {
             Ok(messages) => messages,
             Err(e) => return Err(self.failed_page(state, self.fail(e)).await),
         };
@@ -993,6 +1121,7 @@ impl Session {
     /// The result stays open for longer than the download may take to begin.
     pub async fn prepare_export(&self, order: Order) -> Result<String, PgFail> {
         let state = &mut *self.start().await;
+        self.ready(state).await?;
         self.use_cursor(state, order.result_id)?;
         // The query itself may have changed the setting.
         if let Some(cursor) = state.cursor.as_mut().filter(|cursor| cursor.floats.contains(&true)) {
@@ -1022,11 +1151,21 @@ impl Session {
         let mut rows = 0;
         // A cancel would fail the user's transaction, and a lost network is no wish to lose it.
         let spare = state.cursor.as_ref().is_some_and(|cursor| cursor.holder == Holder::User);
+        let ready = tokio::select! {
+            ready = self.ready(state) => ready,
+            () = out.closed() => Ok(()),
+        };
         // The user may have stopped it while it waited for its turn.
         let ended = if out.is_closed() {
             // Nobody waited for its turn, so there is nothing to stop.
             Err(Stop::Closed)
-        } else if self.exports.stops() == stops {
+        } else if self.exports.stops() != stops {
+            Ok(false)
+        } else if let Err(fail) = ready {
+            // The result stays as it is.
+            ending.send_replace(Some(Exported { rows, error: Some(fail.message) }));
+            return;
+        } else {
             let work = self.write_rows(state, &order, &mut rows, &out);
             let hung_up = async {
                 if spare {
@@ -1036,15 +1175,7 @@ impl Session {
                 Stopped::HungUp
             };
             self.stop_when(hung_up, work).await
-        } else {
-            Ok(false)
         };
-        let stopped = self.stopped.borrow().is_some();
-        if stopped && !matches!(ended, Err(Stop::Fail(_))) {
-            // The export did not wait for Postgres, which must not stop the tab's next statement.
-            drop(self.cancelling.lock().await);
-            tokio::time::sleep(CANCEL_ARRIVES).await;
-        }
         let error = match ended {
             Ok(true) => None,
             Ok(false) => Some("The export was cancelled.".into()),
@@ -1079,7 +1210,8 @@ impl Session {
                 return Err(Stop::Closed);
             }
             let before = *rows;
-            let stream = self.client.simple_query_raw(&fetch).await.map_err(|e| self.fail(e))?;
+            let stream =
+                self.client().await.simple_query_raw(&fetch).await.map_err(|e| self.fail(e))?;
             let mut stream = pin!(stream);
             let mut wanted = true;
             while let Some(message) = stream.next().await {
@@ -1141,9 +1273,10 @@ impl Session {
         column: usize,
     ) -> Result<Option<String>, PgFail> {
         let state = &mut *self.start().await;
+        self.ready(state).await?;
         self.use_cursor(state, result_id)?;
         let fetch = format!("FETCH ABSOLUTE {} FROM {CURSOR}", row.saturating_add(1));
-        let messages = match self.client.simple_query(&fetch).await {
+        let messages = match self.client().await.simple_query(&fetch).await {
             Ok(messages) => messages,
             Err(e) => return Err(self.failed_page(state, self.fail(e)).await),
         };
@@ -1168,13 +1301,18 @@ impl Session {
     ) -> Result<String, PgFail> {
         let mut gone = pin!(gone);
         // Other work may keep this waiting for long enough that nobody wants the plan any more.
+        let begin = async {
+            let mut state = self.start().await;
+            self.ready(&mut state).await?;
+            Ok::<_, PgFail>(state)
+        };
         let mut state = tokio::select! {
             biased;
             () = &mut gone => {
                 let message = "Cancelled before this statement ran.";
                 return Err(PgFail::new(FailKind::Cancelled, message));
             }
-            state = self.start() => state,
+            state = begin => state?,
         };
         let state = &mut *state;
         let statements = sql::split(statement);
@@ -1188,11 +1326,13 @@ impl Session {
             Tx::Failed => return Err(rejected("Roll back the failed transaction first.")),
         };
         let guard = if owns_tx { "BEGIN".into() } else { format!("SAVEPOINT {CURSOR}") };
-        self.exec(&guard).await.map_err(|e| self.fail(e))?;
+        if let Err(e) = self.exec(&guard).await {
+            return Err(self.failed_statement(false, e).await);
+        }
         let prefix = if analyze { "EXPLAIN (ANALYZE, BUFFERS) " } else { "EXPLAIN " };
         // This protocol refuses text that holds several statements.
         let query = format!("{prefix}{}", statement.text);
-        let work = self.client.query_typed(&query, &[]);
+        let work = async { self.client().await.query_typed(&query, &[]).await };
         let gone = async {
             gone.await;
             Stopped::ByUser
@@ -1201,7 +1341,7 @@ impl Session {
         if owns_tx {
             self.roll_back().await;
         } else {
-            if !self.clean_up(&undo_savepoint()).await {
+            if self.clean_up(&undo_savepoint()).await.is_err() {
                 self.set_tx(Tx::Failed);
             }
         }
@@ -1221,6 +1361,7 @@ impl Session {
     pub async fn apply(&self, statements: &[String]) -> Result<(), ApplyFail> {
         let state = &mut *self.start().await;
         let error = |index| move |error: PgFail| ApplyFail::Error { index, error: Box::new(error) };
+        self.ready(state).await.map_err(error(0))?;
         self.close_cursor(state).await.map_err(error(0))?;
         if self.tx() != Tx::Auto {
             let message = "Commit or roll back the open transaction first.";
@@ -1228,7 +1369,7 @@ impl Session {
         }
         self.exec("BEGIN").await.map_err(|e| error(0)(self.fail(e)))?;
         for (index, statement) in statements.iter().enumerate() {
-            let failed = match self.client.simple_query(statement).await {
+            let failed = match self.client().await.simple_query(statement).await {
                 Ok(messages) => {
                     let one = |m: &_| matches!(m, SimpleQueryMessage::CommandComplete(1));
                     if messages.iter().any(one) {
@@ -1250,30 +1391,66 @@ impl Session {
         Ok(())
     }
 
-    /// Stops the running statement, if there is one, and all exports.
+    /// Stops the running statement, if there is one, and all exports. Fails when Postgres does not
+    /// answer within 10 seconds, and is asked again then for as long as the statement runs.
     pub async fn cancel(&self) -> Result<(), PgFail> {
         self.exports.give_up("The export was cancelled.");
-        let _cancelling = self.cancelling.lock().await;
-        // Postgres would apply a late request to whichever statement runs next.
+        // Counted before anything else, so that a statement that begins meanwhile waits for it.
+        let request = self.requests.begin();
         if !self.is_busy() {
             return Ok(());
         }
         self.set_stopped(Some(Stopped::ByUser));
-        self.ask_to_stop().await
+        self.ask_to_stop(request).await
     }
 
-    /// Asks Postgres to stop, unless it has nothing left to do. Without a request, none can arrive
-    /// too late and stop the next statement.
-    async fn ask_to_stop(&self) -> Result<(), PgFail> {
-        if self.postgres_done.load(Ordering::SeqCst) {
-            return Ok(());
+    /// Ends the session, because its tab was closed. Postgres rolls back an open transaction.
+    pub async fn leave(&self) {
+        tokio::select! {
+            biased;
+            _ = self.cancel() => {}
+            _ = self.state.lock() => {}
         }
-        self.canceller.cancel().await
+        // Commits what a query may have changed in ways that were not foreseen.
+        self.close_idle_cursor(Duration::ZERO).await;
+        // Whoever still waits for an answer to a request to stop would keep it open. Work that
+        // still runs has been told to stop, and ends it by itself.
+        if !self.is_busy() {
+            let reason = PgFail::new(FailKind::Connection, "The tab was closed.");
+            self.line.close(reason).await;
+        }
     }
 
-    /// Closes the open result when it has not been used for `limit`.
+    /// Tells the work why it has to stop, and asks Postgres to stop it. The request goes on when
+    /// nobody waits for it.
+    fn stop(&self, why: Stopped) -> impl Future<Output = Result<(), PgFail>> + use<> {
+        // In this order. Whoever sees the stop goes on to something that must not be stopped.
+        let request = self.requests.begin();
+        self.set_stopped(Some(why));
+        self.ask_to_stop(request)
+    }
+
+    /// Asks Postgres to stop, unless it has nothing to do that may be stopped.
+    fn ask_to_stop(&self, request: Request) -> impl Future<Output = Result<(), PgFail>> + use<> {
+        let is_done = self.postgres_done.load(Ordering::SeqCst);
+        let sent = (!is_done).then(|| self.requests.send(request));
+        async move {
+            match sent {
+                Some(sent) => sent.await,
+                None => Ok(()),
+            }
+        }
+    }
+
+    /// Closes the open result when it has not been used for `limit`. Leaves it open when that would
+    /// have to wait for a request to stop, or could be stopped by one.
     pub async fn close_idle_cursor(&self, limit: Duration) {
         let Ok(mut state) = self.state.try_lock() else { return };
+        // In this order, because a cancel counts its request before it looks at this.
+        self.postgres_done.store(true, Ordering::SeqCst);
+        if self.requests.are_under_way() || self.requests.doubt().is_some() {
+            return;
+        }
         if state.cursor.as_ref().is_some_and(|cursor| cursor.last_used.elapsed() >= limit) {
             let _ = self.close_cursor(&mut state).await;
         }
@@ -1319,8 +1496,7 @@ impl Session {
                 fail.message = "The statement was cancelled.".into();
             }
             Some(Stopped::AfterMs(ms)) => {
-                let seconds = ms as f64 / 1000.0;
-                fail.message = format!("Stopped after {seconds} s, the time limit in Settings.");
+                fail.message = too_long(ms);
             }
             Some(Stopped::HungUp) => {
                 fail.kind = FailKind::Cancelled;
@@ -1345,6 +1521,10 @@ fn tell_rounded(columns: &mut [ColumnInfo], floats: &[bool], rounded: bool) {
 fn opens_transaction(statement: &Statement) -> bool {
     matches!(statement.kind, Kind::Cursor | Kind::Direct)
         && !sql::refuses_transaction(&statement.text)
+}
+
+fn too_long(ms: u64) -> String {
+    format!("Stopped after {} s, the time limit in Settings.", ms as f64 / 1000.0)
 }
 
 /// Ends the savepoint that guards the user's transaction, and undoes what came after it.
