@@ -257,6 +257,37 @@ async fn a_slow_look_at_a_table_leaves_the_session_of_a_later_request() {
     .await;
 }
 
+/// The settings are right again before the next request, but the import is gone.
+#[tokio::test]
+async fn an_import_that_was_undone_says_why_when_the_change_was_taken_back() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int)").await.unwrap();
+        let (app, id) = connected(&db).await;
+        let import = begin_import(&app, &id).await;
+        app.put_bytes(&format!("{import}/chunks/0"), "a\n1\n").await.ok();
+        let mut settings = form(&db);
+        settings["readOnly"] = json!(true);
+        put(&app, &id, &settings).await;
+        until(&client, NO_CONNECTION).await;
+        put(&app, &id, &form(&db)).await;
+        let message = "The connection's settings were changed, so the import was undone.";
+        for _ in 0..2 {
+            let part = app.put_bytes(&format!("{import}/chunks/1"), "2\n").await;
+            let finish = app.post(&format!("{import}/finish"), json!({ "parts": 1 })).await;
+            for refused in [part, finish] {
+                assert_eq!(
+                    (refused.status.as_u16(), &refused.json()["error"]["message"]),
+                    (410, &json!(message))
+                );
+            }
+        }
+        app.delete(&import).await.ok();
+        assert!(client.query("select from t", &[]).await.unwrap().is_empty());
+    })
+    .await;
+}
+
 /// Its settings are right again when the part ends.
 #[tokio::test]
 async fn an_import_goes_on_when_a_change_was_taken_back() {
