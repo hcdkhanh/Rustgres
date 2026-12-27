@@ -70,6 +70,8 @@ struct Between {
     /// How many of the next connections are held back until `let_go`.
     held: Arc<AtomicUsize>,
     go: Arc<Notify>,
+    /// Tells that one of those has ended.
+    through: Arc<Notify>,
     /// Goes up when the connections that are open now have to stand still, until `thaw`.
     frozen: watch::Sender<usize>,
     thawed: Arc<Notify>,
@@ -94,12 +96,13 @@ impl Between {
             held: held.clone(),
             go: go.clone(),
             frozen: watch::Sender::new(0),
+            through: Arc::default(),
             thawed: Arc::default(),
             stuck: Arc::default(),
             asked: asked.clone(),
         };
         let (freeze, stuck) = (between.frozen.clone(), between.stuck.clone());
-        let thawed = between.thawed.clone();
+        let (thawed, through) = (between.thawed.clone(), between.through.clone());
         tokio::spawn(async move {
             loop {
                 let (mut from, _) = listener.accept().await.unwrap();
@@ -118,6 +121,7 @@ impl Between {
                 let wait = held.try_update(Ordering::SeqCst, Ordering::SeqCst, less).is_ok();
                 let (host, go) = (host.clone(), go.clone());
                 let (stuck, thawed) = (stuck.clone(), thawed.clone());
+                let through = through.clone();
                 let mut frozen = freeze.subscribe();
                 tokio::spawn(async move {
                     if wait {
@@ -126,7 +130,12 @@ impl Between {
                     let mut to = TcpStream::connect((host.as_str(), port)).await.unwrap();
                     loop {
                         tokio::select! {
-                            _ = copy_bidirectional(&mut from, &mut to) => return,
+                            _ = copy_bidirectional(&mut from, &mut to) => {
+                                if wait {
+                                    through.notify_one();
+                                }
+                                return;
+                            }
                             _ = frozen.changed() => {}
                         }
                         // Nothing means that it was closed.
@@ -195,6 +204,15 @@ fn start(session: &Arc<Session>, script: &'static str, options: Options) -> mpsc
     let session = session.clone();
     tokio::spawn(async move { session.run(script, options, out).await });
     events
+}
+
+/// The client library tells Postgres by itself that it needs a statement no more, which can come
+/// after the end of a run. Everything goes in order, so nothing is left to come after this.
+async fn be_quiet(session: &Session, out: &Output) {
+    let columns = out.all("columns");
+    if let Some(result) = columns.last().and_then(|event| event["resultId"].as_u64()) {
+        session.count(result).await.unwrap();
+    }
 }
 
 /// Everything that the script sends, up to its end.
@@ -615,7 +633,10 @@ async fn waiting_for_the_results_of_other_tabs_can_be_stopped() {
             let saved = app.post("/api/connections", form(&between.db)).await.ok().json();
             let run = |script: &str| json!({ "connectionId": saved["id"], "script": script });
             let open = run("select generate_series(1, 600)");
-            app.post("/api/tabs/other/run", open).await.ok().lines().ok();
+            let out = app.post("/api/tabs/other/run", open).await.ok().lines().ok();
+            // As in `be_quiet`.
+            let result = &out.one("columns")["resultId"];
+            app.get(&format!("/api/tabs/other/results/{result}/count")).await.ok();
             between.freeze();
             let drops = tokio::spawn({
                 let (app, body) = (app.clone(), run("drop table kept"));
@@ -651,6 +672,7 @@ async fn a_statement_that_waits_for_an_unused_result_to_close_can_be_stopped() {
         let between = Between::new(db, SslMode::Disable).await;
         let s = between.session().await;
         let out = run(&s, "select generate_series(1, 600)").await;
+        be_quiet(&s, &out).await;
         let result = out.one("columns")["resultId"].as_u64().unwrap();
         between.freeze();
         let closing = tokio::spawn({
@@ -698,8 +720,8 @@ async fn a_stop_before_the_statement_itself_is_sent_is_enough() {
         // What comes first, and the statement.
         let scripts = [
             ("select generate_series(1, 600)", "drop table kept"),
-            ("select 1", "drop table kept"),
-            ("select 1", "select writes()"),
+            ("rollback", "drop table kept"),
+            ("rollback", "select writes()"),
             ("begin", "drop table kept"),
             ("begin", "select writes()"),
             ("begin; select generate_series(1, 600)", "drop table kept"),
@@ -710,7 +732,7 @@ async fn a_stop_before_the_statement_itself_is_sent_is_enough() {
                 let what = format!("{first}, {script}, {early:?}");
                 let between = Between::new(db.clone(), SslMode::Disable).await;
                 let s = between.session().await;
-                run(&s, first).await.ok();
+                be_quiet(&s, &run(&s, first).await.ok()).await;
                 let tx = s.tx();
                 between.freeze();
                 let limit = matches!(early, Early::Limit).then_some(100);
@@ -728,6 +750,7 @@ async fn a_stop_before_the_statement_itself_is_sent_is_enough() {
                             sleep(Duration::from_millis(5)).await;
                         }
                         between.let_go();
+                        between.through.notified().await;
                     }
                     Early::Leave => drop(kept.take()),
                 }
@@ -742,7 +765,8 @@ async fn a_stop_before_the_statement_itself_is_sent_is_enough() {
                 }
                 // The tab works, and a transaction is as it was.
                 let next = timeout(LATE, run(&s, "select to_regclass('kept')")).await;
-                assert_eq!(next.expect(&what).ok().rows(), [&json!(["kept"])], "{what}");
+                let next = next.expect(&what);
+                assert_eq!(next.rows(), [&json!(["kept"])], "{what}: {next:?}");
                 assert_eq!(s.tx(), tx, "{what}");
                 if tx == Tx::Open {
                     run(&s, "commit").await.ok();
@@ -759,11 +783,11 @@ async fn a_stop_before_the_statement_itself_is_sent_is_enough() {
 #[tokio::test]
 async fn a_plan_that_is_stopped_early_is_not_made() {
     both(|db| async move {
-        for first in ["select generate_series(1, 600)", "select 1", "begin"] {
+        for first in ["select generate_series(1, 600)", "rollback", "begin"] {
             for leaves in [false, true] {
                 let between = Between::new(db.clone(), SslMode::Disable).await;
                 let s = between.session().await;
-                run(&s, first).await.ok();
+                be_quiet(&s, &run(&s, first).await.ok()).await;
                 let tx = s.tx();
                 between.freeze();
                 let (browser, gone) = oneshot::channel::<()>();
@@ -1106,7 +1130,10 @@ async fn an_import_that_cannot_be_stopped_is_given_up() {
         import.part(0, b"a\n1\n").await.unwrap();
         between.be_silent(usize::MAX);
         let cancel = async {
-            until(&client, &running("INSERT INTO")).await;
+            // Not only until it is prepared, because the import can still end by itself then.
+            let waits = "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+                AND state = 'active' AND wait_event = 'advisory')";
+            until(&client, waits).await;
             import.cancel().await
         };
         let ended = timeout(LATE, async { tokio::join!(import.finish(1), cancel) }).await;
