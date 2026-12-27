@@ -1,5 +1,5 @@
-//! What becomes of everything that is open on a saved connection when that is changed. The tests
-//! with an SSH server are in `ssh_sharing.rs`.
+//! What becomes of everything that is open on a saved connection when that is changed or deleted.
+//! The tests with an SSH server are in `ssh_sharing.rs`.
 
 mod common;
 
@@ -246,6 +246,77 @@ async fn an_import_goes_on_when_a_change_was_taken_back() {
         sleep(Duration::from_millis(300)).await;
         entry.import.part(1, b"2\n").await.unwrap();
         assert_eq!(entry.import.finish(2).await.unwrap().inserted, 2);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn deleting_a_connection_closes_every_session_of_it() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int)").await.unwrap();
+        let (app, id) = connected(&db).await;
+        let other = app.post("/api/connections", form(&db)).await.ok().json();
+        let other = other["id"].as_str().unwrap();
+        // The browser has saved none of these tabs.
+        run(&app, &id, "open", "begin; insert into t values (1)").await.ok();
+        open(&app, &id, "idle").await;
+        run(&app, other, "other", "create temp table mine as select 1").await.ok();
+        // This one has moved to the other connection, which the store does not know yet.
+        let tab = json!({ "connectionId": id, "title": "query1", "sql": "", "position": 0,
+            "revision": 0 });
+        app.put("/api/tabs/moved", tab).await.ok();
+        run(&app, other, "moved", "create temp table mine as select 1").await.ok();
+        let busy = run(&app, &id, "busy", "do $$ begin perform pg_sleep(60); end $$");
+        let delete = async {
+            until(&client, &running("pg_sleep(60)")).await;
+            app.delete(&format!("/api/connections/{id}")).await.ok();
+        };
+        let (busy, ()) = tokio::join!(busy, delete);
+        assert_eq!(busy.one("failed")["error"]["sqlstate"], "57014");
+        until(&client, &connections(2)).await;
+        for tab in ["other", "moved"] {
+            run(&app, other, tab, "select * from mine").await.ok();
+        }
+    })
+    .await;
+}
+
+/// The deletion cannot see them yet.
+#[tokio::test]
+async fn what_was_opening_when_the_connection_was_deleted_is_refused() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int)").await.unwrap();
+        let mut settings = form(&db);
+        (settings["host"], settings["port"]) = (json!("127.0.0.1"), json!(slow_way(&db).await));
+        let app = App::new().login().await;
+        let saved = app.post("/api/connections", settings).await.ok().json();
+        let id = saved["id"].as_str().unwrap();
+        let delete = async {
+            sleep(Duration::from_millis(400)).await;
+            app.delete(&format!("/api/connections/{id}")).await.ok();
+        };
+        let tree = format!("/api/connections/{id}/catalog/schemas");
+        let imports = format!("/api/connections/{id}/imports");
+        let script = json!({ "connectionId": id, "script": "insert into t values (1)" });
+        let (run, tree, import, ()) = tokio::join!(
+            app.post("/api/tabs/t/run", script),
+            app.get(&tree),
+            app.post(&imports, same("csv", "t", &["a"])),
+            delete
+        );
+        for refused in [run, tree] {
+            assert_eq!(refused.status, 404);
+            assert_eq!(refused.json()["error"]["message"], "The connection was not found.");
+        }
+        let message = "The connection was deleted, so the import was undone.";
+        assert_eq!(
+            (import.status.as_u16(), &import.json()["error"]["message"]),
+            (410, &json!(message))
+        );
+        until(&client, NO_CONNECTION).await;
+        assert!(client.query("select from t", &[]).await.unwrap().is_empty());
     })
     .await;
 }

@@ -11,6 +11,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::{Duration, Instant},
 };
+use tokio::task::JoinSet;
 
 /// How long to wait before looking again whether a session with earlier settings is still in use.
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
@@ -215,10 +216,22 @@ impl Registry {
             tabs.entries.remove(tab)
         };
         if let Some(entry) = entry {
-            let _ = entry.session.cancel().await;
-            // Commits what a query may have changed in ways that were not foreseen.
-            entry.session.close_idle_cursor(Duration::ZERO).await;
+            end(entry.session).await;
         }
+    }
+
+    /// Ends every session of a connection that was deleted. All together, because each may wait for
+    /// a server that does not answer.
+    pub async fn close_all(&self, connection: &str) {
+        let mut ending = JoinSet::new();
+        lock(&self.entries).entries.retain(|_, entry| {
+            let keep = entry.connection != connection;
+            if !keep {
+                ending.spawn(end(entry.session.clone()));
+            }
+            keep
+        });
+        ending.join_all().await;
     }
 
     /// Closes the sessions that were opened with other settings than the connection has now, each as
@@ -251,6 +264,12 @@ impl Registry {
             session.close_idle_cursor(Duration::ZERO).await;
         }
     }
+}
+
+async fn end(session: Arc<Session>) {
+    let _ = session.cancel().await;
+    // Commits what a query may have changed in ways that were not foreseen.
+    session.close_idle_cursor(Duration::ZERO).await;
 }
 
 fn lock(entries: &Entries) -> MutexGuard<'_, Tabs> {
