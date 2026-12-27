@@ -230,6 +230,10 @@ fn check_writable(dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pg::tunnel::host_key;
+
+    const HOST_KEY: &str = "ssh-ed25519 \
+    AAAAC3NzaC1lZDI1NTE5AAAAIK8xbCeNe2XJ8HXTPB/Gar95nRcc+NeRsltOoEnWjjXS";
 
     /// The image has no folder for them. Only large data needs one, and only there is it missed.
     #[test]
@@ -240,5 +244,53 @@ mod tests {
         // It counts for the whole process, so it can be the folder of another test.
         let folder: String = store.db().query_row(ask, [], |row| row.get(0)).unwrap();
         assert!(!folder.is_empty());
+    }
+
+    #[test]
+    fn every_secret_of_every_connection_needs_the_key() {
+        let text = || Some(Secret::from("x"));
+        let kinds = [
+            (SshLogin::Password, Secrets { password: text(), ..Secrets::default() }),
+            (SshLogin::Password, Secrets { ssh_password: text(), ..Secrets::default() }),
+            (SshLogin::Key, Secrets { private_key: text(), ..Secrets::default() }),
+        ];
+        for (login, secrets) in kinds {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(dir.path(), None).unwrap();
+            store.save_connection(&connection("a", None), &Secrets::default()).unwrap();
+            store.save_connection(&connection("b", Some(login)), &secrets).unwrap();
+            assert!(!store.has_unreadable_secrets().unwrap());
+            drop(store);
+            std::fs::remove_file(dir.path().join("key")).unwrap();
+            let store = Store::open(dir.path(), None).unwrap();
+            assert!(store.has_unreadable_secrets().unwrap());
+        }
+    }
+
+    fn connection(id: &str, login: Option<SshLogin>) -> SavedConnection {
+        SavedConnection {
+            id: id.into(),
+            name: id.into(),
+            host: "db".into(),
+            port: 5432,
+            database: "shop".into(),
+            user: "ana".into(),
+            ssl_mode: SslMode::Disable,
+            ca_cert: None,
+            read_only: false,
+            color: None,
+            default_schema: None,
+            has_password: false,
+            ssh: login.map(|login| SavedSsh {
+                host: "bastion".into(),
+                port: 22,
+                user: "ana".into(),
+                login,
+                approved: Some(host_key::read(HOST_KEY).unwrap()),
+                has_password: false,
+                has_private_key: false,
+                has_passphrase: false,
+            }),
+        }
     }
 }
