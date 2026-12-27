@@ -168,6 +168,13 @@ test("what is shown has the focus when a tab is closed or opened by keyboard", a
   await page.keyboard.press("Enter");
   await expect(tab(page, "one")).toHaveCount(0);
   await expect(tab(page, "two")).toBeFocused();
+  // It stays there when the rows of the shown table are read again.
+  const again = page.waitForResponse("**/table");
+  await button(page, "Refresh results").evaluate((refresh: HTMLButtonElement) => refresh.click());
+  await (await again).finished();
+  await expect(button(page, "Refresh results")).toBeEnabled();
+  await drawn(page);
+  await expect(tab(page, "two")).toBeFocused();
 
   await tab(page, "query1").click();
   await expect(editor(page)).toBeFocused();
@@ -205,4 +212,58 @@ test("rows that arrive late do not take the focus from another tab", async ({ wo
   await expect(cells(page).first()).toBeVisible();
   await expect(button(page, "New tab")).toBeFocused();
   await expect(alert(page)).toHaveCount(0);
+});
+
+test("the table has the focus after the way back from the connection form", async ({ workspace: page, backend }) => {
+  await open(page, backend, ["one"]);
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("add connection");
+  await page.keyboard.press("Enter");
+  await button(page, "Cancel").focus();
+  await page.keyboard.press("Enter");
+  await expect(cell(page, "in one")).toBeVisible();
+  await expect(grid(page)).toBeFocused();
+});
+
+test("a button that rests does nothing", async ({ workspace: page }) => {
+  await editor(page).fill("select pg_sleep(1.5)");
+  await starts(page, "Run").click();
+  const explain = button(page, "Explain");
+  await explain.focus();
+  await expect(explain).toBeDisabled();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await expect(explain).toBeFocused();
+  await expect(explain).toBeEnabled();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("menu")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(explain).toBeFocused();
+});
+
+test("the button that reads a diagram again keeps the focus, and reads it once", async ({ workspace: page, backend }) => {
+  await open(page, backend, ["one"]);
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("diagram of the default");
+  await page.keyboard.press("Enter");
+  const refresh = button(page, "Refresh diagram");
+  await expect(refresh).toBeEnabled();
+  let asked = 0;
+  let release = () => {};
+  const held = new Promise<void>((done) => (release = done));
+  await page.route("**/diagram?**", async (route) => {
+    asked++;
+    await held;
+    await route.continue();
+  });
+  await refresh.focus();
+  await page.keyboard.press("Enter");
+  await expect(refresh).toBeDisabled();
+  await drawn(page);
+  await expect(refresh).toBeFocused();
+  await page.keyboard.press("Enter");
+  release();
+  await expect(refresh).toBeEnabled();
+  await expect(refresh).toBeFocused();
+  expect(asked).toBe(1);
 });

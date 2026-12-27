@@ -61,8 +61,9 @@ export function keepFocus(area: () => HTMLElement, tab: () => Tab) {
 }
 
 /**
- * Gives the focus to the tab that is shown when what had it is gone: the content of the tab before, or a tab that
- * was closed. Once a table that was switched to has its rows, they get it. The SQL editor takes it by itself.
+ * Gives the focus to the tab that is shown when what had it is gone: the content of the tab before, a tab that
+ * was closed, or the connection form. Once a table that was switched to has its rows, they get it. The SQL
+ * editor takes it by itself.
  */
 export function followTab(active: () => Tab | undefined, count: () => number) {
   let before: Tab | undefined;
@@ -73,10 +74,8 @@ export function followTab(active: () => Tab | undefined, count: () => number) {
     const tab = active();
     void count();
     const switched = before !== tab;
-    const first = !before;
     before = tab;
-    // Opening the page does not move the focus.
-    if (!tab || first || document.activeElement !== document.body) return;
+    if (!tab || document.activeElement !== document.body) return;
     const button = document.getElementById(`tab-${tab.id}`);
     ignoreHeldKey();
     button?.focus();
