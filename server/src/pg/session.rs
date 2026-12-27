@@ -55,6 +55,9 @@ const HARMLESS: &str = "'{random,random_normal,gen_random_uuid,uuidv4,uuidv7,clo
 /// What a plan shows instead of the names of volatile functions: the user's operators, and the types
 /// that the user's casts lead to. Postgres has no such operators and casts of its own.
 ///
+/// A plan does not show an implicit cast that is a whole output column, nor the operator that
+/// `NULLIF`, `IS DISTINCT FROM` and `CASE x WHEN` compare with.
+///
 /// This is asked for every query. Joins would take Postgres twice as long to plan.
 const UNNAMED: &str = "
     SELECT oprname::text FROM pg_catalog.pg_operator WHERE oid >= 16384

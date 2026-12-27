@@ -299,8 +299,8 @@ other sites.
   The rows are kept instead when the query calls a `VOLATILE` function, also
   through an operator or a cast that you wrote. A function that is declared
   `STABLE` or `IMMUTABLE` by mistake, although it calls `random()` for example,
-  shows other values then. So does a `VOLATILE` function in a cast that Postgres
-  adds by itself.
+  shows other values then. So does a `VOLATILE` cast that Postgres adds by
+  itself in a few places, such as a `UNION`.
 - **Closing the browser ends its sessions** after 10 minutes, and rolls back
   open transactions. The text of your tabs is kept.
 - **Editing needs a primary key**, and is off while a tab has a transaction that
