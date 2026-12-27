@@ -78,8 +78,16 @@ struct Tabs {
     entries: HashMap<String, Entry>,
     /// Tabs that have no session any more, though the user did not end it.
     gone: HashMap<String, Gone>,
+    /// Sessions whose tab got another one while something may still use them.
+    left: Vec<Left>,
     /// How many requests have asked for a session.
     asked: u64,
+}
+
+struct Left {
+    tab: String,
+    connection: String,
+    session: Weak<Session>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,6 +102,14 @@ enum Gone {
 }
 
 impl Tabs {
+    /// Takes out the sessions that the condition chooses by their tab and connection.
+    fn take(&mut self, chosen: impl Fn(&str, &str) -> bool) -> Vec<Arc<Session>> {
+        let open = self.entries.extract_if(|tab, entry| chosen(tab, &entry.connection));
+        let open = open.map(|(_, entry)| entry.session);
+        let left = self.left.extract_if(.., |left| chosen(&left.tab, &left.connection));
+        open.chain(left.filter_map(|left| left.session.upgrade())).collect()
+    }
+
     fn next(&mut self, tab: &str, connection: &str, config: &ConnConfig) -> Result<Next, PgFail> {
         // Says once that a transaction was lost. The next statement was perhaps meant for it, so
         // that must not run on a new connection unless the user allows it.
@@ -122,6 +138,12 @@ impl Tabs {
                 true => entry.has_transaction(),
                 false => entry.session.tx() != Tx::Auto,
             };
+            self.left.retain(|left| left.session.strong_count() > 0);
+            self.left.push(Left {
+                tab: tab.to_owned(),
+                connection: entry.connection.clone(),
+                session: Arc::downgrade(&entry.session),
+            });
             self.entries.remove(tab);
             return match lost_transaction {
                 true => lost(PgFail::new(FailKind::Connection, CHANGED)),
@@ -141,6 +163,12 @@ impl Tabs {
 }
 
 type Entries = Mutex<Tabs>;
+
+/// Ends them all together, because each may wait for a server that does not answer.
+async fn end(sessions: Vec<Arc<Session>>, why: &'static str) {
+    let end = |session: Arc<Session>| async move { session.end(why).await };
+    sessions.into_iter().map(end).collect::<JoinSet<()>>().join_all().await;
+}
 
 /// What a tab's next statement should use.
 enum Next {
@@ -242,29 +270,18 @@ impl Registry {
 
     /// Ends the tab's session. Postgres rolls back any open transaction.
     pub async fn close(&self, tab: &str) {
-        let entry = {
+        let sessions = {
             let mut tabs = lock(&self.entries);
             tabs.gone.remove(tab);
-            tabs.entries.remove(tab)
+            tabs.take(|id, _| id == tab)
         };
-        if let Some(entry) = entry {
-            entry.session.end(CLOSED).await;
-        }
+        end(sessions, CLOSED).await;
     }
 
-    /// Ends every session of a connection that was deleted. All together, because each may wait for
-    /// a server that does not answer.
+    /// Ends every session of a connection that was deleted.
     pub async fn close_all(&self, connection: &str) {
-        let mut ending = JoinSet::new();
-        lock(&self.entries).entries.retain(|_, entry| {
-            let keep = entry.connection != connection;
-            if !keep {
-                let session = entry.session.clone();
-                ending.spawn(async move { session.end(DELETED).await });
-            }
-            keep
-        });
-        ending.join_all().await;
+        let sessions = lock(&self.entries).take(|_, of| of == connection);
+        end(sessions, DELETED).await;
     }
 
     /// Closes the sessions that were opened with other settings than the connection has now, each as

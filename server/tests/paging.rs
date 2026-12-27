@@ -379,6 +379,28 @@ async fn nothing_begins_on_a_session_that_has_ended() {
     .await;
 }
 
+/// The tab has another session by then, but the statement still holds the earlier one.
+#[tokio::test]
+async fn what_a_tab_left_behind_ends_with_the_tab_or_the_connection() {
+    both(|db| async move {
+        for how in ["close the tab", "delete the connection"] {
+            let r = registry(60_000, 60_000);
+            let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
+            let slow = tokio::spawn(async move { run(&s, "select pg_sleep(30)").await });
+            sleep(Duration::from_millis(300)).await;
+            r.get_or_open("tab", "copy", &db.config).await.unwrap();
+            match how {
+                "close the tab" => r.close("tab").await,
+                _ => r.close_all("shop").await,
+            }
+            let out = timeout(Duration::from_secs(3), slow).await.expect(how).unwrap();
+            assert_eq!(out.one("failed")["error"]["sqlstate"], "57014");
+            assert_eq!(r.get("tab").is_some(), how == "delete the connection");
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn sessions_are_reused_only_for_the_same_connection() {
     both(|mut db| async move {
