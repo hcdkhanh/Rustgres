@@ -51,9 +51,10 @@ impl Response {
             .unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&self.body)))
     }
 
+    #[track_caller]
     pub fn lines(&self) -> super::Output {
         let lines = self.body.split(|b| *b == b'\n').filter(|line| !line.is_empty());
-        super::Output(lines.map(|line| serde_json::from_slice(line).unwrap()).collect())
+        super::Output::new(lines.map(|line| serde_json::from_slice(line).unwrap()).collect())
     }
 
     #[track_caller]
