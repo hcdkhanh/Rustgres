@@ -464,6 +464,8 @@ test("what a file lacks since the rows were read again is seen before it is save
   await page.keyboard.up("Enter");
   await expect(panel).toContainText("The file has at most 1,000 rows, because of the row limit in Settings.");
   await expect(next).toHaveText("The rows were read again. Look at what is new above, then export them.");
+  // What was selected before could be other rows now.
+  await expect(panel.getByRole("group", { name: "Rows" })).toHaveCount(0);
   expect(files).toEqual([]);
   const file = await saved(page, () => button(page, "Export").click());
   expect(file.text.split("\r\n")).toHaveLength(1002);
