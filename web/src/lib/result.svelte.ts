@@ -146,8 +146,9 @@ export class Result {
       if (Array.isArray(event)) rows.push(event);
       else if (event.type === "tx") tab.tx = event.state;
       else if (event.type === "failed") {
-        this.expired = true;
         const { kind, message } = event.error;
+        // A page is rejected only for the moment, and the result stays open.
+        this.expired ||= kind !== "rejected";
         throw new ApiFail(422, kind === "expired" ? "expired" : "postgres", message, event.error);
       }
     }
@@ -164,7 +165,7 @@ export class Result {
       const { count } = await tab.waitFor(api<{ count: number }>("GET", path));
       this.total = this.known = count;
     } catch (e) {
-      if (e instanceof ApiFail && e.pg) this.expired = true;
+      if (e instanceof ApiFail && e.pg && e.pg.kind !== "rejected") this.expired = true;
       throw e;
     }
   }

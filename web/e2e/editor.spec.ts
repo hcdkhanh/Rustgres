@@ -88,9 +88,34 @@ test("Escape cancels a running query", async ({ workspace: page }) => {
   await page.waitForTimeout(500);
   const began = Date.now();
   await page.keyboard.press("Escape");
-  await expect(status(page)).not.toContainText("Running");
+  await expect(status(page)).not.toContainText(/Running|Stopping/);
   expect(Date.now() - began).toBeLessThan(2000);
   await expect(page.getByRole("alert")).toContainText("statement was cancelled");
+});
+
+test("a stop that takes a while shows, also after it has failed once", async ({ workspace: page }) => {
+  let answer = () => {};
+  const asked = new Promise<void>((resolve) => {
+    void page.route("**/cancel", async (route) => {
+      resolve();
+      await new Promise<void>((go) => (answer = go));
+      const error = { code: "postgres", message: "db:5432 did not answer in 10 seconds.", pg: null };
+      await route.fulfill({ status: 422, json: { error } });
+    });
+  });
+  await runAll(page, "select pg_sleep(30)");
+  await expect(status(page)).toContainText("Running");
+  await page.keyboard.press("Escape");
+  await asked;
+  await expect(status(page)).toContainText("Stopping");
+  answer();
+  await expect(page.getByText("db:5432 did not answer in 10 seconds.")).toBeVisible();
+  await expect(status(page)).toContainText("Stopping");
+  await page.unroute("**/cancel");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("alert").filter({ hasText: "statement was cancelled" })).toBeVisible();
+  await runAll(page, "select pg_sleep(1)");
+  await expect(status(page)).toContainText("Running");
 });
 
 test("an open transaction can be committed or rolled back", async ({ workspace: page, backend }) => {

@@ -67,6 +67,8 @@ export class Tab {
   /** Whether the last run was stopped by the user. */
   cancelled = $state(false);
   exporting = $state(false);
+  /** Whether the user has stopped what goes on, which can take the server a while. */
+  stopping = $state(false);
   /** Whether the user has closed it. */
   closed = false;
   /** Set while the server checks an export whose download would follow. */
@@ -407,15 +409,26 @@ export class Tab {
 
   async cancel() {
     if (this.importing?.busy) return this.importing.cancel();
-    if (this.exporting) {
-      this.stopExport?.();
-      await api("POST", `/tabs/${this.id}/cancel`);
+    this.stopping = true;
+    try {
+      if (this.exporting) {
+        this.stopExport?.();
+        await api("POST", `/tabs/${this.id}/cancel`);
+      }
+      // A request that arrives before the statement starts has no effect, so repeat it.
+      while (this.running || this.waiting) {
+        await api("POST", `/tabs/${this.id}/cancel`);
+        for (let i = 0; i < 20 && (this.running || this.waiting); i++) await soon();
+      }
+    } finally {
+      void this.stopped();
     }
-    // A request that arrives before the statement starts has no effect, so repeat it.
-    while (this.running || this.waiting) {
-      await api("POST", `/tabs/${this.id}/cancel`);
-      for (let i = 0; i < 20 && (this.running || this.waiting); i++) await new Promise((resolve) => setTimeout(resolve, 10));
-    }
+  }
+
+  /** Waits for the end of what goes on. After an error, the server still tries to stop it. */
+  private async stopped() {
+    while (this.canStop) await soon();
+    this.stopping = false;
   }
 
   /** Counts `work` as loading, which can be cancelled. */
@@ -437,6 +450,8 @@ export class Tab {
     await this.table?.load();
   }
 }
+
+const soon = () => new Promise((resolve) => setTimeout(resolve, 10));
 
 /** Commands that count rows without returning any. */
 const COUNTED = /^(insert|update|delete|merge|with|select|move|refresh)\b/i;

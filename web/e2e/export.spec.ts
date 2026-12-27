@@ -576,6 +576,6 @@ test("Stop works at once while three tabs export", async ({ workspace: page }) =
   // Not before Postgres works on it.
   await page.waitForTimeout(500);
   await page.keyboard.press("Escape");
-  await expect(status(page)).not.toContainText("Exporting", { timeout: 3_000 });
+  await expect(status(page)).not.toContainText(/Exporting|Stopping/, { timeout: 3_000 });
   await expect(page.getByRole("alert")).toContainText("query3.csv is incomplete");
 });
