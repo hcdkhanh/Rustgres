@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
 import { expect, test } from "./fixtures";
-import { button, cell, command, editor, exportPanel, expire, run, setting, status, treeItem } from "./helpers";
+import { button, cell, command, editor, exportPanel, expire, menuItem, run, setting, status, treeItem } from "./helpers";
 
 /** What the browser saves when this is done. */
 async function saved(page: Page, act: () => Promise<unknown>) {
@@ -96,7 +96,7 @@ test("a format is chosen and exported by keyboard, and offered first the next ti
     await page.keyboard.press("Enter");
     // It starts with the format of the last time, which has the focus.
     const panel = page.getByRole("dialog", { name: "Export query1" });
-    await expect(panel.getByRole("radio", { checked: true })).toBeFocused();
+    await expect(panel.getByRole("group", { name: "Format" }).getByRole("radio", { checked: true })).toBeFocused();
     if (key) await page.keyboard.press(key);
     const file = await saved(page, () => page.keyboard.press("Enter"));
     expect(file.name).toBe(name);
@@ -401,7 +401,8 @@ for (const [how, sql, says, rows] of [
     }
     const panel = await exportPanel(page);
     await expect(panel).toContainText(says);
-    await expect(panel).not.toContainText("All rows");
+    // They are offered, but only by reading them again.
+    await expect(panel.locator(".notes")).not.toContainText("All rows");
     await expect(button(page, "Read again and export")).toBeVisible();
     expect(files).toEqual([]);
     if (!rows) return;
@@ -426,7 +427,7 @@ test("the rows of a table that were stopped are not on screen, and not offered a
   await page.keyboard.press("Control+k");
   await page.keyboard.type("Export");
   const offers = page.getByRole("option", { name: /^Export/ });
-  await expect(offers).toHaveCount(3);
+  await expect(offers).toHaveCount(4);
   for (const offer of await offers.all()) await expect(offer).toHaveAttribute("aria-disabled", "true");
 });
 
@@ -579,4 +580,213 @@ test("Stop works at once while three tabs export", async ({ workspace: page }) =
   await page.keyboard.press("Escape");
   await expect(status(page)).not.toContainText("Exporting", { timeout: 3_000 });
   await expect(page.getByRole("alert")).toContainText("query3.csv is incomplete");
+});
+
+const grid = (page: Page) => page.getByRole("grid");
+const choice = (page: Page, name: string | RegExp) => page.getByRole("dialog").getByRole("radio", { name });
+const lines = (text: string) => text.split("\r\n").slice(0, -1);
+const THREE = "select g as id, 'row ' || g as t, -g as id from generate_series(1, 3000) g";
+
+/** Opens a table that this makes, and selects the cell in its first row and column. */
+async function openTable(page: Page, backend: { sql: (sql: string) => Promise<unknown> }, name: string, sql: string) {
+  await backend.sql(sql);
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, name).click();
+  await page.getByRole("gridcell").first().click();
+}
+
+async function exportSelection(page: Page) {
+  // The menu gives the focus to the item under the pointer.
+  await page.mouse.move(0, 0);
+  await page.keyboard.press("Shift+F10");
+  await expect(page.getByRole("menuitem").first()).toBeFocused();
+  await page.keyboard.press("e");
+  await expect(menuItem(page, "Export selection…")).toBeFocused();
+  await page.keyboard.press("Enter");
+  const panel = page.getByRole("dialog", { name: /^Export / });
+  await expect(panel).toBeVisible();
+  return panel;
+}
+
+test("the selected cells are exported with the keyboard alone", async ({ workspace: page }) => {
+  await run(page, THREE);
+  await grid(page).focus();
+  for (const key of ["ArrowDown", "ArrowRight", "Shift+ArrowRight", "Shift+ArrowDown", "Shift+ArrowDown"]) await page.keyboard.press(key);
+  await exportSelection(page);
+  await expect(choice(page, "Selection: 3 rows, 2 of 3 columns")).toBeChecked();
+  const file = await saved(page, () => page.keyboard.press("Enter"));
+  expect(file.name).toBe("query1-selection.csv");
+  // The second column with this name is the only one here.
+  expect(lines(file.text)).toEqual(["t,id", "row 2,-2", "row 3,-3", "row 4,-4"]);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(grid(page)).toBeFocused();
+  // Whole rows, from the palette.
+  await page.keyboard.press("Home");
+  await page.keyboard.press("Shift+End");
+  await command(page, "Export selection");
+  await expect(choice(page, "Selection: 1 row, all columns")).toBeChecked();
+  expect(lines((await saved(page, () => page.keyboard.press("Enter"))).text)).toEqual(["id,t,id", "4,row 4,-4"]);
+  await expect(grid(page)).toBeFocused();
+});
+
+test("Export… starts with all rows whatever is selected, and the selection is a choice there", async ({ workspace: page }) => {
+  await run(page, THREE);
+  await cell(page, "row 2").click();
+  await cell(page, "row 3").click({ modifiers: ["Shift"] });
+  let panel = await exportPanel(page);
+  await expect(choice(page, "All rows")).toBeChecked();
+  // It is not said twice.
+  await expect(panel.getByText("All rows")).toHaveCount(1);
+  expect(lines((await saved(page, () => page.keyboard.press("Enter"))).text)).toHaveLength(3001);
+  panel = await exportPanel(page);
+  await expect(panel.getByRole("radio", { name: "CSV" })).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(choice(page, "All rows")).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(choice(page, "Selection: 2 rows, 1 of 3 columns")).toBeChecked();
+  expect(lines((await saved(page, () => page.keyboard.press("Enter"))).text)).toEqual(["t", "row 2", "row 3"]);
+  // The choice is not remembered.
+  await exportPanel(page);
+  await expect(choice(page, "All rows")).toBeChecked();
+});
+
+test("a selection has the rows that the page never had", async ({ workspace: page }) => {
+  await run(page, "select g as id, 'row ' || g as t from generate_series(1, 60000) g");
+  await page.getByRole("gridcell").first().click();
+  await page.keyboard.press("Control+End");
+  await expect(cell(page, "row 60000")).toBeVisible();
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Control+Shift+Home");
+  await page.keyboard.press("Shift+ArrowDown");
+  await exportSelection(page);
+  await expect(choice(page, "Selection: 59,998 rows, all columns")).toBeChecked();
+  const rows = lines((await saved(page, () => page.keyboard.press("Enter"))).text);
+  expect(rows).toEqual(["id,t", ...Array.from({ length: 59_998 }, (_, i) => `${i + 2},row ${i + 2}`)]);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("changes and new rows of the selection are not in the file, and the panel says so before", async ({ workspace: page, backend }) => {
+  await openTable(page, backend, "t", "create table t(id int primary key, a text, b text); insert into t select g, 'a' || g, 'b' || g from generate_series(1, 3000) g");
+  await cell(page, "a2").dblclick();
+  await page.keyboard.press("Control+a");
+  await page.keyboard.type("changed");
+  await page.keyboard.press("Enter");
+  await cell(page, "a4").click();
+  await page.keyboard.press("Control+Delete");
+  await button(page, "Add row").click();
+  await button(page, "Add row").click();
+  await expect(page.getByRole("rowheader", { name: "new" })).toHaveCount(2);
+
+  // From the second new row to the fourth row of the table.
+  await page.getByRole("gridcell").nth(3).click();
+  await cell(page, "a4").click({ modifiers: ["Shift"] });
+  let panel = await exportSelection(page);
+  await expect(choice(page, "Selection: 4 rows, 2 of 3 columns")).toBeChecked();
+  await expect(panel).toContainText("2 selected rows have changes that you have not applied. The file has what is in the database.");
+  await expect(panel).toContainText("1 new row is left out, because it is not in the database yet.");
+  await choice(page, "All rows").check();
+  await expect(panel).toContainText("4 changes that you have not applied are not in the file.");
+  await expect(panel).not.toContainText("selected rows have changes");
+  await choice(page, /^Selection/).check();
+  const file = await saved(page, () => page.keyboard.press("Enter"));
+  expect(file.name).toBe("t-selection.csv");
+  expect(lines(file.text)).toEqual(["id,a", "1,a1", "2,a2", "3,a3", "4,a4"]);
+
+  // Only new ones: there is nothing to export.
+  const files = watchFiles(page);
+  await page.getByRole("gridcell").first().click();
+  await page.keyboard.press("Shift+ArrowDown");
+  panel = await exportSelection(page);
+  await expect(choice(page, "Selection: 2 new rows")).toBeChecked();
+  const refusal = "The selected rows are not in the database yet. Apply them first.";
+  await expect(panel).toContainText(refusal);
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+  await page.keyboard.press("Enter");
+  await expect(panel.getByRole("alert")).toHaveText(refusal);
+  expect(files).toEqual([]);
+  await choice(page, "All rows").check();
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+  expect(lines((await saved(page, () => page.keyboard.press("Enter"))).text)).toHaveLength(3001);
+});
+
+test("a selection of a closed result is exported when it is here, and otherwise all rows are read again", async ({ workspace: page, backend }) => {
+  await run(page, THREE);
+  await cell(page, "row 2").click();
+  await cell(page, "row 3").click({ modifiers: ["Shift"] });
+  await expire(backend);
+  // The page learns it only now, and has all that it needs.
+  await exportSelection(page);
+  let file = await saved(page, () => page.keyboard.press("Enter"));
+  expect(file.name).toBe("query1-selection.csv");
+  expect(lines(file.text)).toEqual(["t", "row 2", "row 3"]);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(grid(page)).toBeFocused();
+
+  await run(page, THREE);
+  await page.getByRole("gridcell").first().click();
+  await page.keyboard.press("Control+End");
+  await expect(cell(page, "row 3000")).toBeVisible();
+  await page.keyboard.press("Control+Shift+Home");
+  await expire(backend);
+  const files = watchFiles(page);
+  const panel = await exportSelection(page);
+  const gone = "This result is closed, and not all of the selected rows are here any more. Choose “All rows” to read them again.";
+  await page.keyboard.press("Enter");
+  await expect(panel).toContainText(gone);
+  await expect(button(page, "Read again and export")).toHaveCount(0);
+  await page.keyboard.press("Enter");
+  await expect(panel.getByRole("alert")).toHaveText(gone);
+  expect(files).toEqual([]);
+  await choice(page, "All rows").check();
+  file = await saved(page, () => button(page, "Read again and export").click());
+  expect(file.name).toBe("query1.csv");
+  expect(lines(file.text)).toHaveLength(3001);
+});
+
+test("long values of a closed result are cut off only when the user wants that", async ({ workspace: page, backend }) => {
+  await run(page, "select g as id, repeat('é', 1100000) as t from generate_series(1, 1200) g where g < 4 or g > 10");
+  await page.getByRole("gridcell").first().click();
+  await page.keyboard.press("ArrowDown");
+  await expire(backend);
+  // The first export tells the page. Its own cells are here in full.
+  await exportSelection(page);
+  expect(lines((await saved(page, () => page.keyboard.press("Enter"))).text)).toEqual(["id", "2"]);
+  await page.keyboard.press("Shift+ArrowRight");
+  const panel = await exportSelection(page);
+  await expect(panel).toContainText("1 long value was loaded only in part, and would be cut off in the file.");
+  const file = await saved(page, () => button(page, "Export anyway").click());
+  expect(file.text).toMatch(/^id,t\r\n2,é+/);
+});
+
+test("a script of some columns writes only these", async ({ workspace: page, backend }) => {
+  await openTable(page, backend, "t", `create table t(id int primary key, a text, b text default 'default', twice int generated always as (id * 2) stored);
+    insert into t select g, 'a' || g, 'b' || g from generate_series(1, 3000) g`);
+  await page.keyboard.press("Shift+ArrowRight");
+  await page.keyboard.press("Shift+ArrowDown");
+  let panel = await exportSelection(page);
+  await panel.getByRole("radio", { name: "INSERT" }).check();
+  await expect(panel).toContainText("The script names only the selected columns. The others get their defaults, and the script fails where one of them needs a value.");
+  // The name of the file is not the name of the table.
+  await expect(panel.getByLabel("Table")).toHaveValue("t");
+  const file = await saved(page, () => page.keyboard.press("Enter"));
+  expect(file.name).toBe("t-selection.sql");
+  await backend.sql("truncate t");
+  await backend.sql(file.text);
+  expect(await backend.sql("select id, a, b, twice from t order by id")).toEqual([["1", "a1", "default", "2"], ["2", "a2", "default", "4"]]);
+
+  await page.keyboard.press("End");
+  panel = await exportSelection(page);
+  await panel.getByRole("radio", { name: "COPY" }).check();
+  await expect(panel).toContainText("Postgres generates all of these columns, so a script would have nothing to write.");
+});
+
+test("there is no choice where nothing is selected", async ({ workspace: page }) => {
+  await run(page, "select 1 as a where false");
+  const panel = await exportPanel(page);
+  await expect(panel).toContainText("0 rows");
+  await expect(panel.getByRole("group", { name: "Rows" })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Control+k");
+  await page.keyboard.type("export selection");
+  await expect(page.getByRole("option", { name: "Export selection…" })).toHaveAttribute("aria-disabled", "true");
 });
