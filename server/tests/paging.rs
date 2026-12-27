@@ -18,6 +18,8 @@ use tokio::{
 
 const CHANGED: &str =
     "The connection's settings were changed, so this tab's connection was closed.";
+const KILL: &str = "select pg_terminate_backend(pid) from pg_stat_activity
+    where application_name = 'Rustgres' and datname = current_database()";
 const MILLION: &str = "select g from generate_series(1,1000000) g";
 
 fn result_id(out: &Output) -> u64 {
@@ -543,6 +545,40 @@ async fn a_transaction_that_was_lost_before_the_change_is_told() {
         let fail = r.get_or_open("tab", "shop", &changed).await.err().unwrap();
         assert_eq!(fail.message, CHANGED);
         r.get_or_open("tab", "shop", &changed).await.unwrap();
+    })
+    .await;
+}
+
+/// The same while something still holds the session, so that it is not closed yet.
+#[tokio::test]
+async fn a_transaction_that_was_lost_is_told_while_its_session_is_held() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        let held = r.get_or_open("tab", "shop", &db.config).await.unwrap();
+        run(&held, "begin").await.ok();
+        db.client().await.batch_execute(KILL).await.unwrap();
+        sleep(Duration::from_millis(200)).await;
+        let mut changed = db.config.clone();
+        changed.read_only = true;
+        r.follow("shop", Some(&changed));
+        let fail = r.get_or_open("tab", "shop", &changed).await.err().unwrap();
+        assert_eq!(fail.message, CHANGED);
+        r.get_or_open("tab", "shop", &changed).await.unwrap();
+    })
+    .await;
+}
+
+/// First its connection is lost, and then its browser is silent for too long.
+#[tokio::test]
+async fn a_transaction_that_was_lost_is_told_after_a_timeout() {
+    both(|db| async move {
+        let r = registry(60_000, 1000);
+        run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "begin").await.ok();
+        db.client().await.batch_execute(KILL).await.unwrap();
+        sleep(Duration::from_millis(1600)).await;
+        let fail = r.get_or_open("tab", "shop", &db.config).await.err().unwrap();
+        assert_eq!(fail.kind, FailKind::Connection);
+        r.get_or_open("tab", "shop", &db.config).await.unwrap();
     })
     .await;
 }

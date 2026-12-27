@@ -179,7 +179,11 @@ impl Registry {
         entry.last_seen = Instant::now();
         // Another connection may have the same settings. It is changed and deleted by itself.
         if entry.connection != connection || entry.config != *config {
-            let lost_transaction = entry.session.tx() != Tx::Auto;
+            // What was lost before does not matter to another connection.
+            let lost_transaction = match entry.connection == connection {
+                true => entry.has_transaction(),
+                false => entry.session.tx() != Tx::Auto,
+            };
             tabs.entries.remove(tab);
             return match lost_transaction {
                 true => lost(PgFail::new(FailKind::Connection, CHANGED)),
@@ -334,9 +338,9 @@ async fn clean_up(entries: Weak<Entries>, limits: Limits) {
         entries.retain(|tab, entry| {
             let keep = entry.last_seen.elapsed() < limits.session_idle || entry.session.is_busy();
             if !keep {
-                let how = match entry.session.tx() {
-                    Tx::Auto => Gone::Quietly,
-                    _ => Gone::WithTransaction,
+                let how = match entry.has_transaction() {
+                    true => Gone::WithTransaction,
+                    false => Gone::Quietly,
                 };
                 gone.insert(tab.clone(), how);
             }
