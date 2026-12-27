@@ -12,6 +12,7 @@ use common::{
 use rustgres::{
     pg::{
         connect::ConnConfig,
+        edit::ApplyFail,
         event::{Event, FailKind, PgFail, Tx},
         export::{Choices, Format},
         exports::Order,
@@ -659,6 +660,117 @@ async fn a_statement_that_waits_for_an_unused_result_to_close_can_be_stopped() {
         assert_eq!(fail, not_run(FailKind::Rejected));
         assert!(!closing.is_finished());
         closing.abort();
+    })
+    .await;
+}
+
+const COUNTED: &str = "create table t(a int, b int); insert into t values (1, 0), (2, 0)";
+
+fn applying(
+    session: &Arc<Session>,
+    statements: &[&str],
+) -> JoinHandle<Result<(), (usize, FailKind, String)>> {
+    let session = session.clone();
+    let statements: Vec<String> = statements.iter().map(|&s| s.to_owned()).collect();
+    tokio::spawn(async move {
+        session.apply(&statements).await.map_err(|fail| match fail {
+            ApplyFail::Error { index, error } => (index, error.kind, error.message),
+            ApplyFail::Conflict { index } => panic!("a conflict at {index}"),
+        })
+    })
+}
+
+async fn applied(client: &tokio_postgres::Client) -> i64 {
+    client.query_one("select sum(b) from t", &[]).await.unwrap().get(0)
+}
+
+/// A request to stop that arrives between two statements has no effect in Postgres.
+#[tokio::test]
+async fn changes_that_are_stopped_between_two_statements_are_not_applied() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(COUNTED).await.unwrap();
+        let slow = "update t set b = 1 from pg_sleep(1) where a = 1";
+        // After the last one comes only the commit.
+        for statements in [&[slow, "update t set b = 1 where a = 2"][..], &[slow]] {
+            let between = Between::new(db.clone(), SslMode::Disable).await;
+            let s = between.session().await;
+            let applying = applying(&s, statements);
+            until(&client, &sleeping(1)).await;
+            between.hold();
+            let stopped = tokio::spawn({
+                let s = s.clone();
+                async move { s.cancel().await }
+            });
+            let idle = "EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database()
+                AND state = 'idle in transaction')";
+            until(&client, idle).await;
+            between.let_go();
+            stopped.await.unwrap().unwrap();
+            let fail = applying.await.unwrap().expect_err("it was applied after the stop");
+            let message = "The changes were cancelled, and nothing was applied.";
+            assert_eq!((fail.1, fail.2.as_str()), (FailKind::Cancelled, message));
+            assert_eq!(applied(&client).await, 0);
+            assert_eq!(s.tx(), Tx::Auto);
+            run(&s, "update t set b = 0").await.ok();
+        }
+    })
+    .await;
+}
+
+/// The first request gets no answer, as when it is lost between two statements.
+#[tokio::test]
+async fn changes_are_asked_to_stop_again() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(COUNTED).await.unwrap();
+        let between = Between::new(db, SslMode::Prefer).await;
+        let s = between.session().await;
+        let applying = applying(&s, &["update t set b = 1 from pg_sleep(60) where a = 1"]);
+        until(&client, &sleeping(1)).await;
+        between.be_silent(1);
+        let _ = s.cancel().await;
+        let fail = timeout(LATE, applying).await.expect("it must be stopped").unwrap();
+        assert_eq!(fail.unwrap_err().1, FailKind::Cancelled);
+        assert_eq!(applied(&client).await, 0);
+    })
+    .await;
+}
+
+/// Whether a commit that has begun can still be stopped is up to Postgres, and the answer is true.
+#[tokio::test]
+async fn a_stop_during_the_commit_of_changes_tells_what_became_of_them() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(COUNTED).await.unwrap();
+        let late = "create function late() returns trigger language plpgsql
+                as $$ begin perform pg_sleep(1); return null; end $$;
+            create constraint trigger late after update on t deferrable initially deferred
+                for each row execute function late()";
+        client.batch_execute(late).await.unwrap();
+        let between = Between::new(db, SslMode::Disable).await;
+        let s = between.session().await;
+        for arrives in [true, false] {
+            let applying = applying(&s, &["update t set b = 1 where a = 1"]);
+            until(&client, &sleeping(1)).await;
+            if !arrives {
+                between.hold();
+            }
+            let stopped = tokio::spawn({
+                let s = s.clone();
+                async move { s.cancel().await }
+            });
+            let end = timeout(LATE, applying).await.expect("it must end").unwrap();
+            assert_eq!(
+                end.map_err(|fail| fail.1),
+                if arrives { Err(FailKind::Cancelled) } else { Ok(()) }
+            );
+            assert_eq!(applied(&client).await, if arrives { 0 } else { 1 });
+            if !arrives {
+                between.let_go();
+            }
+            stopped.await.unwrap().unwrap();
+        }
     })
     .await;
 }

@@ -1430,27 +1430,36 @@ impl Session {
             return Err(error(0)(rejected(message)));
         }
         self.exec("BEGIN").await.map_err(|e| error(0)(self.fail(e)))?;
-        for (index, statement) in statements.iter().enumerate() {
-            let failed = match self.client().await.simple_query(statement).await {
-                Ok(messages) => {
-                    let one = |m: &_| matches!(m, SimpleQueryMessage::CommandComplete(1));
-                    if messages.iter().any(one) {
-                        continue;
-                    }
-                    ApplyFail::Conflict { index }
-                }
-                Err(e) => error(index)(self.fail(e)),
-            };
+        // Asks again to stop, because a request between two statements has no effect.
+        let applied = self.stop_when(pending(), self.apply_all(statements)).await;
+        if applied.is_err() {
             self.roll_back().await;
-            return Err(failed);
+        }
+        applied
+    }
+
+    /// Applies the statements and commits. Sends nothing more once the user has cancelled.
+    async fn apply_all(&self, statements: &[String]) -> Result<(), ApplyFail> {
+        let error = |index| move |error: PgFail| ApplyFail::Error { index, error: Box::new(error) };
+        let client = async |index| {
+            let client = self.client().await;
+            if self.is_cancelled() {
+                let message = "The changes were cancelled, and nothing was applied.";
+                return Err(error(index)(PgFail::new(FailKind::Cancelled, message)));
+            }
+            Ok(client)
+        };
+        for (index, statement) in statements.iter().enumerate() {
+            let sent = client(index).await?.simple_query(statement).await;
+            let messages = sent.map_err(|e| error(index)(self.fail(e)))?;
+            if !messages.iter().any(|m| matches!(m, SimpleQueryMessage::CommandComplete(1))) {
+                return Err(ApplyFail::Conflict { index });
+            }
         }
         // Deferred constraints are checked here.
-        if let Err(e) = self.exec("COMMIT").await {
-            let fail = self.fail(e);
-            self.roll_back().await;
-            return Err(error(statements.len().saturating_sub(1))(fail));
-        }
-        Ok(())
+        let last = statements.len().saturating_sub(1);
+        let committed = client(last).await?.batch_execute("COMMIT").await;
+        committed.map_err(|e| error(last)(self.fail(e)))
     }
 
     /// Stops the running statement, if there is one, and all exports. Fails when Postgres does not
