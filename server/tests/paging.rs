@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Output, TestDb, both, collect, run};
+use common::{Output, TestDb, both, collect, run, way::Way};
 use rustgres::pg::{
     event::{FailKind, Tx},
     registry::{Limits, Registry},
@@ -11,10 +11,15 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{
+    sync::mpsc,
+    time::{sleep, timeout},
+};
 
 const CHANGED: &str =
     "The connection's settings were changed, so this tab's connection was closed.";
+const KILL: &str = "select pg_terminate_backend(pid) from pg_stat_activity
+    where application_name = 'Rustgres' and datname = current_database()";
 const MILLION: &str = "select g from generate_series(1,1000000) g";
 
 fn result_id(out: &Output) -> u64 {
@@ -540,6 +545,137 @@ async fn a_transaction_that_was_lost_before_the_change_is_told() {
         let fail = r.get_or_open("tab", "shop", &changed).await.err().unwrap();
         assert_eq!(fail.message, CHANGED);
         r.get_or_open("tab", "shop", &changed).await.unwrap();
+    })
+    .await;
+}
+
+/// The same while something still holds the session, so that it is not closed yet.
+#[tokio::test]
+async fn a_transaction_that_was_lost_is_told_while_its_session_is_held() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        let held = r.get_or_open("tab", "shop", &db.config).await.unwrap();
+        run(&held, "begin").await.ok();
+        db.client().await.batch_execute(KILL).await.unwrap();
+        sleep(Duration::from_millis(200)).await;
+        let mut changed = db.config.clone();
+        changed.read_only = true;
+        r.follow("shop", Some(&changed));
+        let fail = r.get_or_open("tab", "shop", &changed).await.err().unwrap();
+        assert_eq!(fail.message, CHANGED);
+        r.get_or_open("tab", "shop", &changed).await.unwrap();
+    })
+    .await;
+}
+
+/// First its connection is lost, and then its browser is silent for too long.
+#[tokio::test]
+async fn a_transaction_that_was_lost_is_told_after_a_timeout() {
+    both(|db| async move {
+        let r = registry(60_000, 1000);
+        run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "begin").await.ok();
+        db.client().await.batch_execute(KILL).await.unwrap();
+        sleep(Duration::from_millis(1600)).await;
+        let fail = r.get_or_open("tab", "shop", &db.config).await.err().unwrap();
+        assert_eq!(fail.kind, FailKind::Connection);
+        r.get_or_open("tab", "shop", &db.config).await.unwrap();
+    })
+    .await;
+}
+
+/// One server says nothing any more while a result of it is being closed.
+#[tokio::test]
+async fn a_silent_server_does_not_keep_the_sessions_of_others() {
+    both(|db| async move {
+        let r = registry(400, 60_000);
+        let way = Way::to(&db).await;
+        let open = "select g from generate_series(1, 2000) g";
+        run(&r.get_or_open("silent", "far", &way.config).await.unwrap(), open).await.ok();
+        way.hold();
+        for n in 0..5 {
+            r.get_or_open(&format!("t{n}"), "shop", &db.config).await.unwrap();
+        }
+        // The result of the silent server is due now.
+        sleep(Duration::from_millis(1000)).await;
+        let mut changed = db.config.clone();
+        changed.read_only = true;
+        r.follow("shop", Some(&changed));
+        eventually(async || backends(&db).await.len() == 1).await;
+
+        // The limits still count for the others.
+        run(&r.get_or_open("later", "shop", &changed).await.unwrap(), open).await.ok();
+        let is_idle = |state: &String| state == "idle";
+        eventually(async || backends(&db).await.iter().any(is_idle)).await;
+    })
+    .await;
+}
+
+/// A statement waits for the results of other tabs to close, but not for ever.
+#[tokio::test]
+async fn a_silent_tab_does_not_stop_the_statements_of_others() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        let way = Way::to(&db).await;
+        let open = "select g from generate_series(1, 2000) g";
+        run(&r.get_or_open("silent", "shop", &way.config).await.unwrap(), open).await.ok();
+        way.hold();
+        for n in 0..3 {
+            let session = r.get_or_open(&format!("t{n}"), "shop", &way.config).await.unwrap();
+            run(&session, open).await.ok();
+        }
+        timeout(Duration::from_secs(8), r.release_results("mine", &way.config)).await.unwrap();
+        let states = backends(&db).await;
+        assert_eq!(states.iter().filter(|state| *state == "idle").count(), 3, "{states:?}");
+    })
+    .await;
+}
+
+/// The page does not do this, but a request can be older than its answer.
+#[tokio::test]
+async fn an_earlier_request_that_connects_late_leaves_the_session_of_a_later_one() {
+    both(|db| async move {
+        for connection in ["shop", "copy"] {
+            let r = Arc::new(registry(60_000, 60_000));
+            let slow = Way::to(&db).await;
+            slow.hold_next();
+            let earlier = tokio::spawn({
+                let (r, config) = (r.clone(), slow.config.clone());
+                async move { r.get_or_open("tab", "shop", &config).await.map(|_| ()) }
+            });
+            sleep(Duration::from_millis(300)).await;
+            let later = r.get_or_open("tab", connection, &db.config).await.unwrap();
+            run(&later, "begin").await.ok();
+            slow.release();
+            let fail = earlier.await.unwrap().unwrap_err();
+            assert!(fail.message.contains("nothing was run"), "{}", fail.message);
+            let kept = r.get_or_open("tab", connection, &db.config).await.unwrap();
+            assert!(Arc::ptr_eq(&later, &kept));
+            assert_eq!(kept.tx(), Tx::Open);
+        }
+    })
+    .await;
+}
+
+/// The other way round, the session of the earlier request makes room.
+#[tokio::test]
+async fn a_later_request_that_connects_last_gets_the_tab() {
+    both(|db| async move {
+        for connection in ["shop", "copy"] {
+            let r = Arc::new(registry(60_000, 60_000));
+            let slow = Way::to(&db).await;
+            slow.hold_next();
+            let earlier = r.get_or_open("tab", "shop", &db.config);
+            let later = r.get_or_open("tab", connection, &slow.config);
+            let (mut earlier, mut later) = (Box::pin(earlier), Box::pin(later));
+            // Both have asked, in this order, before one of them has a session.
+            assert!(timeout(Duration::ZERO, &mut earlier).await.is_err());
+            assert!(timeout(Duration::from_millis(200), &mut later).await.is_err());
+            earlier.await.unwrap();
+            slow.release();
+            let later = later.await.unwrap();
+            let kept = r.get("tab").unwrap();
+            assert!(Arc::ptr_eq(&later, &kept));
+        }
     })
     .await;
 }

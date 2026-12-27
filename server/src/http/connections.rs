@@ -21,7 +21,6 @@ use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 use ssh::SshForm;
 use std::sync::Arc;
-use tokio::task::JoinSet;
 
 /// The connection given in `DATABASE_URL`.
 const ENV_ID: &str = "env";
@@ -167,22 +166,33 @@ fn current(tunnels: &Tunnels, saved: Stored) -> Result<ConnConfig> {
 /// Its name and colour do not matter for that.
 ///
 /// To be called after a change, and after opening something, because the change did not see what was
-/// still on its way.
+/// still on its way. If the connection was deleted meanwhile, closes everything and fails.
 pub async fn follow(app: &AppState, id: &str) -> Result<()> {
-    let (all, id) = (app.clone(), id.to_owned());
-    app.with_store(move |store| Ok(follow_in(&all, store, &id)?)).await
+    if id == ENV_ID && app.config.database_url.is_some() {
+        return Ok(());
+    }
+    let (all, saved) = (app.clone(), id.to_owned());
+    if app.with_store(move |store| Ok(follow_in(&all, store, &saved)?)).await? {
+        return Ok(());
+    }
+    app.catalogs.close(id);
+    // By itself, because the server may not answer.
+    let (sessions, id) = (app.sessions.clone(), id.to_owned());
+    tokio::spawn(async move { sessions.close_all(&id).await });
+    Err(unknown())
 }
 
-/// Works while nobody can change the connection, so the last change counts.
-fn follow_in(app: &AppState, store: &Store, id: &str) -> std::result::Result<(), StoreError> {
-    store.with_connection(id, |saved| {
+/// Works while nobody can change the connection, so the last change counts. False when there is no
+/// such connection.
+fn follow_in(app: &AppState, store: &Store, id: &str) -> std::result::Result<bool, StoreError> {
+    let found = store.with_connection(id, |saved| {
         // Without its secrets nobody can open it again, and what is open has others.
         let config = current(&app.tunnels, saved).ok();
         app.sessions.follow(id, config.as_ref());
         app.catalogs.follow(id, config.as_ref());
         app.imports.follow(id, config.as_ref());
     })?;
-    Ok(())
+    Ok(found.is_some())
 }
 
 fn unknown() -> ApiError {
@@ -344,25 +354,11 @@ pub async fn delete(State(app): State<AppState>, Path(id): Path<String>) -> Resu
     refuse_env(&id)?;
     to_the_end(async move {
         let connection = id.clone();
-        let tabs = app
-            .with_store(move |store| {
-                let tabs = store.list_tabs()?.into_iter().filter(|tab| tab.connection_id == id);
-                let tabs: Vec<String> = tabs.map(|tab| tab.id).collect();
-                store.delete_connection(&id)?;
-                Ok(tabs)
-            })
-            .await?;
-        // Only now, because until it is deleted a request could open it again.
+        app.with_store(move |store| Ok(store.delete_connection(&id)?)).await?;
+        // Only now, because until it is deleted a request could open it again. What is still on its
+        // way closes in `follow`.
         app.catalogs.close(&connection);
-        // Together, because each may wait for a server that does not answer.
-        let mut closing = JoinSet::new();
-        for tab in tabs {
-            let sessions = app.sessions.clone();
-            closing.spawn(async move { sessions.close(&tab).await });
-        }
-        let (imports, id) = (app.imports.clone(), connection.clone());
-        closing.spawn(async move { imports.close(&id).await });
-        closing.join_all().await;
+        tokio::join!(app.sessions.close_all(&connection), app.imports.close(&connection));
         // Last, because stopping a statement needs it.
         app.tunnels.end(&connection);
         Ok(StatusCode::NO_CONTENT)

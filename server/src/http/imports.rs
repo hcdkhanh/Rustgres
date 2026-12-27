@@ -256,15 +256,16 @@ fn find(app: &AppState, id: &str) -> Result<Arc<Entry>> {
 /// The connection may be read-only now, for example. An import that was saved stays so.
 async fn unchanged(app: &AppState, id: &str) -> Result<Arc<Entry>> {
     let entry = find(app, id)?;
-    let same = match resolve(app, &entry.connection).await {
-        Ok(config) => config == entry.config,
-        Err(e) if e.status == StatusCode::NOT_FOUND => false,
+    let why = match resolve(app, &entry.connection).await {
+        Ok(config) if config == entry.config => return Ok(entry),
+        Ok(_) => "The connection's settings were changed",
+        Err(e) if e.status == StatusCode::NOT_FOUND => "The connection was deleted",
         Err(e) => return Err(e),
     };
-    if same || !undo(app, id.to_owned(), entry.clone()).await? {
+    if !undo(app, id.to_owned(), entry.clone()).await? {
         return Ok(entry);
     }
-    Err(ended("The connection's settings were changed, so the import was undone."))
+    Err(ended(&format!("{why}, so the import was undone.")))
 }
 
 fn ended(message: &str) -> ApiError {
