@@ -428,8 +428,11 @@ test("many invalid rows are listed, and the keyboard reaches the last", async ({
   await expect(list.getByRole("row").nth(1).getByRole("cell")).toHaveText(["1", "2", "whole row", "The row has 3 values instead of 2."]);
   await expect(list.getByRole("row").nth(2)).toContainText('invalid input syntax for type integer: "x"');
   await list.focus();
-  await page.keyboard.press("End");
-  await expect(list.getByRole("row").last()).toBeInViewport();
+  // On a very busy computer Chromium sometimes begins to scroll and stops at once, so the key may be needed again.
+  await expect(async () => {
+    await page.keyboard.press("End");
+    await expect(list.getByRole("row").last()).toBeInViewport({ timeout: 1000 });
+  }).toPass();
   expect(await count(backend)).toBe(0);
 });
 

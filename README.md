@@ -333,7 +333,7 @@ Docker Desktop. CI fails when a limit is exceeded.
 You need Docker and Node 26. Cargo runs in a container.
 
 ```sh
-docker compose -f compose.test.yaml up -d --wait pg15 pg19
+docker compose -f compose.test.yaml up -d --wait pg15 pg19 ssh pg15tls pg19tls
 
 cd web
 npm ci

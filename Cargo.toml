@@ -8,3 +8,13 @@ lto = "fat"
 codegen-units = 1
 strip = true
 panic = "unwind"
+
+# Opening an encrypted private key is slow on purpose. Without this, the tests would wait for minutes.
+[profile.dev.package]
+argon2.opt-level = 3
+bcrypt-pbkdf.opt-level = 3
+blake2.opt-level = 3
+blowfish.opt-level = 3
+pkcs5.opt-level = 3
+scrypt.opt-level = 3
+sha2.opt-level = 3
