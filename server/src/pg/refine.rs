@@ -73,6 +73,11 @@ fn alias(column: usize) -> String {
 }
 
 impl Refinement {
+    /// Whether the query only runs once more, to read its rows again.
+    pub(super) fn is_empty(&self) -> bool {
+        self.sort.is_empty() && self.filters.is_empty()
+    }
+
     /// `names` are the columns of `query`, which the new query returns as they are.
     pub(super) fn query(&self, query: &str, names: &[&str]) -> Result<String, String> {
         if names.is_empty() {

@@ -342,12 +342,15 @@ impl Session {
     ) -> Result<String, PgFail> {
         let statements = sql::split(statement);
         let [Statement { text, kind: Kind::Cursor, .. }] = statements.as_slice() else {
-            return Err(rejected("Only the result of a single query can be sorted or filtered."));
+            return Err(rejected(if how.is_empty() {
+                "Only the rows of a single query can be read again, because another statement could \
+                 change data."
+            } else {
+                "Only the result of a single query can be sorted or filtered."
+            }));
         };
         if sql::locks_rows(text) {
-            return Err(rejected(
-                "This query locks the rows it returns, so it is not run again to sort or filter it.",
-            ));
+            return Err(not_again("locks the rows it returns", how));
         }
         // An error must not end the transaction that is open, be it the user's or the result's.
         let holder = state.cursor.as_ref().map(|cursor| cursor.holder);
@@ -368,10 +371,7 @@ impl Session {
         let prepared = prepared.map_err(|e| self.fail(e))?;
         let plan = plan.map_err(|e| self.fail(e))?;
         if self.side_effects(&plan).await.map_err(|e| self.fail(e))? == Some(true) {
-            return Err(rejected(
-                "This query calls a function that may change data, so it is not run again to sort \
-                 or filter it.",
-            ));
+            return Err(not_again("calls a function that may change data", how));
         }
         let names: Vec<&str> = prepared.columns().iter().map(|column| column.name()).collect();
         let query = how.query(text, &names).map_err(|message| rejected(&message))?;
@@ -1041,11 +1041,6 @@ impl Session {
         self.exports.begin(key)
     }
 
-    /// The page of 0.2 sends everything with the download, and chooses the key.
-    pub fn begin_unprepared(&self, key: &str, order: Order) -> Result<Download, NotBegun> {
-        self.exports.begin_unprepared(key, order)
-    }
-
     /// Writes a whole open result to `out`, from its first row. The result stays open.
     ///
     /// `out` closes at the end in any case. Only `Download::ending` tells whether the file is whole.
@@ -1161,9 +1156,9 @@ impl Session {
         Ok(true)
     }
 
-    /// Waits for an export to end.
-    pub async fn export_end(&self, key: &str) -> Result<Exported, NotBegun> {
-        self.exports.end(key).await
+    /// How an export ended, or nothing while it goes on.
+    pub fn export_end(&self, key: &str) -> Result<Option<Exported>, NotBegun> {
+        self.exports.end(key)
     }
 
     /// The full value of one cell. Rows and columns count from 0.
@@ -1410,6 +1405,12 @@ pub fn expired() -> PgFail {
 
 fn rejected(message: &str) -> PgFail {
     PgFail::new(FailKind::Rejected, message)
+}
+
+/// Why a query is not run once more, be it to refine its result or only to read the rows again.
+fn not_again(why: &str, how: &Refinement) -> PgFail {
+    let purpose = if how.is_empty() { "" } else { " to sort or filter it" };
+    rejected(&format!("This query {why}, so it is not run again{purpose}."))
 }
 
 /// What has been read of a result or page.

@@ -209,8 +209,8 @@ async fn a_time_limit_an_export_an_import_and_the_catalog() {
         let download = session.begin_export(&key).unwrap();
         let (file, ()) = tokio::join!(read, session.export(download, out));
         assert_eq!(file.lines().count(), 200_001);
-        let end = session.export_end(&key).await.unwrap();
-        assert_eq!(end, Exported { rows: 200_000, error: None });
+        let end = session.export_end(&key).unwrap();
+        assert_eq!(end, Some(Exported { rows: 200_000, error: None }));
 
         let client = catalog::open(&db.config).await.unwrap();
         let objects = catalog::objects(&client, "public").await.unwrap();

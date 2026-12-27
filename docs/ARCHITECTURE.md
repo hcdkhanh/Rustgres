@@ -67,8 +67,11 @@ is one transaction, and each statement must affect exactly one row.
 An export takes two requests. The first checks the choices and the result, and
 returns a key. The second is the download, which `pg/exports.rs` gives out once for
 each key and only for 30 seconds. The reply breaks off unless the export says that
-it ended well, so that the browser never takes a part of a file for the whole. Rows
-that only the browser holds are sent to the server and come back as a file.
+it ended well, so that the browser never takes a part of a file for the whole. A
+third request asks how the export ended. It is answered at once, also while the
+export goes on: a browser opens only six connections to a server that speaks
+HTTP/1.1, and each download has one already. Rows that only the browser holds are
+sent to the server and come back as a file.
 
 **Importing.** A file arrives in numbered parts. `import/` turns each into rows,
 which go through `COPY` into a temporary table as JSON objects of texts, a small
@@ -107,7 +110,16 @@ what Postgres said, as received.
 - `lib/grid/` holds what the grid knows and does, without any markup.
   `Grid.svelte` draws only the visible cells.
 - `lib/focus.svelte.ts` gives the focus back to the grid when rows are read again.
-- `lib/export.ts` saves a result as a file.
+- `lib/export.ts` saves a result as a file. `prepare` has the server check an
+  export and returns what starts the download, so that whoever stops or closes the
+  panel meanwhile gets no file. The page then asks again and again how the export
+  ended, because the browser cannot tell a part of a file from the whole.
+  `incomplete` says what a result lacks. A result has all of its rows only when that
+  is known; any other state is told to the user, also one that is new.
+- `openExportPanel` downloads `ExportPanel.svelte` and then opens it, unless the user
+  has pressed a key or clicked meanwhile. Nothing else may open it.
+  `lib/export-notes.ts` says beforehand what the server would refuse, but only the
+  server decides.
 
 **The grid.** `GridState` puts its parts together: `Cells` reads values, stored or
 staged, `Columns` knows where each column stands, `Viewport` what is in view,

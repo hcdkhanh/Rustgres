@@ -139,6 +139,13 @@ pub async fn both_with_tls<F: Future<Output = ()> + Send + 'static>(
 pub struct Output(pub Vec<Value>);
 
 impl Output {
+    /// The page takes an answer without the state of the transaction at its end for a broken one.
+    #[track_caller]
+    pub fn new(values: Vec<Value>) -> Self {
+        assert_eq!(values.last().map(|last| &last["type"]), Some(&"tx".into()), "{values:?}");
+        Output(values)
+    }
+
     pub fn all(&self, kind: &str) -> Vec<&Value> {
         self.0.iter().filter(|v| v["type"] == kind).collect()
     }
@@ -173,7 +180,7 @@ pub async fn collect<F: Future<Output = ()>>(
         }
     };
     tokio::join!(start(sender), read);
-    Output(values)
+    Output::new(values)
 }
 
 pub async fn run(session: &Session, script: &str) -> Output {

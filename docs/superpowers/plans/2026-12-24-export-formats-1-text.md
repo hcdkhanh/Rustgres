@@ -80,7 +80,7 @@ The page of today goes on working with every commit:
 - `GET /tabs/{id}/exports/{key}` answers both. The page of today may ask before its download has begun, so a key that nobody knows is waited for, but only 30 seconds.
 - `POST /export` takes the body of today, because all new fields are optional.
 
-When the page uses the new routes, its author removes what is marked with "The page of 0.2": the route, `tabs::export` with its `Export`, `begin_unprepared` in `Session` and `Exports`, the branch for unknown keys in `Exports::end`, the `Option` around `Order`, and the test `the_page_of_0_2_goes_on`. A key that nobody knows is then "not found".
+When the page uses the new routes, its author removes what is marked with "The page of 0.2": the route, `tabs::export` with its `Export`, `begin_unprepared` in `Session` and `Exports`, the branch for unknown keys in `Exports::end`, the `Option` around `Order`, and the test `the_page_of_0_2_goes_on`. A key that nobody knows is then "not found". This was done with [the page](2026-12-25-export-formats-1-page.md).
 
 ## Task 1: what the panel must know
 

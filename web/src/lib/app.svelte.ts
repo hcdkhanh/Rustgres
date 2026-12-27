@@ -1,5 +1,8 @@
 import type { CatalogObject } from "./catalog.svelte";
 import { api, ApiFail, errorText, whenLoggedOut, type Connection } from "./api";
+import type { Format } from "./export";
+import type { Result } from "./result.svelte";
+import type { Tab } from "./tab.svelte";
 
 export type Theme = "system" | "dark" | "light";
 const THEMES: Theme[] = ["system", "dark", "light"];
@@ -29,9 +32,13 @@ export const app = $state({
   properties: null as null | CatalogObject | { schema: string },
   /** The settings, when they are open. */
   settings: null as Category | null,
+  /** What the export panel is about, when it is open. */
+  exportPanel: null as null | { tab: Tab; result: Result; format?: Format },
   theme: readTheme(),
   /** A message about something that needs attention. */
   notice: null as string | null,
+  /** What went wrong with exported files. Other messages do not replace it. */
+  fileNotice: null as string | null,
   question: null as Question | null,
   palette: null as null | "commands" | "history" | "tables",
 });
@@ -59,7 +66,12 @@ export function setTheme(theme: Theme) {
   report(api("PUT", "/settings/theme", { value: app.theme }));
 }
 
-whenLoggedOut(() => (app.loggedIn = false));
+function showLogin() {
+  // It would lie over the login.
+  app.exportPanel = null;
+  app.loggedIn = false;
+}
+whenLoggedOut(showLogin);
 
 /** Work to finish before the workspace is shown. */
 export const whenEntering: (() => Promise<void>)[] = [];
@@ -140,5 +152,5 @@ export function askWith(question: Omit<Question, "answer">): Promise<{ yes: bool
 
 export async function logOut() {
   await api("POST", "/logout");
-  app.loggedIn = false;
+  showLogin();
 }
