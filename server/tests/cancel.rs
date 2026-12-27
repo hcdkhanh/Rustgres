@@ -612,6 +612,8 @@ async fn waiting_for_the_results_of_other_tabs_can_be_stopped() {
                 drops.abort();
                 let _ = drops.await;
             } else {
+                // Nothing of this tab is with Postgres, so the stop needs no answer from there.
+                between.hold();
                 app.post("/api/tabs/t/cancel", json!({})).await.ok();
                 let out = timeout(LATE, drops).await.expect("the stop was lost").unwrap();
                 let out = out.ok().lines();
@@ -619,7 +621,8 @@ async fn waiting_for_the_results_of_other_tabs_can_be_stopped() {
                 assert_eq!(out.one("failed")["error"]["message"], message);
             }
             // The tab is free, and the statement was never sent.
-            let next = app.post("/api/tabs/t/run", run("select to_regclass('kept')")).await;
+            let next = app.post("/api/tabs/t/run", run("select to_regclass('kept')"));
+            let next = timeout(LATE, next).await.expect("the tab must be free");
             assert_eq!(next.ok().lines().ok().rows(), [&json!(["kept"])]);
         }
     })
