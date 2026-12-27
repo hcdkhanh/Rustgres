@@ -35,7 +35,7 @@ use tokio::{
     io::{AsyncReadExt, copy_bidirectional},
     net::{TcpListener, TcpStream, UnixListener, lookup_host},
     sync::{Notify, mpsc, watch},
-    task::{JoinHandle, JoinSet},
+    task::{JoinHandle, JoinSet, yield_now},
     time::{sleep, timeout},
 };
 
@@ -622,6 +622,40 @@ async fn waiting_for_the_results_of_other_tabs_can_be_stopped() {
             let next = app.post("/api/tabs/t/run", run("select to_regclass('kept')")).await;
             assert_eq!(next.ok().lines().ok().rows(), [&json!(["kept"])]);
         }
+    })
+    .await;
+}
+
+/// The tab does nothing for the user then, so a stop can only mean what waits.
+#[tokio::test]
+async fn a_statement_that_waits_for_an_unused_result_to_close_can_be_stopped() {
+    both(|db| async move {
+        let not_run = |kind| (kind, "Cancelled before this statement ran.".to_owned());
+        let between = Between::new(db, SslMode::Disable).await;
+        let s = between.session().await;
+        let out = run(&s, "select generate_series(1, 600)").await;
+        let result = out.one("columns")["resultId"].as_u64().unwrap();
+        between.freeze();
+        let closing = tokio::spawn({
+            let s = s.clone();
+            async move { s.close_idle_cursor(Duration::ZERO).await }
+        });
+        timeout(LATE, between.stuck.notified()).await.expect("the result must be closed");
+        let statement = start(&s, "create table t()", Options::default());
+        let (out, page) = mpsc::channel(64);
+        tokio::spawn({
+            let s = s.clone();
+            async move { s.rows(result, 500, out).await }
+        });
+        yield_now().await;
+        s.cancel().await.unwrap();
+        let fail = timeout(LATE, failure(statement)).await.expect("the stop was lost");
+        assert_eq!(fail, not_run(FailKind::Cancelled));
+        // Nothing was read, which leaves the result as it is.
+        let fail = timeout(LATE, failure(page)).await.expect("the stop was lost");
+        assert_eq!(fail, not_run(FailKind::Rejected));
+        assert!(!closing.is_finished());
+        closing.abort();
     })
     .await;
 }
