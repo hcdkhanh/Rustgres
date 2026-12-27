@@ -4,7 +4,7 @@ mod common;
 
 use common::{
     Output, TestDb,
-    app::{App, form, running, until},
+    app::{App, form, running, sleeping, until},
     both, collect,
     importing::{NO_CONNECTION, begin, same},
     run, word,
@@ -953,14 +953,6 @@ async fn the_stop_of_an_export_does_not_reach_the_next_statement() {
         assert!(stopped > 10, "only {stopped} were stopped between two statements");
     })
     .await;
-}
-
-/// A condition: this many tabs run one of the sleeping statements.
-fn sleeping(tabs: usize) -> String {
-    format!(
-        "(SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
-          AND state = 'active' AND wait_event = 'PgSleep') = {tabs}"
-    )
 }
 
 /// The browser has gone, so nobody else would stop the statement.

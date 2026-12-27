@@ -1,6 +1,10 @@
 mod common;
 
-use common::{Output, TestDb, both, collect, run};
+use common::{
+    Output, TestDb,
+    app::{sleeping, until},
+    both, collect, run,
+};
 use rustgres::pg::{
     event::{FailKind, Tx},
     registry::{Limits, Registry},
@@ -165,10 +169,10 @@ async fn paging_works_inside_a_user_transaction() {
 #[tokio::test]
 async fn cancel_stops_pg_sleep() {
     both(|db| async move {
-        let s = db.session().await;
+        let (s, client) = (db.session().await, db.client().await);
         let started = Instant::now();
         let (out, ()) = tokio::join!(run(&s, "select pg_sleep(30)"), async {
-            sleep(Duration::from_millis(200)).await;
+            until(&client, &sleeping(1)).await;
             s.cancel().await.unwrap();
         });
         assert_eq!(out.one("failed")["error"]["sqlstate"], "57014");
@@ -183,10 +187,10 @@ async fn cancel_stops_pg_sleep() {
 #[tokio::test]
 async fn repeated_cancels_leave_no_failed_transaction() {
     both(|db| async move {
-        let s = db.session().await;
+        let (s, client) = (db.session().await, db.client().await);
         for _ in 0..10 {
             let (out, ()) = tokio::join!(run(&s, "select pg_sleep(30)"), async {
-                sleep(Duration::from_millis(50)).await;
+                until(&client, &sleeping(1)).await;
                 let cancels = (0..12).map(|_| s.cancel());
                 futures_util::future::join_all(cancels).await;
             });
@@ -201,11 +205,11 @@ async fn repeated_cancels_leave_no_failed_transaction() {
 #[tokio::test]
 async fn cancel_during_paging_recovers() {
     both(|db| async move {
-        let s = db.session().await;
+        let (s, client) = (db.session().await, db.client().await);
         let sql = "select g, case when g > 500 then pg_sleep(30) end from generate_series(1,600) g";
         let id = result_id(&run(&s, sql).await.ok());
         let (out, ()) = tokio::join!(rows(&s, id, 500), async {
-            sleep(Duration::from_millis(200)).await;
+            until(&client, &sleeping(1)).await;
             s.cancel().await.unwrap();
         });
         assert_eq!(out.one("failed")["error"]["sqlstate"], "57014");
