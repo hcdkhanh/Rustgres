@@ -392,6 +392,17 @@ test("the selected cells of a closed result come from the browser when all are h
   expect(log).toEqual([WHOLE, "save blob:1"]);
 });
 
+test("nothing has to be decided when the server closed a result that is here in full", async () => {
+  const { tab, result } = open(undefined, "all");
+  answers[PREPARE] = [fail(422, "expired", CLOSED)];
+  answers[WHOLE] = [() => new Response("file")];
+  vi.stubGlobal("URL", { createObjectURL: () => "blob:1", revokeObjectURL() {} });
+  await exportResult(tab, "csv");
+  expect(log).toEqual([PREPARE, WHOLE, "save blob:1"]);
+  expect(result.expired).toBe(true);
+  expect(app.exportPanel).toBeNull();
+});
+
 test("a selection of a closed result is refused when one of its rows is not here", async () => {
   const { tab, result } = closed();
   result.pages.put(2, [["1001", "a", "x", "v"]]);
