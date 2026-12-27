@@ -52,7 +52,10 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
   }
   const { top, bottom } = selection.range;
   const chosen = selection.places(how.rows);
-  if (bottom - top >= MOST_ROWS) throw new Error("Copy up to 10,000 rows at a time, or export the selection.");
+  // A file has only the selected columns.
+  const instead = chosen.length > selection.places().length ? "select all columns of these rows and export the selection" : "export the selection";
+  const tooMuch = (most: string) => new Error(`Copy up to ${most} at a time, or ${instead}.`);
+  if (bottom - top >= MOST_ROWS) throw tooMuch("10,000 rows");
   // These changes are in the copy, whatever is staged or shown while it waits.
   const changes = table?.changes;
   await cells.load(top, bottom, "Nothing was copied", signal);
@@ -70,11 +73,11 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
   const shown = range(top, bottom + 1).map((row) => {
     const values = places.map((column) => cells.current(row, column, changes));
     values.forEach((cell, i) => (size += sizeInCopy(cell, names[i])));
-    if (size > MOST_BYTES) throw new Error("Copy up to 10 MB at a time, or export the selection.");
+    if (size > MOST_BYTES) throw tooMuch("10 MB");
     return values;
   });
   if (as === "insert") checkDates(columns, shown, staged);
-  const rows = await inFull(of, shown, top - lead, places, signal);
+  const rows = await inFull(of, shown, top - lead, places, tooMuch, signal);
   if (as === "insert") {
     // A cell of a new row that has no value yet is not NULL.
     const open = (row: number, column: number) => top + row < lead && staged(row, column) === undefined;
@@ -115,14 +118,16 @@ function checkDates(columns: Column[], rows: Cell[][], staged: (row: number, col
 }
 
 /** Reads the values that are here only in part. `top` is the first row in the result, and `places` are the columns there. */
-async function inFull({ tab, result }: Shown, rows: Cell[][], top: number, places: number[], signal: AbortSignal): Promise<(string | null)[][]> {
+async function inFull(
+  { tab, result }: Shown, rows: Cell[][], top: number, places: number[], tooMuch: (most: string) => Error, signal: AbortSignal,
+): Promise<(string | null)[][]> {
   const isLong = (cell: Cell) => cell !== null && typeof cell === "object";
   const wanted = rows
     .map((row, i) => ({ row: top + i, columns: row.flatMap((cell, column) => (isLong(cell) ? [places[column]!] : [])) }))
     .filter(({ columns }) => columns.length);
   if (wanted.length) {
     const count = wanted.reduce((sum, { columns }) => sum + columns.length, 0);
-    if (count > MOST_LONG) throw new Error(`Copy up to ${MOST_LONG} long values at a time, or export the selection.`);
+    if (count > MOST_LONG) throw tooMuch(`${MOST_LONG} long values`);
     if (!result.canOpenCells) {
       throw new Error("Nothing was copied, because the result is closed and only the start of its long values is here.");
     }
