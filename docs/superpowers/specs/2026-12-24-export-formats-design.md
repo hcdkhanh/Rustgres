@@ -114,6 +114,9 @@ COMMIT;
 
 ### XLSX
 
+**Postponed by the owner on 2026-12-27.** Nothing of this is built, and the panel
+does not offer it. What follows is kept for later.
+
 One sheet, with the names in a first row that stays in view.
 
 | Value | Cell |
@@ -199,7 +202,7 @@ writes one row at a time. A row can now fail.
 
 1. **Text formats,** with the panel, the formula option and the expired result.
 2. **Selection.** Also in the menu of the grid.
-3. **XLSX.** Image size and memory are measured before review.
+3. **XLSX, postponed.** Image size and memory are measured before review.
 
 ## Done when
 
