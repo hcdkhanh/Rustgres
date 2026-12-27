@@ -1,5 +1,5 @@
 # Test databases, and a container that runs cargo:
-#   docker compose -f compose.test.yaml up -d --wait pg15 pg19
+#   docker compose -f compose.test.yaml up -d --wait pg15 pg19 ssh pg15tls pg19tls
 #   docker compose -f compose.test.yaml run --rm cargo test
 name: rustgres-test
 
@@ -12,6 +12,11 @@ x-postgres: &postgres
     interval: 1s
     retries: 60
 
+x-tls: &tls
+  command: ["-c", "fsync=off", "-c", "shared_buffers=32MB", "-c", "ssl=on", "-c", "ssl_cert_file=/keys/pg/server.crt", "-c", "ssl_key_file=/keys/pg/server.key"]
+  volumes: ["keys:/keys:ro"]
+  depends_on: { ssh: { condition: service_healthy, restart: true } }
+
 services:
   pg15:
     <<: *postgres
@@ -22,6 +27,20 @@ services:
     <<: *postgres
     image: postgres:19-alpine
     ports: ["127.0.0.1:55419:5432"]
+    tmpfs: ["/var/lib/postgresql"]
+  # An SSH server, which also makes the certificates of the two Postgres servers with TLS.
+  ssh:
+    build: server/tests/ssh
+    init: true
+    volumes: ["keys:/keys"]
+    healthcheck: { test: ["CMD", "test", "-f", "/tmp/ready"], interval: 1s, retries: 60 }
+  pg15tls:
+    <<: [*tls, *postgres]
+    image: postgres:15-alpine
+    tmpfs: ["/var/lib/postgresql/data"]
+  pg19tls:
+    <<: [*tls, *postgres]
+    image: postgres:19-alpine
     tmpfs: ["/var/lib/postgresql"]
   cargo:
     profiles: [tools]
@@ -35,6 +54,7 @@ services:
       - .:/src
       - target:/target
       - registry:/usr/local/cargo/registry
+      - keys:/keys:ro
 
   # Four separate servers, one for each parallel browser test worker.
   app:
@@ -58,3 +78,4 @@ services:
 volumes:
   target:
   registry:
+  keys:
