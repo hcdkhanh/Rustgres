@@ -1055,7 +1055,7 @@ impl Session {
         let mut state = match self.start().await {
             Ok(state) => state,
             Err(fail) => {
-                ending.send_replace(Some(Exported { rows: 0, error: Some(fail.message) }));
+                ending.tell(Exported { rows: 0, error: Some(fail.message) });
                 return;
             }
         };
@@ -1093,7 +1093,7 @@ impl Session {
             Err(Stop::Fail(fail)) => Some(self.failed_page(state, fail).await.message),
         };
         state.touch();
-        ending.send_replace(Some(Exported { rows, error }));
+        ending.tell(Exported { rows, error });
     }
 
     /// Returns false when the user cancelled it between two statements, which harmed nothing.
