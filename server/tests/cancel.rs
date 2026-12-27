@@ -34,7 +34,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, copy_bidirectional},
     net::{TcpListener, TcpStream, UnixListener, lookup_host},
-    sync::{Notify, mpsc},
+    sync::{Notify, mpsc, watch},
     task::{JoinHandle, JoinSet},
     time::{sleep, timeout},
 };
@@ -69,6 +69,10 @@ struct Between {
     /// How many of the next connections are held back until `let_go`.
     held: Arc<AtomicUsize>,
     go: Arc<Notify>,
+    /// Goes up when the connections that are open now have to stand still for ever.
+    frozen: watch::Sender<usize>,
+    /// Tells that something was sent on one of those.
+    stuck: Arc<Notify>,
     /// What the silent ones asked for first.
     asked: Arc<Mutex<Vec<u32>>>,
 }
@@ -87,8 +91,11 @@ impl Between {
             silent: silent.clone(),
             held: held.clone(),
             go: go.clone(),
+            frozen: watch::Sender::new(0),
+            stuck: Arc::default(),
             asked: asked.clone(),
         };
+        let (freeze, stuck) = (between.frozen.clone(), between.stuck.clone());
         tokio::spawn(async move {
             loop {
                 let (mut from, _) = listener.accept().await.unwrap();
@@ -105,13 +112,20 @@ impl Between {
                     continue;
                 }
                 let wait = held.try_update(Ordering::SeqCst, Ordering::SeqCst, less).is_ok();
-                let (host, go) = (host.clone(), go.clone());
+                let (host, go, stuck) = (host.clone(), go.clone(), stuck.clone());
+                let mut frozen = freeze.subscribe();
                 tokio::spawn(async move {
                     if wait {
                         go.notified().await;
                     }
                     let mut to = TcpStream::connect((host.as_str(), port)).await.unwrap();
-                    copy_bidirectional(&mut from, &mut to).await
+                    tokio::select! {
+                        _ = copy_bidirectional(&mut from, &mut to) => return,
+                        _ = frozen.changed() => {}
+                    }
+                    let _ = from.readable().await;
+                    stuck.notify_one();
+                    pending().await
                 });
             }
         });
@@ -133,6 +147,11 @@ impl Between {
     /// Holds back the next connection, as a slow way does.
     fn hold(&self) {
         self.held.store(1, Ordering::SeqCst);
+    }
+
+    /// Nothing arrives any more from the connections that are open now.
+    fn freeze(&self) {
+        self.frozen.send_modify(|times| *times += 1);
     }
 
     fn let_go(&self) {
@@ -565,6 +584,44 @@ async fn a_stop_at_any_moment_leaves_the_tab_in_order() {
             assert!(fresh.all("notice").is_empty(), "round {round}: {fresh:?}");
         }
         assert!(stopped > 50, "only {stopped} were stopped");
+    })
+    .await;
+}
+
+/// Before `drop table`, the open results of the other tabs are closed. That can take for ever when
+/// their server does not answer, and is a part of the run like any other.
+#[tokio::test]
+async fn waiting_for_the_results_of_other_tabs_can_be_stopped() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table kept()").await.unwrap();
+        for leaves in [false, true] {
+            let between = Between::new(db.clone(), SslMode::Disable).await;
+            let app = App::new().login().await;
+            let saved = app.post("/api/connections", form(&between.db)).await.ok().json();
+            let run = |script: &str| json!({ "connectionId": saved["id"], "script": script });
+            let open = run("select generate_series(1, 600)");
+            app.post("/api/tabs/other/run", open).await.ok().lines().ok();
+            between.freeze();
+            let drops = tokio::spawn({
+                let (app, body) = (app.clone(), run("drop table kept"));
+                async move { app.post("/api/tabs/t/run", body).await }
+            });
+            timeout(LATE, between.stuck.notified()).await.expect("the result must be closed");
+            if leaves {
+                drops.abort();
+                let _ = drops.await;
+            } else {
+                app.post("/api/tabs/t/cancel", json!({})).await.ok();
+                let out = timeout(LATE, drops).await.expect("the stop was lost").unwrap();
+                let out = out.ok().lines();
+                let message = "Cancelled before this statement ran.";
+                assert_eq!(out.one("failed")["error"]["message"], message);
+            }
+            // The tab is free, and the statement was never sent.
+            let next = app.post("/api/tabs/t/run", run("select to_regclass('kept')")).await;
+            assert_eq!(next.ok().lines().ok().rows(), [&json!(["kept"])]);
+        }
     })
     .await;
 }

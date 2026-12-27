@@ -201,9 +201,13 @@ impl Registry {
             let others = tabs.entries.iter().filter(|(id, e)| *id != tab && e.config == *config);
             others.map(|(_, entry)| entry.session.clone()).collect()
         };
-        for session in others {
-            session.close_idle_cursor(Duration::ZERO).await;
-        }
+        // Goes on when nobody waits any more, because a result must not be left half closed.
+        let closing = tokio::spawn(async move {
+            for session in others {
+                session.close_idle_cursor(Duration::ZERO).await;
+            }
+        });
+        let _ = closing.await;
     }
 }
 

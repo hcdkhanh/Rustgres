@@ -327,7 +327,27 @@ impl Session {
 
     /// Runs statements in order and stops at the first failure.
     pub async fn run(&self, script: &str, options: Options, out: Out) {
+        self.run_after(async {}, script, options, out).await;
+    }
+
+    /// Like [`Session::run`], but waits for `first` before it. That is a part of the run, so a stop
+    /// ends it, and then no statement is sent. May drop `first`.
+    pub async fn run_after(
+        &self,
+        first: impl Future<Output = ()>,
+        script: &str,
+        options: Options,
+        out: Out,
+    ) {
         let state = &mut *self.start().await;
+        // Postgres does nothing for this tab yet, so it needs no request to stop.
+        self.postgres_done.store(true, Ordering::SeqCst);
+        tokio::select! {
+            () = first => {}
+            () = self.cancelled() => {}
+            () = out.closed() => {}
+        }
+        self.postgres_done.store(false, Ordering::SeqCst);
         self.work(state, &sql::split(script), options, &out).await;
         let _ = out.send(Event::Tx { state: self.tx() }).await;
     }
