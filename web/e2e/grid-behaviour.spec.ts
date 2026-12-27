@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
 import { expect, test, type Backend } from "./fixtures";
 import { button, cell, cells, editor, menuItem, run, setting, status, treeItem } from "./helpers";
+import { gate } from "./importing";
 
 // What the grid does with keys, the mouse, scrolling and the focus, as a user notices it.
 
@@ -235,19 +236,28 @@ test("dragging an edge changes only the width, which a sort of a query keeps", a
 });
 
 test("widths follow the first rows as they arrive", async ({ workspace: page }) => {
-  // A slow network, on which the rows of one page arrive one by one.
+  // A slow network, on which the wide row and the end arrive when the test says so.
+  const [wide, end] = [gate(), gate()];
+  await page.exposeFunction("until", (part: "wide" | "end") => (part === "wide" ? wide : end).opened);
   await page.evaluate(() => {
+    const { until } = window as unknown as { until(part: "wide" | "end"): Promise<void> };
     const real = window.fetch;
     window.fetch = async (input, init) => {
       const reply = await real(input, init);
       if (!String(input).endsWith("/run")) return reply;
-      const lines = (await reply.text()).split(/(?<=\n)/);
+      const text = await reply.text();
+      const wide = text.indexOf('["ww');
+      const end = text.indexOf("\n", wide) + 1;
+      const bytes = (from: number, to?: number) => new TextEncoder().encode(text.slice(from, to));
       const body = new ReadableStream({
         async start(stream) {
-          for (const line of lines) {
-            stream.enqueue(new TextEncoder().encode(line));
-            await new Promise((done) => setTimeout(done, 200));
-          }
+          stream.enqueue(bytes(0, wide));
+          await until("wide");
+          // Rows that come less than 50 ms after others are drawn with the next ones.
+          await new Promise((done) => setTimeout(done, 60));
+          stream.enqueue(bytes(wide, end));
+          await until("end");
+          stream.enqueue(bytes(end));
           stream.close();
         },
       });
@@ -258,8 +268,12 @@ test("widths follow the first rows as they arrive", async ({ workspace: page }) 
   await page.keyboard.press("Control+Enter");
   await expect(cells(page).first()).toBeVisible();
   expect(await width(page, /^a/)).toBeLessThan(150);
+  wide.open();
   await expect(cell(page, "w".repeat(40))).toBeVisible();
   await expect.poll(() => width(page, /^a/)).toBeGreaterThan(300);
+  await expect(status(page)).toContainText("Running");
+  end.open();
+  await expect(status(page)).toContainText(" ms");
 });
 
 test("each tab and each result keeps its cursor, place and widths", async ({ workspace: page }) => {

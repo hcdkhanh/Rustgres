@@ -109,6 +109,7 @@ pub async fn resolve(app: &AppState, id: &str) -> Result<ConnConfig> {
             ca_cert: c.ca_cert,
             read_only: c.read_only,
             default_schema: c.default_schema,
+            ssh: None,
         })
     })
     .await
@@ -250,6 +251,7 @@ pub async fn test(State(app): State<AppState>, Json(form): Json<Form>) -> Result
         ca_cert: form.ca_cert,
         read_only: form.read_only,
         default_schema: form.default_schema,
+        ssh: None,
     };
     let connected = config.connect().await?;
     let row = connected.client.query_one("SHOW server_version", &[]).await;
