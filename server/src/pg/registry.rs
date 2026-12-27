@@ -53,7 +53,7 @@ struct Entry {
     outdated: bool,
     session: Arc<Session>,
     last_seen: Instant,
-    /// The turn of the request that opened it.
+    /// The latest turn of the requests that got it.
     asked: Turn,
 }
 
@@ -178,6 +178,8 @@ impl Tabs {
             };
         }
         if !entry.session.is_lost() {
+            // Its transaction may be of this request from now on.
+            entry.asked = entry.asked.max(asked);
             return Ok(Next::Session(entry.session.clone()));
         }
         let lost_transaction = entry.session.lost_transaction();

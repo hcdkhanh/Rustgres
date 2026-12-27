@@ -795,6 +795,41 @@ async fn a_later_request_that_connects_last_gets_the_tab() {
     .await;
 }
 
+/// The last request uses the session that the first one has opened.
+#[tokio::test]
+async fn a_request_in_between_that_connects_last_leaves_the_session() {
+    both(|db| async move {
+        for last_connects_too in [false, true] {
+            let r = registry(60_000, 60_000);
+            let (way, other) = (Way::to(&db).await, Way::to(&db).await);
+            way.hold_next();
+            other.hold_next();
+            let mut first = Box::pin(r.get_or_open("tab", "shop", &way.config));
+            let mut between = Box::pin(r.get_or_open("tab", "copy", &other.config));
+            let mut last = Box::pin(r.get_or_open("tab", "shop", &way.config));
+            let short = Duration::from_millis(200);
+            assert!(timeout(short, &mut first).await.is_err());
+            assert!(timeout(short, &mut between).await.is_err());
+            if last_connects_too {
+                way.hold_next();
+                assert!(timeout(short, &mut last).await.is_err());
+            }
+            way.release();
+            let first = first.await.unwrap();
+            let last = last.await.unwrap();
+            assert!(Arc::ptr_eq(&first, &last));
+            run(&last, "begin").await.ok();
+            other.release();
+            let fail = between.await.err().unwrap();
+            assert!(fail.message.contains("nothing was run"), "{}", fail.message);
+            let kept = r.get_or_open("tab", "shop", &way.config).await.unwrap();
+            assert!(Arc::ptr_eq(&last, &kept));
+            assert_eq!(kept.tx(), Tx::Open);
+        }
+    })
+    .await;
+}
+
 /// It has read the settings before they were changed.
 #[tokio::test]
 async fn an_earlier_request_that_asks_late_leaves_the_session_of_a_later_one() {
