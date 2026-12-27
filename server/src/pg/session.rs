@@ -827,8 +827,8 @@ impl Session {
         if let Err(stop) = self.still_wanted_by(out).await {
             if use_cursor && owns_tx {
                 self.roll_back().await;
-            } else if use_cursor {
-                self.clean_up(&format!("CLOSE {CURSOR}")).await.map_err(|e| self.fail(e))?;
+            } else if use_cursor && self.clean_up(&format!("CLOSE {CURSOR}")).await.is_err() {
+                self.set_tx(Tx::Failed);
             }
             return Err(stop);
         }
