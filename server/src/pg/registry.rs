@@ -51,9 +51,15 @@ struct Entry {
     outdated: bool,
     session: Arc<Session>,
     last_seen: Instant,
+    /// The number of the request that opened it.
+    asked: u64,
 }
 
 impl Entry {
+    fn is_for(&self, connection: &str, config: &ConnConfig) -> bool {
+        self.connection == connection && self.config == *config
+    }
+
     /// Whatever works with a session holds on to it. Only an export that was ordered does not yet.
     fn is_used(&self) -> bool {
         Arc::strong_count(&self.session) > 1 || self.session.has_exports()
@@ -70,6 +76,8 @@ struct Tabs {
     entries: HashMap<String, Entry>,
     /// Tabs that have no session any more, though the user did not end it.
     gone: HashMap<String, Gone>,
+    /// How many requests have asked for a session.
+    asked: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -81,6 +89,53 @@ enum Gone {
     Quietly,
     /// The user knows.
     Told,
+}
+
+impl Tabs {
+    fn next(&mut self, tab: &str, connection: &str, config: &ConnConfig) -> Result<Next, PgFail> {
+        // Says once that a transaction was lost. The next statement was perhaps meant for it, so
+        // that must not run on a new connection unless the user allows it.
+        let gone = &mut self.gone;
+        let gone_before = gone.remove(tab);
+        let mut lost = |reason: PgFail| {
+            gone.insert(tab.to_owned(), Gone::Told);
+            Err(reason)
+        };
+        if let Some(how) = gone_before {
+            let message = "This tab was out of contact for too long, so its connection was closed.";
+            return match how {
+                Gone::WithTransaction => lost(PgFail::new(FailKind::Connection, message)),
+                Gone::Changed => lost(PgFail::new(FailKind::Connection, CHANGED)),
+                _ => Ok(Next::Open(Some(how))),
+            };
+        }
+        let Some(entry) = self.entries.get_mut(tab) else {
+            return Ok(Next::Open(None));
+        };
+        entry.last_seen = Instant::now();
+        // Another connection may have the same settings. It is changed and deleted by itself.
+        if !entry.is_for(connection, config) {
+            // What was lost before does not matter to another connection.
+            let lost_transaction = match entry.connection == connection {
+                true => entry.has_transaction(),
+                false => entry.session.tx() != Tx::Auto,
+            };
+            self.entries.remove(tab);
+            return match lost_transaction {
+                true => lost(PgFail::new(FailKind::Connection, CHANGED)),
+                false => Ok(Next::Open(Some(Gone::Quietly))),
+            };
+        }
+        if !entry.session.is_lost() {
+            return Ok(Next::Session(entry.session.clone()));
+        }
+        let lost_transaction = entry.session.lost_transaction();
+        self.entries.remove(tab);
+        match lost_transaction {
+            Some(reason) => lost(reason),
+            None => Ok(Next::Open(Some(Gone::Quietly))),
+        }
+    }
 }
 
 type Entries = Mutex<Tabs>;
@@ -125,7 +180,12 @@ impl Registry {
         config: &ConnConfig,
         allowed: bool,
     ) -> Result<Arc<Session>, PgFail> {
-        let gone = match self.next(tab, connection, config)? {
+        let (asked, next) = {
+            let mut tabs = lock(&self.entries);
+            tabs.asked += 1;
+            (tabs.asked, tabs.next(tab, connection, config)?)
+        };
+        let gone = match next {
             Next::Session(session) => return Ok(session),
             Next::Open(gone) => gone,
         };
@@ -139,8 +199,15 @@ impl Registry {
         opened.begin_exports_within(self.export_begin);
         let opened = Arc::new(opened);
         opened.set_reopened(gone == Some(Gone::Quietly));
-        // Another request may have opened one meanwhile. Keep the first.
-        if let Next::Session(session) = self.next(tab, connection, config)? {
+        let mut tabs = lock(&self.entries);
+        // A later request knows better where the tab belongs, and may have begun a transaction.
+        let is_late = |entry: &Entry| entry.asked > asked && !entry.is_for(connection, config);
+        if tabs.entries.get(tab).is_some_and(is_late) {
+            let message = "This tab got another connection meanwhile, so nothing was run.";
+            return Err(PgFail::new(FailKind::Connection, message));
+        }
+        // Another request may have opened the same meanwhile. Keep the first.
+        if let Next::Session(session) = tabs.next(tab, connection, config)? {
             return Ok(session);
         }
         let entry = Entry {
@@ -149,56 +216,10 @@ impl Registry {
             outdated: false,
             session: opened.clone(),
             last_seen: Instant::now(),
+            asked,
         };
-        lock(&self.entries).entries.insert(tab.to_owned(), entry);
+        tabs.entries.insert(tab.to_owned(), entry);
         Ok(opened)
-    }
-
-    fn next(&self, tab: &str, connection: &str, config: &ConnConfig) -> Result<Next, PgFail> {
-        let mut tabs = lock(&self.entries);
-        let tabs = &mut *tabs;
-        // Says once that a transaction was lost. The next statement was perhaps meant for it, so
-        // that must not run on a new connection unless the user allows it.
-        let gone = &mut tabs.gone;
-        let gone_before = gone.remove(tab);
-        let mut lost = |reason: PgFail| {
-            gone.insert(tab.to_owned(), Gone::Told);
-            Err(reason)
-        };
-        if let Some(how) = gone_before {
-            let message = "This tab was out of contact for too long, so its connection was closed.";
-            return match how {
-                Gone::WithTransaction => lost(PgFail::new(FailKind::Connection, message)),
-                Gone::Changed => lost(PgFail::new(FailKind::Connection, CHANGED)),
-                _ => Ok(Next::Open(Some(how))),
-            };
-        }
-        let Some(entry) = tabs.entries.get_mut(tab) else {
-            return Ok(Next::Open(None));
-        };
-        entry.last_seen = Instant::now();
-        // Another connection may have the same settings. It is changed and deleted by itself.
-        if entry.connection != connection || entry.config != *config {
-            // What was lost before does not matter to another connection.
-            let lost_transaction = match entry.connection == connection {
-                true => entry.has_transaction(),
-                false => entry.session.tx() != Tx::Auto,
-            };
-            tabs.entries.remove(tab);
-            return match lost_transaction {
-                true => lost(PgFail::new(FailKind::Connection, CHANGED)),
-                false => Ok(Next::Open(Some(Gone::Quietly))),
-            };
-        }
-        if !entry.session.is_lost() {
-            return Ok(Next::Session(entry.session.clone()));
-        }
-        let lost_transaction = entry.session.lost_transaction();
-        tabs.entries.remove(tab);
-        match lost_transaction {
-            Some(reason) => lost(reason),
-            None => Ok(Next::Open(Some(Gone::Quietly))),
-        }
     }
 
     pub fn get(&self, tab: &str) -> Option<Arc<Session>> {
@@ -303,7 +324,7 @@ async fn close_outdated(entries: Weak<Entries>) {
         {
             let Some(entries) = entries.upgrade() else { return };
             let mut tabs = lock(&entries);
-            let Tabs { entries, gone } = &mut *tabs;
+            let Tabs { entries, gone, .. } = &mut *tabs;
             entries.retain(|tab, entry| {
                 if !entry.outdated {
                     return true;
@@ -334,7 +355,7 @@ async fn clean_up(entries: Weak<Entries>, limits: Limits) {
         timer.tick().await;
         let Some(entries) = entries.upgrade() else { return };
         let mut tabs = lock(&entries);
-        let Tabs { entries, gone } = &mut *tabs;
+        let Tabs { entries, gone, .. } = &mut *tabs;
         entries.retain(|tab, entry| {
             let keep = entry.last_seen.elapsed() < limits.session_idle || entry.session.is_busy();
             if !keep {

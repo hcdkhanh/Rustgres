@@ -630,6 +630,32 @@ async fn a_silent_tab_does_not_stop_the_statements_of_others() {
     .await;
 }
 
+/// The page does not do this, but a request can be older than its answer.
+#[tokio::test]
+async fn an_earlier_request_that_connects_late_leaves_the_session_of_a_later_one() {
+    both(|db| async move {
+        for connection in ["shop", "copy"] {
+            let r = Arc::new(registry(60_000, 60_000));
+            let slow = Way::to(&db).await;
+            slow.hold_next();
+            let earlier = tokio::spawn({
+                let (r, config) = (r.clone(), slow.config.clone());
+                async move { r.get_or_open("tab", "shop", &config).await.map(|_| ()) }
+            });
+            sleep(Duration::from_millis(300)).await;
+            let later = r.get_or_open("tab", connection, &db.config).await.unwrap();
+            run(&later, "begin").await.ok();
+            slow.release();
+            let fail = earlier.await.unwrap().unwrap_err();
+            assert!(fail.message.contains("nothing was run"), "{}", fail.message);
+            let kept = r.get_or_open("tab", connection, &db.config).await.unwrap();
+            assert!(Arc::ptr_eq(&later, &kept));
+            assert_eq!(kept.tx(), Tx::Open);
+        }
+    })
+    .await;
+}
+
 /// The loss belongs to the connection that the tab has left.
 #[tokio::test]
 async fn a_tab_that_moves_after_a_loss_can_run_at_once() {
