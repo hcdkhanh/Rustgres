@@ -44,7 +44,10 @@
   let switched = $state<HTMLInputElement>();
   /** Counts up to download the fields once more. */
   let downloads = $state(0);
-  const download = (_attempt: number) => load(() => import("./SshFields.svelte"));
+  const part = $derived.by(() => {
+    void downloads;
+    return tunnel ? load(() => import("./SshFields.svelte")) : null;
+  });
 
   const sent = () => ({ ...fields, ssh: tunnel ? sshBody(ssh, confirmed) : null });
   /** A key that was confirmed here and not saved yet, or else the saved one. */
@@ -121,8 +124,8 @@
     } catch (e) {
       const error = e instanceof ApiFail ? e : new ApiFail(0, "unknown", errorText(e));
       const key = keyQuestion(error);
-      // Without the fields there is no dialog either, and the message says enough.
-      if (key && form.querySelector("#ssh-host")) {
+      // It is asked beside the fields. If they could not be downloaded, the message says enough.
+      if (key && (await part?.then(() => true, () => false))) {
         // The dialog gives the focus back to what has it now. A button that is disabled cannot have it.
         busy = false;
         await tick();
@@ -315,8 +318,8 @@
         Connect through SSH
       </label>
       <p id="tunnel-help" class="muted">For a database that only an SSH server can reach.</p>
-      {#if tunnel}
-        {#await download(downloads)}
+      {#if part}
+        {#await part}
           <p class="muted">Loading…</p>
         {:then { default: SshFields }}
           <SshFields bind:ssh saved={savedSsh} problems={sshErrors} confirmed={known} asked={asked?.key ?? null} {answer} />

@@ -10,7 +10,7 @@ import {
 const KEY = "ed25519-openssh.plain";
 const [HOST_A, HOST_B] = ["host-a-ed25519.pub", "host-b-ed25519.pub"];
 const saved = async (backend: { api: Page["request"] }) => (await (await backend.api.get("/api/connections")).json())[0];
-const edit = (page: Page) => button(page, "Edit connection").click();
+const edit = (page: Page) => page.getByRole("banner").getByRole("button", { name: "Edit connection" }).click();
 
 /** Fails without printing what it looked for. */
 async function holdsNone(page: Page, secrets: string[]) {
@@ -354,8 +354,10 @@ test("an import leads to the form, too, when the key has changed", async ({ page
   await treeItem(page, "pets").click({ button: "right" });
   await menuItem(page, "Import a file…").click();
   await expect(screen(page)).toContainText("Choose a file, or drop it here");
-  await expect(alert).toContainText("has changed. No login was sent.");
-  await alert.getByRole("button", { name: "Edit connection" }).click();
+  // The list of tables cannot be read either, and says so in a place of its own.
+  const table = alert.filter({ has: button(page, "Edit connection") });
+  await expect(table).toContainText("has changed. No login was sent.");
+  await table.getByRole("button").click();
   await expect(sshHost(page)).toHaveValue(HOST);
 });
 
@@ -374,4 +376,23 @@ test("everything fits into a small window", async ({ page, backend }) => {
   for (const name of ["Cancel", "Use the new key"]) await expect(question(page).getByRole("button", { name })).toBeInViewport({ ratio: 1 });
   await button(page, "Use the new key").click();
   await expect(page.getByRole("status")).toContainText("Connected to Postgres 19");
+});
+
+test("the question waits for the fields when they are still on their way", async ({ page, backend }) => {
+  const [key, hostA, hostB] = await made(backend, KEY, HOST_A, HOST_B);
+  await connectThrough(backend, { privateKey: key, approvedKey: hostB });
+  await login(page);
+  await expect(editor(page)).toBeVisible();
+  const { open, opened } = gate();
+  await page.route("**/assets/*", async (route) => {
+    await opened;
+    await route.continue();
+  });
+  await edit(page);
+  const asked = page.waitForResponse((r) => r.url().endsWith("/connections/test"));
+  await button(page, "Test").click();
+  expect((await asked).status()).toBe(409);
+  await expect(page.getByRole("status")).toHaveText("Connecting…");
+  open();
+  await expect(question(page)).toContainText(fingerprint(hostA!));
 });
