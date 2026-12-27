@@ -39,7 +39,9 @@ connection is running. Both give up after 10 seconds without an answer.
 
 Whoever changes a saved connection calls `follow` in `http/connections.rs`, which
 closes what has other settings. So does whoever has just opened something, because
-the connection may have been changed since its settings were read.
+the connection may have been changed since its settings were read. If it was
+deleted, everything of it closes and the request fails. Results are closed each by
+itself, because a server that does not answer must not hold up the others.
 
 **SSH tunnels.** When `ConnConfig` has a `SharedTunnel`, `connect` opens a channel
 through that SSH server and gives it to the library as its connection. The
