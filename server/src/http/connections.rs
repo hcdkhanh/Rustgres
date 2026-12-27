@@ -448,7 +448,7 @@ mod tests {
             "passphrase": "hidden" } });
         let form: Form = serde_json::from_value(form).unwrap();
         let printed = format!("{form:?} {form:#?}");
-        assert!(printed.contains("shop") && printed.contains("bastion"), "{printed}");
-        assert!(!printed.contains("hidden"), "{printed}");
+        assert!(printed.contains("shop") && printed.contains("bastion"));
+        assert!(!printed.contains("hidden"));
     }
 }

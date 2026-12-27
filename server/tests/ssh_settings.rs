@@ -109,7 +109,7 @@ fn refused(answer: &Response) -> String {
     let text = String::from_utf8_lossy(&answer.body);
     assert_eq!((answer.status.as_u16(), &answer.json()["error"]["code"]), (400, &json!("invalid")));
     for secret in ["db-secret", "ssh-secret", "open-it", "PRIVATE KEY"] {
-        assert!(!text.contains(secret), "{text}");
+        assert!(!text.contains(secret), "the answer has a secret");
     }
     answer.json()["error"]["message"].as_str().unwrap().into()
 }
@@ -130,7 +130,7 @@ async fn an_ssh_server_is_saved_and_its_secrets_do_not_come_back() {
     assert_eq!(saved.list().await, json!([answer]));
     for text in [answer.to_string(), saved.list().await.to_string()] {
         for secret in ["db-secret", "open-it", "PRIVATE KEY", "\"privateKey\"", "\"password\":\""] {
-            assert!(!text.contains(secret), "{text}");
+            assert!(!text.contains(secret), "the answer has a secret");
         }
     }
     let key = made_file(1, Some("open-it"));
