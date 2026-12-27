@@ -50,7 +50,8 @@
 - **Repeated names are numbered within the selection,** as in a copy. The second `id` of a result is `id` when it is selected alone.
 - **The note about the row limit is left out** for a selection, which never reaches past it.
 - **"Export CSV" and "Export JSON"** in the palette go on exporting all rows, without the panel.
-- **The messages of a copy that is too large** say "or export the selection", because now that is possible. The server says it too, where it refuses more than 10 MB of long values.
+- **The messages of a copy that is too large** say "or export the selection", because now that is possible. The server says it too, where it refuses more than 10 MB of long values. "Copy rows" copies whole rows, but a file has only the selected columns, so its messages say to select all columns first.
+- **Nothing that decides about the file can be changed while the panel works.** Otherwise a choice made while the rows are read again would be dropped without a word, or the file would not be what the panel shows. The fields keep the focus, and "Cancel" works.
 
 ## Interfaces
 

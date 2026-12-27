@@ -89,6 +89,14 @@
     return `${rows === 1 ? "1 row" : `${rows.toLocaleString("en")} rows`}, ${chosen}`;
   }
 
+  /**
+   * Keeps the choices as they were asked for while something goes on, whether by mouse or by key, which clicks
+   * too. With `disabled`, the field that was used would lose the focus.
+   */
+  function keepChoices(event: MouseEvent) {
+    if (work && event.target instanceof HTMLInputElement) event.preventDefault();
+  }
+
   function choice(): Choice {
     if (isScript(format)) return { format, table: { schema, name: table } };
     return canHoldFormulas(format) && harmlessFormulas ? { format, harmlessFormulas } : { format };
@@ -159,6 +167,7 @@
 <dialog bind:this={dialog} aria-labelledby="{uid}-title" {...events}>
   <form
     novalidate
+    onclickcapture={keepChoices}
     onsubmit={(event) => {
       event.preventDefault();
       void start(!!missing?.again);
@@ -169,7 +178,7 @@
       <legend>Format</legend>
       <div class="formats">
         {#each FORMATS as { value, name } (value)}
-          <label><input type="radio" name="{uid}-format" {value} bind:group={format} onchange={() => (error = "")} />{name}</label>
+          <label><input type="radio" name="{uid}-format" {value} bind:group={format} aria-disabled={!!work} onchange={() => (error = "")} />{name}</label>
         {/each}
       </div>
     </fieldset>
@@ -180,8 +189,8 @@
         <legend>Rows</legend>
         <div class="rows">
           <!-- Those that are here can be all that there is to have. -->
-          <label><input type="radio" name="{uid}-rows" value={false} bind:group={onlySelected} onchange={() => (error = "")} />{all && !all.again ? "Loaded rows" : "All rows"}</label>
-          <label><input type="radio" name="{uid}-rows" value={true} bind:group={onlySelected} onchange={() => (error = "")} />Selection: {sizeOf(selected)}</label>
+          <label><input type="radio" name="{uid}-rows" value={false} bind:group={onlySelected} aria-disabled={!!work} onchange={() => (error = "")} />{all && !all.again ? "Loaded rows" : "All rows"}</label>
+          <label><input type="radio" name="{uid}-rows" value={true} bind:group={onlySelected} aria-disabled={!!work} onchange={() => (error = "")} />Selection: {sizeOf(selected)}</label>
         </div>
       </fieldset>
     {/if}
@@ -190,11 +199,11 @@
       <div class="two">
         <div>
           <label for="{uid}-schema">Schema</label>
-          <input id="{uid}-schema" bind:this={schemaField} bind:value={schema} autocomplete="off" spellcheck="false" aria-invalid={nameless && !schema} aria-describedby="{uid}-nameless" />
+          <input id="{uid}-schema" bind:this={schemaField} bind:value={schema} readonly={!!work} autocomplete="off" spellcheck="false" aria-invalid={nameless && !schema} aria-describedby="{uid}-nameless" />
         </div>
         <div>
           <label for="{uid}-table">Table</label>
-          <input id="{uid}-table" bind:this={tableField} bind:value={table} autocomplete="off" spellcheck="false" aria-invalid={nameless && !table} aria-describedby="{uid}-nameless" />
+          <input id="{uid}-table" bind:this={tableField} bind:value={table} readonly={!!work} autocomplete="off" spellcheck="false" aria-invalid={nameless && !table} aria-describedby="{uid}-nameless" />
         </div>
         <p id="{uid}-nameless" class={nameless && !(schema && table) ? "error" : "muted"}>
           {nameless && !(schema && table) ? "Enter the schema and the table that the script writes to." : "The script writes to this table. Upper and lower case count."}
@@ -202,7 +211,7 @@
       </div>
     {:else if canHoldFormulas(format)}
       <div class="option">
-        <input id="{uid}-formulas" type="checkbox" bind:checked={harmlessFormulas} aria-describedby="{uid}-formulas-help" />
+        <input id="{uid}-formulas" type="checkbox" bind:checked={harmlessFormulas} aria-disabled={!!work} aria-describedby="{uid}-formulas-help" />
         <div>
           <label for="{uid}-formulas">Make formulas harmless</label>
           <p id="{uid}-formulas-help" class="muted">
@@ -253,6 +262,10 @@
   .two p { grid-column: 1 / -1; }
   .option { display: flex; gap: 8px; }
   .option input { flex: none; margin-top: 2px; }
+  /* The server mostly answers before this is seen. */
+  label:has([aria-disabled="true"]), .option [aria-disabled="true"], .option [aria-disabled="true"] + div, input:read-only:not([type]) {
+    opacity: 0.6; cursor: default; transition: opacity 0s 0.3s;
+  }
   .notes { display: grid; gap: 6px; }
   .warning { color: var(--warning-text); }
   .actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }

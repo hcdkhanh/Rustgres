@@ -782,6 +782,98 @@ test("a script of some columns writes only these", async ({ workspace: page, bac
   await expect(panel).toContainText("Postgres generates all of these columns, so a script would have nothing to write.");
 });
 
+test("nothing that decides about the file can be changed while the panel works", async ({ workspace: page }) => {
+  await run(page, THREE);
+  await cell(page, "row 2").click();
+  await cell(page, "row 3").click({ modifiers: ["Shift"] });
+  const { arrive, waiting } = await holdCheck(page);
+  const panel = await exportSelection(page);
+  await panel.getByRole("radio", { name: "TSV" }).check();
+  await page.keyboard.press("Enter");
+  await waiting;
+  await expect(panel.getByRole("status")).toHaveText("Asking the server…");
+  const chosen = async () => {
+    await expect(panel.getByRole("radio", { name: "TSV" })).toBeChecked();
+    await expect(choice(page, /^Selection/)).toBeChecked();
+    await expect(panel.getByRole("checkbox")).not.toBeChecked();
+  };
+  // Whoever pressed Enter in a field is still there.
+  await expect(panel.getByRole("radio", { name: "TSV" })).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await chosen();
+  for (const field of [choice(page, "All rows"), panel.getByRole("radio", { name: "INSERT" }), panel.getByRole("checkbox")]) {
+    await expect(field).toHaveAttribute("aria-disabled", "true");
+    await field.click({ force: true });
+    await chosen();
+  }
+  await panel.getByText("Make formulas harmless").click({ force: true });
+  await chosen();
+  await panel.getByRole("checkbox").press("Space");
+  await chosen();
+  await expect(button(page, "Cancel")).toBeEnabled();
+  const file = await saved(page, async () => arrive());
+  expect(file.name).toBe("query1-selection.tsv");
+  expect(lines(file.text)).toEqual(["t", "row 2", "row 3"]);
+});
+
+test("the table of a script stays as it was sent while the server is asked, and Cancel works", async ({ workspace: page }) => {
+  await run(page, MANY);
+  const files = watchFiles(page);
+  const { arrive, waiting } = await holdCheck(page);
+  const panel = await exportPanel(page);
+  await panel.getByRole("radio", { name: "INSERT" }).check();
+  await panel.getByLabel("Schema").fill("public");
+  await panel.getByLabel("Table").fill("t");
+  await page.keyboard.press("Enter");
+  await waiting;
+  await expect(panel.getByLabel("Table")).toBeFocused();
+  await page.keyboard.type("wo");
+  await expect(panel.getByLabel("Table")).toHaveValue("t");
+  await expect(panel.getByLabel("Schema")).not.toBeEditable();
+  await button(page, "Cancel").click();
+  await expect(panel).toHaveCount(0);
+  arrive();
+  await page.waitForTimeout(300);
+  expect(files).toEqual([]);
+});
+
+test("the selection cannot be chosen while the rows are read again", async ({ workspace: page, backend }) => {
+  await run(page, THREE);
+  await cell(page, "row 2").click();
+  await expire(backend);
+  // The page learns that it is closed from an export.
+  await exportSelection(page);
+  await saved(page, () => page.keyboard.press("Enter"));
+  await expect(status(page)).not.toContainText("Exporting");
+  const panel = await exportSelection(page);
+  await choice(page, "All rows").check();
+  let go = () => {};
+  const held = new Promise<void>((resolve) => (go = resolve));
+  await page.route("**/refine", async (route) => {
+    await held;
+    await route.continue();
+  });
+  await button(page, "Read again and export").click();
+  await expect(panel.getByRole("status")).toHaveText("Reading the rows again…");
+  await choice(page, /^Selection/).click({ force: true });
+  await expect(choice(page, "All rows")).toBeChecked();
+  const file = await saved(page, async () => go());
+  expect(file.name).toBe("query1.csv");
+  expect(lines(file.text)).toHaveLength(3001);
+});
+
+test("the fields can be used again when the server has refused", async ({ workspace: page }) => {
+  await run(page, MANY);
+  const panel = await exportPanel(page);
+  await page.route("**/results/*/exports", (route) => route.fulfill({ status: 422, json: { error: { code: "rejected", message: "Not this one.", pg: null } } }));
+  await page.keyboard.press("Enter");
+  await expect(panel.getByRole("alert")).toHaveText("Not this one.");
+  await expect(panel.getByRole("radio", { name: "CSV" })).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(panel.getByRole("radio", { name: "TSV" })).toBeChecked();
+  await expect(panel.getByRole("alert")).toHaveCount(0);
+});
+
 test("there is no choice where nothing is selected", async ({ workspace: page }) => {
   await run(page, "select 1 as a where false");
   const panel = await exportPanel(page);
