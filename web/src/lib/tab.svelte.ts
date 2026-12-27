@@ -363,13 +363,15 @@ export class Tab {
           Object.assign(fresh, { columns: event.columns, styles: event.styles, resultId: event.resultId, limit: event.limit });
         } else if (event.type === "done") {
           fresh.finish(rows, event.end, event.rows, event.ms, event.open);
-          this.results[this.results.indexOf(old)] = fresh;
-          this.shown = fresh;
-          this.ms = event.ms;
         } else if (event.type === "failed") {
           this.cancelled = event.error.kind === "cancelled";
           old.problem = this.explained(event.error);
         } else if (event.type === "tx") this.tx = event.state;
+      }
+      if (fresh.end) {
+        this.results[this.results.indexOf(old)] = fresh;
+        this.shown = fresh;
+        this.ms = fresh.ms;
       }
     } catch (e) {
       old.problem = e instanceof ApiFail && e.pg ? this.explained(e.pg) : errorText(e);
