@@ -1,4 +1,5 @@
 import type { Cells, Shown } from "./cells.svelte";
+import { range } from "./scroll";
 import type { Viewport } from "./viewport.svelte";
 
 /** The cursor, and the cells between it and the place where the selection began. */
@@ -26,6 +27,12 @@ export class Selection {
   has(row: number, column: number): boolean {
     const { top, bottom, left, right } = this.range;
     return row >= top && row <= bottom && column >= left && column <= right;
+  }
+
+  /** The selected columns, or all of them, in the order of the screen. */
+  places(whole = false): number[] {
+    const { left, right } = this.range;
+    return whole ? range(0, this.of.result.columns.length) : range(left, right + 1);
   }
 
   move(row: number, column: number, extend: boolean) {
