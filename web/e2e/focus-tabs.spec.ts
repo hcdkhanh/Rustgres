@@ -33,6 +33,9 @@ test("the buttons for pages keep the focus on the last and the first page", asyn
   await expect(pages(page)).toContainText("Page 1 of 3");
   const next = button(page, "Next page");
   const previous = button(page, "Previous page");
+  // The buttons wait for the grid, whose code comes later than the rows.
+  await expect(next).toBeEnabled();
+  await expect(grid(page)).toBeVisible();
   await next.focus();
   await page.keyboard.press("Enter");
   await expect(pages(page)).toContainText("Page 2 of 3");
