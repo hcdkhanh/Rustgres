@@ -13,6 +13,8 @@ use std::{
 };
 use tokio::{sync::mpsc, time::sleep};
 
+const CHANGED: &str =
+    "The connection's settings were changed, so this tab's connection was closed.";
 const MILLION: &str = "select g from generate_series(1,1000000) g";
 
 fn result_id(out: &Output) -> u64 {
@@ -460,6 +462,81 @@ async fn connections_with_the_same_settings_share_no_session() {
             run(&second, "select * from mine").await.one("failed")["error"]["sqlstate"],
             "42P01"
         );
+        // A change of one leaves the other as it is.
+        let mut changed = db.config.clone();
+        changed.read_only = true;
+        r.follow("shop", Some(&changed));
+        sleep(Duration::from_millis(300)).await;
+        assert!(Arc::ptr_eq(&second, &r.get_or_open("tab", "copy", &db.config).await.unwrap()));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_change_closes_every_session_that_nothing_uses() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        let mut changed = db.config.clone();
+        changed.read_only = true;
+        run(&r.get_or_open("idle", "shop", &db.config).await.unwrap(), "select 1").await.ok();
+        run(&r.get_or_open("open", "shop", &db.config).await.unwrap(), "begin").await.ok();
+        run(&r.get_or_open("kept", "shop", &changed).await.unwrap(), "select 1").await.ok();
+        // The same settings change nothing.
+        assert_eq!(backends(&db).await.len(), 3);
+        let busy = r.get_or_open("busy", "shop", &db.config).await.unwrap();
+        let slow = tokio::spawn(async move { run(&busy, "select 'done', pg_sleep(1.5)").await });
+        sleep(Duration::from_millis(500)).await;
+
+        r.follow("shop", Some(&changed));
+        // The browser still answers for its tabs.
+        r.ping(&["idle".into(), "open".into(), "busy".into()]);
+        let mut left: Vec<String> = Vec::new();
+        for _ in 0..50 {
+            left = backends(&db).await;
+            left.sort();
+            if left.len() == 2 {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(left, ["active", "idle"]);
+        assert!(r.get("idle").is_none() && r.get("open").is_none() && r.get("kept").is_some());
+
+        assert_eq!(slow.await.unwrap().ok().rows()[0][0], "done");
+        eventually(async || backends(&db).await.len() == 1).await;
+        assert!(r.get("busy").is_none());
+
+        // What a tab learns is the same as before.
+        for _ in 0..2 {
+            let fail = r.reopen("idle", "shop", &changed, false).await.err().unwrap();
+            assert!(fail.message.contains("Reconnect"), "{}", fail.message);
+        }
+        let idle = r.get_or_open("idle", "shop", &changed).await.unwrap();
+        let out = run(&idle, "select 1").await.ok();
+        assert!(out.one("notice")["message"].as_str().unwrap().contains("reopened"));
+        let fail = r.get_or_open("open", "shop", &changed).await.err().unwrap();
+        assert_eq!(fail.message, CHANGED);
+        run(&r.get_or_open("open", "shop", &changed).await.unwrap(), "select 1").await.ok();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn settings_that_are_changed_back_in_time_keep_the_session() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        let mut changed = db.config.clone();
+        changed.read_only = true;
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
+        run(&s, "begin").await.ok();
+        let slow = tokio::spawn(async move { run(&s, "select pg_sleep(1)").await });
+        r.follow("shop", Some(&changed));
+        sleep(Duration::from_millis(300)).await;
+        r.follow("shop", Some(&db.config));
+        slow.await.unwrap().ok();
+        sleep(Duration::from_millis(500)).await;
+        let s = r.get_or_open("tab", "shop", &db.config).await.unwrap();
+        assert_eq!(s.tx(), Tx::Open);
     })
     .await;
 }

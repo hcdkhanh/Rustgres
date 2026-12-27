@@ -1,0 +1,183 @@
+//! What becomes of everything that is open on a saved connection when that is changed. The tests
+//! with an SSH server are in `ssh_sharing.rs`.
+
+mod common;
+
+use common::{
+    Output, TestDb,
+    app::{App, connected, form, running, until},
+    both,
+    importing::NO_CONNECTION,
+};
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::{
+    io::copy_bidirectional,
+    net::{TcpListener, TcpStream},
+    time::sleep,
+};
+
+const CHANGED: &str =
+    "The connection's settings were changed, so this tab's connection was closed.";
+
+async fn run(app: &App, id: &str, tab: &str, script: &str) -> Output {
+    let body = json!({ "connectionId": id, "script": script });
+    app.post(&format!("/api/tabs/{tab}/run"), body).await.ok().lines()
+}
+
+/// The path of a result that is read in pages.
+async fn open(app: &App, id: &str, tab: &str) -> String {
+    let out = run(app, id, tab, "select g from generate_series(1, 2000) g").await.ok();
+    format!("/api/tabs/{tab}/results/{}", out.one("columns")["resultId"])
+}
+
+async fn put(app: &App, id: &str, form: &Value) {
+    app.put(&format!("/api/connections/{id}"), form.clone()).await.ok();
+}
+
+/// A condition: Rustgres has this many connections to the database.
+fn connections(count: usize) -> String {
+    format!(
+        "(SELECT count(*) = {count} FROM pg_stat_activity
+          WHERE datname = current_database() AND application_name = 'Rustgres')"
+    )
+}
+
+#[tokio::test]
+async fn a_change_closes_what_nothing_uses() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int)").await.unwrap();
+        let (app, id) = connected(&db).await;
+        let result = open(&app, &id, "idle").await;
+        run(&app, &id, "open", "begin; insert into t values (1)").await.ok();
+        app.get(&format!("/api/connections/{id}/catalog/schemas")).await.ok();
+        let columns = json!([{ "from": "a", "to": "a" }]);
+        let import = json!({ "schema": "public", "table": "t", "format": { "type": "csv" },
+            "columns": columns, "seen": ["a"] });
+        let import = app.post(&format!("/api/connections/{id}/imports"), import).await.ok().json();
+        until(&client, &connections(4)).await;
+
+        // A new name or colour closes nothing.
+        let mut settings = form(&db);
+        (settings["name"], settings["color"]) = (json!("other"), json!("red"));
+        put(&app, &id, &settings).await;
+        sleep(Duration::from_millis(500)).await;
+        until(&client, &connections(4)).await;
+        app.get(&format!("{result}/rows?offset=500")).await.ok().lines().ok();
+
+        settings["readOnly"] = json!(true);
+        put(&app, &id, &settings).await;
+        // The page says that its tabs are still there, and asks for nothing.
+        app.post("/api/ping", json!({ "tabIds": ["idle", "open"] })).await.ok();
+        until(&client, NO_CONNECTION).await;
+
+        let page = app.get(&format!("{result}/rows?offset=1000")).await.ok().lines();
+        assert_eq!(page.one("failed")["error"]["kind"], "expired");
+        assert_eq!(app.get(&format!("{result}/count")).await.json()["error"]["code"], "expired");
+        let export = json!({ "format": "csv", "name": "t" });
+        let export = app.post(&format!("{result}/exports"), export).await;
+        assert_eq!(export.json()["error"]["code"], "expired");
+
+        let out = run(&app, &id, "idle", "show default_transaction_read_only").await.ok();
+        assert_eq!(out.rows(), [&json!(["on"])]);
+        assert!(out.one("notice")["message"].as_str().unwrap().contains("reopened"));
+        let body = json!({ "connectionId": id, "script": "select 1" });
+        let lost = app.post("/api/tabs/open/run", body).await;
+        assert_eq!(
+            (lost.status.as_u16(), &lost.json()["error"]["message"]),
+            (422, &json!(CHANGED))
+        );
+        assert!(run(&app, &id, "open", "select * from t").await.ok().rows().is_empty());
+        let part = format!("/api/imports/{}/chunks/0", import["id"].as_str().unwrap());
+        let part = app.put_bytes(&part, "a\n1\n").await;
+        let message = "The connection's settings were changed, so the import was undone.";
+        assert_eq!(
+            (part.status.as_u16(), &part.json()["error"]["message"]),
+            (410, &json!(message))
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_export_that_was_ordered_or_runs_is_finished() {
+    both(|db| async move {
+        let client = db.client().await;
+        let (app, id) = connected(&db).await;
+        let result = open(&app, &id, "t").await;
+        let order = json!({ "format": "csv", "name": "t" });
+        let order = app.post(&format!("{result}/exports"), order).await.ok().json();
+        let key = format!("/api/tabs/t/exports/{}", order["key"].as_str().unwrap());
+        let mut settings = form(&db);
+        settings["readOnly"] = json!(true);
+        put(&app, &id, &settings).await;
+        sleep(Duration::from_millis(500)).await;
+        let file = format!("{key}/file");
+        let (file, end) = tokio::join!(app.get(&file), app.get(&key));
+        assert_eq!(file.ok().body.iter().filter(|byte| **byte == b'\n').count(), 2001);
+        assert_eq!(end.ok().json(), json!({ "rows": 2000, "error": null }));
+        until(&client, NO_CONNECTION).await;
+
+        let slow =
+            "select g, case when g > 1990 then pg_sleep(0.2) end from generate_series(1, 2000) g";
+        let out = run(&app, &id, "t", slow).await.ok();
+        let path = format!(
+            "/api/tabs/t/results/{}/export?format=csv&name=t&key=k",
+            out.one("columns")["resultId"]
+        );
+        settings["readOnly"] = json!(false);
+        let change = async {
+            until(&client, &running("FETCH")).await;
+            put(&app, &id, &settings).await;
+        };
+        let (file, ()) = tokio::join!(app.get(&path), change);
+        assert_eq!(file.ok().body.iter().filter(|byte| **byte == b'\n').count(), 2001);
+        until(&client, NO_CONNECTION).await;
+    })
+    .await;
+}
+
+/// The address of a way to this server that takes a second to begin.
+async fn slow_way(db: &TestDb) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = (db.config.host.clone(), db.config.port);
+    tokio::spawn(async move {
+        loop {
+            let (mut near, _) = listener.accept().await.unwrap();
+            let server = server.clone();
+            tokio::spawn(async move {
+                sleep(Duration::from_secs(1)).await;
+                let mut far = TcpStream::connect(server).await.unwrap();
+                let _ = copy_bidirectional(&mut near, &mut far).await;
+            });
+        }
+    });
+    port
+}
+
+/// The change cannot see them yet.
+#[tokio::test]
+async fn what_was_opening_during_a_change_closes_after_its_work() {
+    both(|db| async move {
+        let client = db.client().await;
+        let mut settings = form(&db);
+        (settings["host"], settings["port"]) = (json!("127.0.0.1"), json!(slow_way(&db).await));
+        let app = App::new().login().await;
+        let saved = app.post("/api/connections", settings.clone()).await.ok().json();
+        let id = saved["id"].as_str().unwrap();
+        settings["readOnly"] = json!(true);
+        let change = async {
+            sleep(Duration::from_millis(400)).await;
+            put(&app, id, &settings).await;
+        };
+        let tree = format!("/api/connections/{id}/catalog/schemas");
+        let (out, tree, ()) =
+            tokio::join!(run(&app, id, "t", "select 'done'"), app.get(&tree), change);
+        assert_eq!(out.ok().rows(), [&json!(["done"])]);
+        tree.ok();
+        until(&client, NO_CONNECTION).await;
+    })
+    .await;
+}

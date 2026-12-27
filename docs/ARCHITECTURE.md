@@ -27,15 +27,19 @@ connection is running. Both give up after 10 seconds without an answer.
 
 - Each tab has its own, a `Session` in `pg/session.rs`. `pg/registry.rs` finds it
   by tab, and closes it 10 minutes after the browser's last sign of life, unless
-  a statement is still running.
+  a statement is still running. When its saved connection is changed, it closes as
+  soon as nothing uses it.
 - Each saved connection has one more for the schema tree, completion and
   details, in `pg/catalog.rs`. It has short timeouts and an empty `search_path`,
   and does not see a tab's uncommitted changes.
 - Each import has its own, an `Import` in `pg/import.rs`. `pg/imports.rs` finds it
   by its id, and undoes it when nothing has used it for 10 minutes, or when its
-  saved connection is deleted. If the connection was changed, the next request
-  undoes it. When Postgres does not stop within 10 seconds, the import ends
-  without its answer.
+  saved connection is changed or deleted. When Postgres does not stop within 10
+  seconds, the import ends without its answer.
+
+Whoever changes a saved connection calls `follow` in `http/connections.rs`, which
+closes what has other settings. So does whoever has just opened something, because
+the connection may have been changed since its settings were read.
 
 **SSH tunnels.** When `ConnConfig` has a `SharedTunnel`, `connect` opens a channel
 through that SSH server and gives it to the library as its connection. The

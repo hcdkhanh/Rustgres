@@ -59,6 +59,19 @@ impl Imports {
         undone
     }
 
+    /// Undoes the imports that began with other settings than their connection has now. A request
+    /// that runs ends first. They stay known, so that the next request learns why.
+    ///
+    /// Must be called inside a Tokio runtime.
+    pub fn follow(&self, connection: &str, config: Option<&ConnConfig>) {
+        for entry in lock(&self.entries).values() {
+            if entry.connection == connection && Some(&entry.config) != config {
+                let entry = entry.clone();
+                tokio::spawn(async move { entry.import.leave().await });
+            }
+        }
+    }
+
     /// Undoes what is open on a connection that was deleted. All together, because each may wait
     /// for a server that does not answer.
     pub async fn close(&self, connection: &str) {

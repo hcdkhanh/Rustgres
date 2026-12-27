@@ -449,6 +449,13 @@ impl Import {
         matches!(*stage, Stage::Undone)
     }
 
+    /// Undoes everything unless it was committed, but lets work that runs end first.
+    pub async fn leave(&self) {
+        let mut stage = self.stage.lock().await;
+        // Without its connection the transaction is rolled back.
+        drop(stage.take());
+    }
+
     /// Never ends. A request that arrives between two statements has no effect, so repeat it.
     async fn ask_to_stop(&self) {
         loop {

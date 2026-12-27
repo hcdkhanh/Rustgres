@@ -10,7 +10,10 @@ use common::{
     ssh::{Line, Odd, file, made_public},
 };
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::{
+    pin::pin,
+    time::{Duration, Instant},
+};
 use tokio::time::sleep;
 
 const CHANGED: &str =
@@ -115,7 +118,9 @@ async fn after_a_change_everybody_moves_to_the_new_tunnel() {
         };
         let (slow, ()) = tokio::join!(slow, change);
         assert_eq!(slow.ok().rows()[0][0], "done");
-        assert_eq!((old.made(), old.open(), new.made()), (1, 1, 0));
+        // Everything else has closed meanwhile, without another request.
+        old.until_closed().await;
+        assert_eq!((old.made(), new.made()), (1, 0));
 
         run(&app, &id, "idle", "select 1").await.ok();
         assert_eq!(new.made(), 1);
@@ -133,9 +138,7 @@ async fn after_a_change_everybody_moves_to_the_new_tunnel() {
             (410, &json!("import_ended"))
         );
         tree(&app, &id).await.ok();
-        assert_eq!(old.open(), 1, "the tab that was busy still has it");
         run(&app, &id, "busy", "select 1").await.ok();
-        old.until_closed().await;
         assert_eq!((old.made(), new.made()), (1, 1));
     })
     .await;
@@ -149,16 +152,22 @@ async fn deleting_a_connection_closes_all_its_tunnels() {
         let (old, new) = (Line::new().await, Line::new().await);
         let (app, id) = connected(behind(&db, &old)).await;
         let path = format!("/api/connections/{id}");
-        // The browser has not saved these two tabs. The first one still has the tunnel from before
-        // the change.
-        run(&app, &id, "before", "begin; insert into t values (1)").await.ok();
+        let tab = json!({ "connectionId": id, "title": "query1", "sql": "", "position": 0,
+            "revision": 0 });
+        app.put("/api/tabs/before", tab.clone()).await.ok();
+        app.put("/api/tabs/busy", tab).await.ok();
+        // This one still uses the tunnel from before the change.
+        let mut before = pin!(run(&app, &id, "before", "select pg_sleep(61)"));
+        let started = running("pg_sleep(61)");
+        tokio::select! {
+            _ = &mut before => panic!("it ended too soon"),
+            () = until(&client, &started) => {}
+        }
         app.put(&path, behind(&db, &new)).await.ok();
+        // The browser has not saved this one.
         run(&app, &id, "open", "begin; insert into t values (2)").await.ok();
         tree(&app, &id).await.ok();
         let part = begin_import(&app, &id).await;
-        let tab = json!({ "connectionId": id, "title": "query1", "sql": "", "position": 0,
-            "revision": 0 });
-        app.put("/api/tabs/busy", tab).await.ok();
         assert_eq!((old.open(), new.open()), (1, 1));
 
         let busy = run(&app, &id, "busy", "select pg_sleep(60)");
@@ -167,9 +176,10 @@ async fn deleting_a_connection_closes_all_its_tunnels() {
             app.delete(&path).await.ok();
             Instant::now()
         };
-        let (busy, deleted) = tokio::join!(busy, delete);
+        let (busy, before, deleted) = tokio::join!(busy, before, delete);
         assert!(deleted.elapsed() < Duration::from_secs(5), "{:?}", deleted.elapsed());
         assert_eq!(busy.one("failed")["error"]["sqlstate"], "57014");
+        assert_eq!(before.one("failed")["error"]["sqlstate"], "57014");
         old.until_closed().await;
         new.until_closed().await;
         assert_eq!((old.made(), new.made()), (1, 1));

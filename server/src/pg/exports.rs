@@ -124,6 +124,11 @@ impl Exports {
         kept.exports.push_back(Export { key: key.to_owned(), waiting, until, end });
     }
 
+    /// Whether one goes on, or can still begin.
+    pub fn any_open(&self) -> bool {
+        self.lock().exports.iter().any(Export::is_open)
+    }
+
     /// Takes the order, which only one download can have.
     pub fn begin(&self, key: &str) -> Result<Download, NotBegun> {
         let mut kept = self.lock();

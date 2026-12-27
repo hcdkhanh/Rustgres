@@ -152,14 +152,18 @@ The new `kind` lets step 4 lead from a tab to the form without reading the messa
 
 | | Connection edited | Connection deleted |
 |---|---|---|
-| Idle tab | Its next statement opens a new session through the new tunnel | Closed |
-| Open transaction | The next statement fails once: "The connection's settings were changed, so this tab's connection was closed." | Rolled back |
-| Running statement or export | Goes on to its end over the old tunnel | Stopped |
-| Import | Undone with its next part | Undone |
-| Schema tree | Its next request connects anew | Closed |
-| Old tunnel | Closes with its last user | Closed at once |
+| Idle tab | Closed at once. Its next statement opens a new session through the new tunnel | Closed |
+| Open transaction | Closed at once, so it is rolled back. The next statement fails once: "The connection's settings were changed, so this tab's connection was closed." | Rolled back |
+| Running statement or export | Goes on to its end over the old tunnel. Then its tab closes | Stopped |
+| Import | Undone. A part that is being read ends first, and the next one says why | Undone |
+| Schema tree | Closed after its last request. The next one connects anew | Closed |
+| Old tunnel | Closes with its last user, so soon after the change | Closed at once |
 
-- Editing works as it does today for a change of the host. A new name or colour changes nothing.
+- This holds for every change to how Rustgres connects, with or without a tunnel: the default schema and the read-only switch too. A new name or colour closes nothing.
+- A page that stays open does not keep a session with earlier settings. What an old result still had to load is gone, and the page says that the result is closed.
+- An export that was ordered counts as running until its download has begun or is 30 seconds late.
+- What was still being opened during the change is not seen by it. So everybody who opens something looks at the settings once more afterwards.
+- The form says under its fields what a change does to open tabs.
 - Deleting removes the stored connection first, then closes. At the end it ends the tunnel itself, so that a request that was already on its way can neither keep it nor open it again.
 
 ## Before step 4

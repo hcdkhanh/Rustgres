@@ -1,4 +1,4 @@
-use super::{connections::resolve, tabs::to_the_end};
+use super::{catalog::client_with, connections::resolve, tabs::to_the_end};
 use crate::{
     AppState,
     error::ApiError,
@@ -108,7 +108,7 @@ pub async fn target(
     Query(Named { schema, table }): Query<Named>,
 ) -> Result<Json<TargetTable>> {
     let config = resolve(&app, &id).await?;
-    let client = app.catalogs.client(&id, &config).await?;
+    let client = client_with(&app, &id, &config).await?;
     let target = import::target(&client, &schema, &table, config.read_only).await;
     Ok(Json(target.map_err(|fail| explain(fail).0)?))
 }

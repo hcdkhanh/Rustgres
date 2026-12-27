@@ -12,6 +12,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How long to wait before looking again whether a session with earlier settings is still in use.
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
+const CHANGED: &str =
+    "The connection's settings were changed, so this tab's connection was closed.";
+
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
     /// How long an unused result may hold its cursor.
@@ -36,8 +41,22 @@ struct Entry {
     /// The id of the saved connection.
     connection: String,
     config: ConnConfig,
+    /// Whether the connection has other settings now. The session closes when nothing uses it.
+    outdated: bool,
     session: Arc<Session>,
     last_seen: Instant,
+}
+
+impl Entry {
+    /// Whatever works with a session holds on to it. Only an export that was ordered does not yet.
+    fn is_used(&self) -> bool {
+        Arc::strong_count(&self.session) > 1 || self.session.has_exports()
+    }
+
+    /// Whether closing it loses a transaction that nobody was told about.
+    fn has_transaction(&self) -> bool {
+        self.session.tx() != Tx::Auto || self.session.lost_transaction().is_some()
+    }
 }
 
 #[derive(Default)]
@@ -51,6 +70,8 @@ struct Tabs {
 enum Gone {
     /// An open transaction was rolled back, and nobody has been told.
     WithTransaction,
+    /// The same, because the settings of the connection were changed.
+    Changed,
     Quietly,
     /// The user knows.
     Told,
@@ -119,6 +140,7 @@ impl Registry {
         let entry = Entry {
             connection: connection.to_owned(),
             config: config.clone(),
+            outdated: false,
             session: opened.clone(),
             last_seen: Instant::now(),
         };
@@ -141,6 +163,7 @@ impl Registry {
             let message = "This tab was out of contact for too long, so its connection was closed.";
             return match how {
                 Gone::WithTransaction => lost(PgFail::new(FailKind::Connection, message)),
+                Gone::Changed => lost(PgFail::new(FailKind::Connection, CHANGED)),
                 _ => Ok(Next::Open(Some(how))),
             };
         }
@@ -150,12 +173,10 @@ impl Registry {
         entry.last_seen = Instant::now();
         // Another connection may have the same settings. It is changed and deleted by itself.
         if entry.connection != connection || entry.config != *config {
-            let lost_transaction = entry.session.tx() != Tx::Auto;
+            let lost_transaction = entry.has_transaction();
             tabs.entries.remove(tab);
-            let message = "The connection's settings were changed, so this tab's connection was \
-                           closed.";
             return match lost_transaction {
-                true => lost(PgFail::new(FailKind::Connection, message)),
+                true => lost(PgFail::new(FailKind::Connection, CHANGED)),
                 false => Ok(Next::Open(Some(Gone::Quietly))),
             };
         }
@@ -200,6 +221,24 @@ impl Registry {
         }
     }
 
+    /// Closes the sessions that were opened with other settings than the connection has now, each as
+    /// soon as nothing uses it. `None` means that nobody can connect with the settings it has.
+    ///
+    /// Must be called inside a Tokio runtime, and while nobody can change the connection.
+    pub fn follow(&self, connection: &str, config: Option<&ConnConfig>) {
+        let mut found = false;
+        for entry in lock(&self.entries).entries.values_mut() {
+            if entry.connection == connection {
+                let outdated = Some(&entry.config) != config;
+                found |= outdated && !entry.outdated;
+                entry.outdated = outdated;
+            }
+        }
+        if found {
+            tokio::spawn(close_outdated(Arc::downgrade(&self.entries)));
+        }
+    }
+
     /// Closes the results that other tabs of this connection hold open but are not reading.
     /// Their transactions would make a schema change wait.
     pub async fn release_results(&self, tab: &str, config: &ConnConfig) {
@@ -216,6 +255,38 @@ impl Registry {
 
 fn lock(entries: &Entries) -> MutexGuard<'_, Tabs> {
     entries.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs until no session is outdated any more.
+async fn close_outdated(entries: Weak<Entries>) {
+    loop {
+        let mut wait = false;
+        {
+            let Some(entries) = entries.upgrade() else { return };
+            let mut tabs = lock(&entries);
+            let Tabs { entries, gone } = &mut *tabs;
+            entries.retain(|tab, entry| {
+                if !entry.outdated {
+                    return true;
+                }
+                // Nobody can begin to use it meanwhile, because that takes the same lock.
+                if entry.is_used() {
+                    wait = true;
+                    return true;
+                }
+                let how = if entry.has_transaction() { Gone::Changed } else { Gone::Quietly };
+                gone.insert(tab.clone(), how);
+                let session = entry.session.clone();
+                // By itself, because the server may not answer.
+                tokio::spawn(async move { session.close_idle_cursor(Duration::ZERO).await });
+                false
+            });
+        }
+        if !wait {
+            return;
+        }
+        tokio::time::sleep(LOOK_AGAIN).await;
+    }
 }
 
 /// Runs until the registry is dropped.

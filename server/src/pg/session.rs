@@ -1008,6 +1008,11 @@ impl Session {
         self.exports.add(order).map_err(|e| rejected(&e.to_string()))
     }
 
+    /// Whether an export goes on, or was ordered and can still begin.
+    pub fn has_exports(&self) -> bool {
+        self.exports.any_open()
+    }
+
     /// Takes a prepared export for its download.
     pub fn begin_export(&self, key: &str) -> Result<Download, NotBegun> {
         self.exports.begin(key)

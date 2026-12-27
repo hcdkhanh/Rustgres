@@ -7,10 +7,10 @@ use crate::{
     error::ApiError,
     pg::{
         connect::ConnConfig,
-        tunnel::{SharedTunnel, SshServer},
+        tunnel::{SharedTunnel, SshServer, Tunnels},
     },
     secret::Secret,
-    store::{SavedConnection, Secrets, SshLogin, SslMode, StoreError, Stored},
+    store::{SavedConnection, Secrets, SshLogin, SslMode, Store, StoreError, Stored},
 };
 use axum::{
     Json,
@@ -151,13 +151,38 @@ pub async fn resolve(app: &AppState, id: &str) -> Result<ConnConfig> {
     }
     let (id, tunnels) = (id.to_owned(), app.tunnels.clone());
     app.with_store(move |store| {
-        let config = store.with_connection(&id, |saved| {
-            let secrets = fill(Secrets::default(), &saved, &saved.settings)?;
-            Ok(config(saved.settings, secrets, |server| tunnels.of(&id, server)))
-        })?;
-        config.ok_or_else(unknown)?
+        store.with_connection(&id, |saved| current(&tunnels, saved))?.ok_or_else(unknown)?
     })
     .await
+}
+
+/// How to open a connection as it is saved now. Nobody may change it meanwhile.
+fn current(tunnels: &Tunnels, saved: Stored) -> Result<ConnConfig> {
+    let secrets = fill(Secrets::default(), &saved, &saved.settings)?;
+    let id = saved.settings.id.clone();
+    Ok(config(saved.settings, secrets, |server| tunnels.of(&id, server)))
+}
+
+/// Closes whatever was opened with earlier settings of a connection, as soon as nothing uses it.
+/// Its name and colour do not matter for that.
+///
+/// To be called after a change, and after opening something, because the change did not see what was
+/// still on its way.
+pub async fn follow(app: &AppState, id: &str) -> Result<()> {
+    let (all, id) = (app.clone(), id.to_owned());
+    app.with_store(move |store| Ok(follow_in(&all, store, &id)?)).await
+}
+
+/// Works while nobody can change the connection, so the last change counts.
+fn follow_in(app: &AppState, store: &Store, id: &str) -> std::result::Result<(), StoreError> {
+    store.with_connection(id, |saved| {
+        // Without its secrets nobody can open it again, and what is open has others.
+        let config = current(&app.tunnels, saved).ok();
+        app.sessions.follow(id, config.as_ref());
+        app.catalogs.follow(id, config.as_ref());
+        app.imports.follow(id, config.as_ref());
+    })?;
+    Ok(())
 }
 
 fn unknown() -> ApiError {
@@ -280,13 +305,16 @@ pub async fn update(
     refuse_env(&id)?;
     let form = form.check()?;
     let key = checked_key(&app, &id, &form).await?;
+    let all = app.clone();
     app.with_store(move |store| {
         // Another change may have come since the key was read, so everything is checked again.
         let change = |saved: &SavedConnection| -> Result<_> {
             let (settings, secrets) = form.apply_approved(&saved.id, Some(saved))?;
             Ok((settings, Secrets { private_key: key, ..secrets }))
         };
-        Ok(Json(store.change_connection(&id, change)?.ok_or_else(unknown)?))
+        let changed = store.change_connection(&id, change)?.ok_or_else(unknown)?;
+        follow_in(&all, store, &id)?;
+        Ok(Json(changed))
     })
     .await
 }
