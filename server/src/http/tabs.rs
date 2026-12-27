@@ -187,7 +187,10 @@ pub async fn table(
 ) -> Result<Response> {
     let (config, meta, reason) = body.table.meta(&app).await?;
     let editable = reason.is_none();
-    let sql = edit::select_sql(&meta, editable, body.filter.as_deref(), body.sort.as_ref())
+    // The column may be gone since the page showed it. An error would keep the page from the rows for
+    // as long as it asks for this, and the description tells it which columns there are.
+    let sort = body.sort.as_ref().filter(|s| meta.columns.iter().any(|c| c.name == s.column));
+    let sql = edit::select_sql(&meta, editable, body.filter.as_deref(), sort)
         .map_err(ApiError::invalid)?;
     let fills = meta.columns.iter().map(|column| column.fill).collect();
     let session = app.sessions.get_or_open(&id, &config).await?;

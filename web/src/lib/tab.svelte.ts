@@ -263,10 +263,7 @@ export class Tab {
         }
         switch (event.type) {
           case "table":
-            if (this.table) {
-              const { editable, reason, meta } = event;
-              Object.assign(this.table, { editable, reason, meta });
-            }
+            this.table?.describe(event);
             break;
           case "statement":
             sql = event.sql;
