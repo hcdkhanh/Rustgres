@@ -656,6 +656,30 @@ async fn an_earlier_request_that_connects_late_leaves_the_session_of_a_later_one
     .await;
 }
 
+/// The other way round, the session of the earlier request makes room.
+#[tokio::test]
+async fn a_later_request_that_connects_last_gets_the_tab() {
+    both(|db| async move {
+        for connection in ["shop", "copy"] {
+            let r = Arc::new(registry(60_000, 60_000));
+            let slow = Way::to(&db).await;
+            slow.hold_next();
+            let earlier = r.get_or_open("tab", "shop", &db.config);
+            let later = r.get_or_open("tab", connection, &slow.config);
+            let (mut earlier, mut later) = (Box::pin(earlier), Box::pin(later));
+            // Both have asked, in this order, before one of them has a session.
+            assert!(timeout(Duration::ZERO, &mut earlier).await.is_err());
+            assert!(timeout(Duration::from_millis(200), &mut later).await.is_err());
+            earlier.await.unwrap();
+            slow.release();
+            let later = later.await.unwrap();
+            let kept = r.get("tab").unwrap();
+            assert!(Arc::ptr_eq(&later, &kept));
+        }
+    })
+    .await;
+}
+
 /// The loss belongs to the connection that the tab has left.
 #[tokio::test]
 async fn a_tab_that_moves_after_a_loss_can_run_at_once() {
