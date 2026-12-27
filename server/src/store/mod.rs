@@ -226,3 +226,19 @@ fn check_writable(dir: &Path) -> Result<()> {
             ))
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The image has no folder for them. Only large data needs one, and only there is it missed.
+    #[test]
+    fn temporary_files_have_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), None).unwrap();
+        let ask = "PRAGMA temp_store_directory";
+        // It counts for the whole process, so it can be the folder of another test.
+        let folder: String = store.db().query_row(ask, [], |row| row.get(0)).unwrap();
+        assert!(!folder.is_empty());
+    }
+}
