@@ -48,7 +48,7 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
   }
   const { top, bottom } = selection.range;
   const chosen = selection.places(how.rows);
-  if (bottom - top >= MOST_ROWS) throw new Error("Copy up to 10,000 rows at a time, or export the result.");
+  if (bottom - top >= MOST_ROWS) throw new Error("Copy up to 10,000 rows at a time, or export the selection.");
   // These changes are in the copy, whatever is staged or shown while it waits.
   const changes = table?.changes;
   await cells.load(top, bottom, "Nothing was copied", signal);
@@ -66,7 +66,7 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
   const shown = range(top, bottom + 1).map((row) => {
     const values = places.map((column) => cells.current(row, column, changes));
     values.forEach((cell, i) => (size += sizeInCopy(cell, names[i])));
-    if (size > MOST_BYTES) throw new Error("Copy up to 10 MB at a time, or export the result.");
+    if (size > MOST_BYTES) throw new Error("Copy up to 10 MB at a time, or export the selection.");
     return values;
   });
   if (as === "insert") checkDates(columns, shown, staged);
@@ -118,7 +118,7 @@ async function inFull({ tab, result }: Shown, rows: Cell[][], top: number, place
     .filter(({ columns }) => columns.length);
   if (wanted.length) {
     const count = wanted.reduce((sum, { columns }) => sum + columns.length, 0);
-    if (count > MOST_LONG) throw new Error(`Copy up to ${MOST_LONG} long values at a time, or export the result.`);
+    if (count > MOST_LONG) throw new Error(`Copy up to ${MOST_LONG} long values at a time, or export the selection.`);
     if (!result.canOpenCells) {
       throw new Error("Nothing was copied, because the result is closed and only the start of its long values is here.");
     }

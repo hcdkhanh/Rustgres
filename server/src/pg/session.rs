@@ -1230,7 +1230,7 @@ impl Session {
         };
         state.touch();
         if bytes > FULL_BYTES {
-            let message = "These values have more than 10 MB together. Export the result instead.";
+            let message = "These values have more than 10 MB together. Export the selection instead.";
             return Err(rejected(message));
         }
         if values.len() < wanted.len() {
