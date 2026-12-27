@@ -14,6 +14,8 @@ use tokio::{
 
 /// How long a download has to begin.
 pub const BEGIN_WITHIN: Duration = Duration::from_secs(30);
+/// How long an export that has ended still counts as open when nobody has asked how it ended.
+const TELL_WITHIN: Duration = Duration::from_secs(5);
 /// How many ended exports of a tab can still be asked how they ended.
 const ENDS: usize = 16;
 
@@ -61,6 +63,10 @@ struct Export {
     /// When it is too late to begin.
     until: Instant,
     end: End,
+    /// Whether somebody knows how it ended.
+    told: bool,
+    /// When it was first noticed that it had ended before anybody knew.
+    noticed: Option<Instant>,
 }
 
 impl Export {
@@ -69,6 +75,12 @@ impl Export {
         // The sender lives as long as the export.
         let goes_on = self.end.has_changed().is_ok();
         goes_on && (self.waiting.is_none() || Instant::now() < self.until)
+    }
+
+    /// Whether it has ended, and somebody will probably ask how.
+    fn is_awaited(&mut self) -> bool {
+        let untold = !self.told && self.end.borrow().is_some();
+        untold && self.noticed.get_or_insert_with(Instant::now).elapsed() < TELL_WITHIN
     }
 
     fn give_up(&mut self, reason: &str) {
@@ -121,12 +133,19 @@ impl Exports {
         let (ending, end) = watch::channel(None);
         let until = Instant::now() + self.begin_within;
         let waiting = Some((order, ending));
-        kept.exports.push_back(Export { key: key.to_owned(), waiting, until, end });
+        kept.exports.push_back(Export {
+            key: key.to_owned(),
+            waiting,
+            until,
+            end,
+            told: false,
+            noticed: None,
+        });
     }
 
-    /// Whether one goes on, or can still begin.
+    /// Whether one goes on, can still begin, or has just ended and nobody knows how.
     pub fn any_open(&self) -> bool {
-        self.lock().exports.iter().any(Export::is_open)
+        self.lock().exports.iter_mut().any(|export| export.is_open() || export.is_awaited())
     }
 
     /// Takes the order, which only one download can have.
@@ -176,15 +195,19 @@ impl Exports {
             let export = kept.get(key).ok_or(NotBegun::Unknown)?;
             (export.end.clone(), export.until)
         };
-        tokio::select! {
+        let in_time = tokio::select! {
             biased;
-            exported = ended(end.clone()) => return Ok(exported),
-            () = sleep_until(until) => {}
-        }
-        if let Some(export) = self.lock().get(key) {
+            _ = ended(end.clone()) => true,
+            () = sleep_until(until) => false,
+        };
+        if let Some(export) = self.lock().get(key).filter(|_| !in_time) {
             export.give_up(&self.late());
         }
-        Ok(ended(end).await)
+        let exported = ended(end).await;
+        if let Some(export) = self.lock().get(key) {
+            export.told = true;
+        }
+        Ok(exported)
     }
 
     /// Ends the exports whose downloads have not begun, and counts one more stop.

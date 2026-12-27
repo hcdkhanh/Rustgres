@@ -1032,7 +1032,7 @@ impl Session {
         self.exports.add(order).map_err(|e| rejected(&e.to_string()))
     }
 
-    /// Whether an export goes on, or was ordered and can still begin.
+    /// Whether an export goes on, was ordered and can still begin, or has just ended untold.
     pub fn has_exports(&self) -> bool {
         self.exports.any_open()
     }

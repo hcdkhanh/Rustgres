@@ -12,7 +12,10 @@ use common::{
 };
 use rustgres::pg::imports::{Entry, Imports};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::copy_bidirectional,
     net::{TcpListener, TcpStream},
@@ -141,6 +144,35 @@ async fn an_export_that_was_ordered_or_runs_is_finished() {
         let (file, ()) = tokio::join!(app.get(&path), change);
         assert_eq!(file.ok().body.iter().filter(|byte| **byte == b'\n').count(), 2001);
         until(&client, NO_CONNECTION).await;
+    })
+    .await;
+}
+
+/// The page may ask how its export ended when the file is there already.
+#[tokio::test]
+async fn an_export_that_has_ended_can_still_be_asked_about_after_a_change() {
+    both(|db| async move {
+        let client = db.client().await;
+        let (app, id) = connected(&db).await;
+        let mut settings = form(&db);
+        for (is_asked, read_only) in [(true, true), (false, false)] {
+            let result = open(&app, &id, "t").await;
+            let order = json!({ "format": "csv", "name": "t" });
+            let order = app.post(&format!("{result}/exports"), order).await.ok().json();
+            let key = format!("/api/tabs/t/exports/{}", order["key"].as_str().unwrap());
+            settings["readOnly"] = json!(read_only);
+            put(&app, &id, &settings).await;
+            app.get(&format!("{key}/file")).await.ok();
+            let ended = Instant::now();
+            if is_asked {
+                sleep(Duration::from_millis(700)).await;
+                assert_eq!(app.get(&key).await.ok().json(), json!({ "rows": 2000, "error": null }));
+            }
+            until(&client, NO_CONNECTION).await;
+            // Nobody has to wait once it was told, and it does not wait for ever.
+            let limit = if is_asked { 2 } else { 7 };
+            assert!(ended.elapsed() < Duration::from_secs(limit), "{:?}", ended.elapsed());
+        }
     })
     .await;
 }
