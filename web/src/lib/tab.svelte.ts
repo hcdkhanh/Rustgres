@@ -242,6 +242,14 @@ export class Tab {
     let result: Result | undefined;
     let rows: Cell[][] = [];
     let drawn = 0;
+    /** Set while rows wait to be drawn. The next row can take long, so it is not waited for. */
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const draw = () => {
+      clearTimeout(late);
+      late = undefined;
+      result?.draw(rows.slice());
+      drawn = performance.now();
+    };
     let elapsed = 0;
     const fail = (error: PgFail) => {
       const text = this.explained(error);
@@ -255,10 +263,8 @@ export class Tab {
       for await (const event of readEvents(reply)) {
         if (Array.isArray(event)) {
           rows.push(event);
-          if (result && performance.now() - drawn > DRAW_INTERVAL) {
-            result.draw(rows.slice());
-            drawn = performance.now();
-          }
+          if (performance.now() - drawn > DRAW_INTERVAL) draw();
+          else late ??= setTimeout(draw, DRAW_INTERVAL);
           continue;
         }
         switch (event.type) {
@@ -286,6 +292,8 @@ export class Tab {
             drawn = 0;
             break;
           case "done": {
+            clearTimeout(late);
+            late = undefined;
             elapsed += event.ms;
             result?.finish(rows, event.end, event.rows, event.ms, event.open);
             this.messages.push({ kind: "info", text: summary(sql, event.rows, event.ms, event.end, !!result) });
@@ -295,7 +303,6 @@ export class Tab {
             this.messages.push({ kind: "notice", text: `${event.severity}: ${event.message}` });
             break;
           case "failed":
-            result?.draw(rows);
             fail(event.error);
             this.cancelled = event.error.kind === "cancelled";
             this.ms = elapsed + event.ms;
@@ -312,6 +319,7 @@ export class Tab {
       };
       fail((e instanceof ApiFail && e.pg) || unknown);
     } finally {
+      if (late) draw();
       this.running = false;
       for (const result of this.results) result.settle();
       if (this.schemaChanged && this.tx === "auto") {
