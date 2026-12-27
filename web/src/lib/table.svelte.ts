@@ -2,7 +2,7 @@ import { api, ApiFail, errorText, type Cell, type TableMeta } from "./api";
 import { ask } from "./app.svelte";
 import type { CatalogObject } from "./catalog.svelte";
 import { newId } from "./ids";
-import type { Result } from "./result.svelte";
+import type { Result, Selected } from "./result.svelte";
 import type { Tab } from "./tab.svelte";
 
 export type Values = Record<string, string | null>;
@@ -130,6 +130,22 @@ export class Table {
     if (!this.staged.size) return undefined;
     const change = this.change(result, row);
     return change && (change.type === "delete" ? "removed" : "changed");
+  }
+
+  /** How many selected rows have changes in the selected columns. Not `sure` when a changed row that is not here could be one of them. */
+  changesIn(result: Result, { first, rows, columns }: Selected): { rows: number; sure: boolean } {
+    if (!this.staged.size) return { rows: 0, sure: true };
+    const names = new Set(columns.map((column) => this.column(column)?.name));
+    const [here, changed] = [new Set<number>(), new Set<number>()];
+    let known = 0;
+    for (const row of result.here()) {
+      const change = this.change(result, row + this.inserts.length);
+      if (change) known++;
+      if (row < first || row >= first + rows) continue;
+      here.add(row);
+      if (change?.type === "delete" || (change && Object.keys(change.set).some((name) => names.has(name)))) changed.add(row);
+    }
+    return { rows: changed.size, sure: known === this.staged.size || here.size === rows };
   }
 
   /** Whether the last attempt to apply stopped at this row. */
