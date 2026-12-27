@@ -519,7 +519,8 @@ enum Given {
 }
 
 pub async fn export_rows(Json(body): Json<ExportRows>) -> Result<Response> {
-    let ExportRows { format, name, table, harmless_formulas, clipboard, columns, styles, rows } = body;
+    let ExportRows { format, name, table, harmless_formulas, clipboard, columns, styles, rows } =
+        body;
     let choices = Choices { format, table, harmless_formulas };
     let mut encoder = Encoder::new(&choices, &columns, &styles)
         .map_err(|message| PgFail::new(FailKind::Rejected, message))?;
