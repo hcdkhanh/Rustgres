@@ -8,16 +8,18 @@
 
 **Spec:** [2026-12-24-export-formats-design.md](../specs/2026-12-24-export-formats-design.md), "Screen", "Which rows and columns" and "Expired and broken exports".
 
-**Before it starts:** `feature/export-formats-1-page` and `feature/data-grid-2-copy` are both in `main`. They conflict in five files, and this step changes most of them again.
+**Starts from:** the page of step 1 and copying (data grid, step 2), merged into this branch. They are not in `main` yet, and go there first.
 
 ## What is there already
 
 | Part | Where | In this step |
 |---|---|---|
 | The selected rectangle | `lib/grid/selection.svelte.ts` | Used as it is |
-| Which columns are copied, and how new rows shift the others | inside `lib/grid/copy.ts` | Moves into `Selection`, and both use it |
+| Which cells are copied (`selected`), and how new rows shift the others (`cells.lead`) | `lib/grid/copy.ts` | Moves into `Selection`, and both use it |
 | Collecting cells in the browser, with staged values, up to 10,000 rows | `lib/grid/copy.ts` | Not used. A copy is what one sees, and a file is what the database has |
-| Several long values in one request, `POST …/cells` | copy branch | Not used. The cursor gives whole values |
+| Several long values in one request, `POST …/cells` | `inFull` in `lib/grid/copy.ts` | Not used, and no second way is added. While the result is open, the export that exists reads the rows from the cursor, which gives whole values. Once it is closed, this request cannot read them either |
+| Whether Postgres still has the rows | `Result.onServer` | Decides, as in step 1, who has the rows. A selection asks nothing else |
+| Opening the panel, and messages about files | `openExportPanel`, `app.fileNotice` | Used as they are |
 | Key, download and end of an export | `pg/exports.rs`, `lib/export.ts` | Get the selection, and nothing else changes |
 | Rows that only the browser holds, `POST /api/export` | `http/tabs.rs` | Used as it is, with fewer rows and columns |
 
@@ -48,7 +50,7 @@
 - **Repeated names are numbered within the selection,** as in a copy. The second `id` of a result is `id` when it is selected alone.
 - **The note about the row limit is left out** for a selection, which never reaches past it.
 - **"Export CSV" and "Export JSON"** in the palette go on exporting all rows, without the panel.
-- **The messages of a copy that is too large** say "or export the selection", because now that is possible.
+- **The messages of a copy that is too large** say "or export the selection", because now that is possible. The server says it too, where it refuses more than 10 MB of long values.
 
 ## Interfaces
 
@@ -87,11 +89,11 @@ The panel takes the selection once, when it opens. After "Read again and export"
 
 - One row too many or too few: the first and the last selected row, with and without new rows above (1, 2).
 - Only the selected columns count in the notes, the refusals and the script (3, 4).
-- A query whose values change each time they are read, such as `random()` (1). The server is guarded already: `Session::declare` looks for volatile functions in the plan of each query, and has Postgres keep the rows when it finds one. So a part is what the page showed, and a test holds that.
+- A query whose values change each time they are read, such as `random()` (1). The server is guarded already: `Session::declare` looks for volatile functions, operators and casts in the plan of each query, and has Postgres keep the rows when it finds one. So a part is what the page showed, and a test holds that.
 
 ## A limit that stays
 
-Only a volatile function that the plan names is found. `EXPLAIN` writes an operator as an operator, not as the function behind it, and a function that is declared stable but calls a volatile one looks stable. The rows of such a query are not kept. When the cursor goes back, Postgres works them out again, and a file can then differ from the screen without a word. This is so for pages and whole exports too, and this step does not change it.
+A function that is declared stable but calls a volatile one looks stable, and a plan does not show every cast that Postgres adds by itself. The rows of such a query are not kept. When the cursor goes back, Postgres works them out again, and a file can then differ from the screen without a word. This is so for pages and whole exports too, the README says it under "Good to know", and this step does not change it.
 
 A plan that cannot be read does not lead there. When `EXPLAIN` fails, no cursor is opened: the query fails with that error, or, when Postgres says that it does not support this, runs without a cursor. Then the browser holds the rows, and an export writes those.
 
