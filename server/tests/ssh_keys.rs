@@ -230,9 +230,10 @@ fn what_is_not_a_key_that_can_be_used() {
     let half = &plain[..plain.len() / 2];
     let public = file("ed25519-openssh.plain.pub");
     let certificate = file("pg/ca.crt");
-    for text in ["", "hello", half, &public, &certificate, &file("dsa.plain")] {
+    let texts = ["", "hello", half, &public, &certificate, &file("dsa.plain")];
+    for (number, text) in texts.into_iter().enumerate() {
         for passphrase in [None, Some(&*word())] {
-            assert_eq!(try_read(text, passphrase), Err(UNREADABLE), "{text}");
+            assert_eq!(try_read(text, passphrase), Err(UNREADABLE), "text {number}");
         }
     }
 }
