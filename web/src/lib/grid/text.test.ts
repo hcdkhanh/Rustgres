@@ -20,3 +20,12 @@ test("booleans, digits and NULL follow the settings", () => {
   expect(displayText("16384", "oid", nice)).toBe("16384");
   expect(displayText(null, "int4", nice)).toBe("∅");
 });
+
+test("a boolean that a user typed is never shown as another one", () => {
+  expect([displayText("t", "bool", nice), displayText("f", "bool", nice)]).toEqual(["true", "false"]);
+  // Postgres reads some of these as true, some as false, and refuses the rest.
+  for (const typed of ["true", "TRUE", "tr", "T", " t ", "yes", "on", "1", "false", "no", "off", "0", "o", "maybe", ""]) {
+    expect(displayText(typed, "bool", nice)).toBe(typed);
+  }
+  expect(displayText("{t,f}", "bool[]", nice)).toBe("{t,f}");
+});

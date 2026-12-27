@@ -124,18 +124,18 @@ async fn an_export_that_was_ordered_or_runs_is_finished() {
         put(&app, &id, &settings).await;
         sleep(Duration::from_millis(500)).await;
         let file = format!("{key}/file");
-        let (file, end) = tokio::join!(app.get(&file), app.get(&key));
-        assert_eq!(file.ok().body.iter().filter(|byte| **byte == b'\n').count(), 2001);
-        assert_eq!(end.ok().json(), json!({ "rows": 2000, "error": null }));
+        let file = app.get(&file).await.ok();
+        assert_eq!(file.body.iter().filter(|byte| **byte == b'\n').count(), 2001);
+        assert_eq!(app.get(&key).await.ok().json(), json!({ "rows": 2000, "error": null }));
         until(&client, NO_CONNECTION).await;
 
         let slow =
             "select g, case when g > 1990 then pg_sleep(0.2) end from generate_series(1, 2000) g";
         let out = run(&app, &id, "t", slow).await.ok();
-        let path = format!(
-            "/api/tabs/t/results/{}/export?format=csv&name=t&key=k",
-            out.one("columns")["resultId"]
-        );
+        let path = format!("/api/tabs/t/results/{}/exports", out.one("columns")["resultId"]);
+        let order = json!({ "format": "csv", "name": "t" });
+        let order = app.post(&path, order).await.ok().json();
+        let path = format!("/api/tabs/t/exports/{}/file", order["key"].as_str().unwrap());
         settings["readOnly"] = json!(false);
         let change = async {
             until(&client, &running("FETCH")).await;

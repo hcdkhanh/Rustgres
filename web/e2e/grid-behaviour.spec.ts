@@ -253,8 +253,6 @@ test("widths follow the first rows as they arrive", async ({ workspace: page }) 
         async start(stream) {
           stream.enqueue(bytes(0, wide));
           await until("wide");
-          // Rows that come less than 50 ms after others are drawn with the next ones.
-          await new Promise((done) => setTimeout(done, 60));
           stream.enqueue(bytes(wide, end));
           await until("end");
           stream.enqueue(bytes(end));

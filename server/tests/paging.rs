@@ -370,7 +370,7 @@ async fn nothing_begins_on_a_session_that_has_ended() {
                 s.count(id).await.unwrap_err().message,
                 s.cell(id, 0, 0).await.unwrap_err().message,
                 s.prepare_export(order()).await.unwrap_err().message,
-                s.export_end(&key).await.unwrap().error.unwrap(),
+                s.export_end(&key).unwrap().unwrap().error.unwrap(),
             ];
             assert_eq!(messages, [why; 6]);
             assert_eq!(client.query("select from t", &[]).await.unwrap().len(), 1);

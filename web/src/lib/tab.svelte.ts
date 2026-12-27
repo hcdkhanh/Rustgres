@@ -67,6 +67,10 @@ export class Tab {
   /** Whether the last run was stopped by the user. */
   cancelled = $state(false);
   exporting = $state(false);
+  /** Whether the user has closed it. */
+  closed = false;
+  /** Set while the server checks an export whose download would follow. */
+  stopExport?: () => void;
   /** Whether more of a result is taking a while to load. */
   loading = $state(false);
   private waiting = 0;
@@ -242,6 +246,14 @@ export class Tab {
     let result: Result | undefined;
     let rows: Cell[][] = [];
     let drawn = 0;
+    /** Set while rows wait to be drawn. The next row can take long, so it is not waited for. */
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const draw = () => {
+      clearTimeout(late);
+      late = undefined;
+      result?.draw(rows.slice());
+      drawn = performance.now();
+    };
     let elapsed = 0;
     const fail = (error: PgFail) => {
       const text = this.explained(error);
@@ -255,10 +267,8 @@ export class Tab {
       for await (const event of readEvents(reply)) {
         if (Array.isArray(event)) {
           rows.push(event);
-          if (result && performance.now() - drawn > DRAW_INTERVAL) {
-            result.draw(rows.slice());
-            drawn = performance.now();
-          }
+          if (performance.now() - drawn > DRAW_INTERVAL) draw();
+          else late ??= setTimeout(draw, DRAW_INTERVAL);
           continue;
         }
         switch (event.type) {
@@ -279,6 +289,7 @@ export class Tab {
             result = this.results.at(-1)!;
             // An editable table's last column holds the version of each row, which is not shown.
             result.columns = this.table?.editable ? event.columns.slice(0, -1) : event.columns;
+            result.styles = event.styles;
             result.resultId = event.resultId;
             result.limit = event.limit;
             this.shown = result;
@@ -286,6 +297,8 @@ export class Tab {
             drawn = 0;
             break;
           case "done": {
+            clearTimeout(late);
+            late = undefined;
             elapsed += event.ms;
             result?.finish(rows, event.end, event.rows, event.ms, event.open);
             this.messages.push({ kind: "info", text: summary(sql, event.rows, event.ms, event.end, !!result) });
@@ -295,7 +308,6 @@ export class Tab {
             this.messages.push({ kind: "notice", text: `${event.severity}: ${event.message}` });
             break;
           case "failed":
-            result?.draw(rows);
             fail(event.error);
             this.cancelled = event.error.kind === "cancelled";
             this.ms = elapsed + event.ms;
@@ -312,14 +324,25 @@ export class Tab {
       };
       fail((e instanceof ApiFail && e.pg) || unknown);
     } finally {
+      if (late) draw();
       this.running = false;
-      for (const result of this.results) result.settle();
+      for (const result of this.results) {
+        if (!result.end) result.broken = this.endedEarly();
+        result.settle();
+      }
       if (this.schemaChanged && this.tx === "auto") {
         this.schemaChanged = false;
         if (this.connectionId === app.connectionId) void catalog.refresh();
       }
       if (action === "run") history.changed();
     }
+  }
+
+  /** Why a result of the last run has only some of its rows. */
+  private endedEarly(): string {
+    const text = this.cancelled ? undefined : this.failure?.text;
+    const ended = this.cancelled ? "was stopped" : text ? "failed" : "ended";
+    return `The query ${ended} before all of its rows were here${text ? `: ${text}` : ""}`.replace(/[^.!?]$/, "$&.");
   }
 
   /** An error's text. A lost connection takes an open transaction with it. */
@@ -345,16 +368,18 @@ export class Tab {
       for await (const event of readEvents(reply)) {
         if (Array.isArray(event)) rows.push(event);
         else if (event.type === "columns") {
-          Object.assign(fresh, { columns: event.columns, resultId: event.resultId, limit: event.limit });
+          Object.assign(fresh, { columns: event.columns, styles: event.styles, resultId: event.resultId, limit: event.limit });
         } else if (event.type === "done") {
           fresh.finish(rows, event.end, event.rows, event.ms, event.open);
-          this.results[this.results.indexOf(old)] = fresh;
-          this.shown = fresh;
-          this.ms = event.ms;
         } else if (event.type === "failed") {
           this.cancelled = event.error.kind === "cancelled";
           old.problem = this.explained(event.error);
         } else if (event.type === "tx") this.tx = event.state;
+      }
+      if (fresh.end) {
+        this.results[this.results.indexOf(old)] = fresh;
+        this.shown = fresh;
+        this.ms = fresh.ms;
       }
     } catch (e) {
       old.problem = e instanceof ApiFail && e.pg ? this.explained(e.pg) : errorText(e);
@@ -390,7 +415,10 @@ export class Tab {
 
   async cancel() {
     if (this.importing?.busy) return this.importing.cancel();
-    if (this.exporting) await api("POST", `/tabs/${this.id}/cancel`);
+    if (this.exporting) {
+      this.stopExport?.();
+      await api("POST", `/tabs/${this.id}/cancel`);
+    }
     // A request that arrives before the statement starts has no effect, so repeat it.
     while (this.running || this.waiting) {
       await api("POST", `/tabs/${this.id}/cancel`);
