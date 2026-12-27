@@ -11,10 +11,15 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::{Duration, Instant},
 };
-use tokio::task::JoinSet;
+use tokio::{
+    task::{JoinHandle, JoinSet},
+    time::timeout,
+};
 
 /// How long to wait before looking again whether a session with earlier settings is still in use.
 const LOOK_AGAIN: Duration = Duration::from_millis(100);
+/// How long a statement waits for the results of other tabs to close.
+const RELEASE_LIMIT: Duration = Duration::from_secs(5);
 const CHANGED: &str =
     "The connection's settings were changed, so this tab's connection was closed.";
 
@@ -260,9 +265,15 @@ impl Registry {
             let others = tabs.entries.iter().filter(|(id, e)| *id != tab && e.config == *config);
             others.map(|(_, entry)| entry.session.clone()).collect()
         };
-        for session in others {
-            session.close_idle_cursor(Duration::ZERO).await;
-        }
+        // Each by itself, so that one without an answer keeps none of the others. They go on when
+        // nobody waits any more, because a result must not be left half closed.
+        let closing: Vec<_> = others.into_iter().map(|s| close_cursor(s, Duration::ZERO)).collect();
+        let closed = async {
+            for one in closing {
+                let _ = one.await;
+            }
+        };
+        let _ = timeout(RELEASE_LIMIT, closed).await;
     }
 }
 
@@ -270,6 +281,11 @@ async fn end(session: Arc<Session>) {
     let _ = session.cancel().await;
     // Commits what a query may have changed in ways that were not foreseen.
     session.close_idle_cursor(Duration::ZERO).await;
+}
+
+/// Closes a result that has not been used for `limit`, by itself, because the server may not answer.
+fn close_cursor(session: Arc<Session>, limit: Duration) -> JoinHandle<()> {
+    tokio::spawn(async move { session.close_idle_cursor(limit).await })
 }
 
 fn lock(entries: &Entries) -> MutexGuard<'_, Tabs> {
@@ -295,9 +311,7 @@ async fn close_outdated(entries: Weak<Entries>) {
                 }
                 let how = if entry.has_transaction() { Gone::Changed } else { Gone::Quietly };
                 gone.insert(tab.clone(), how);
-                let session = entry.session.clone();
-                // By itself, because the server may not answer.
-                tokio::spawn(async move { session.close_idle_cursor(Duration::ZERO).await });
+                close_cursor(entry.session.clone(), Duration::ZERO);
                 false
             });
         }
@@ -315,30 +329,20 @@ async fn clean_up(entries: Weak<Entries>, limits: Limits) {
     loop {
         timer.tick().await;
         let Some(entries) = entries.upgrade() else { return };
-        let mut ended = Vec::new();
-        let sessions: Vec<Arc<Session>> = {
-            let mut tabs = lock(&entries);
-            let Tabs { entries, gone } = &mut *tabs;
-            entries.retain(|tab, entry| {
-                let keep =
-                    entry.last_seen.elapsed() < limits.session_idle || entry.session.is_busy();
-                if !keep {
-                    let how = match entry.session.tx() {
-                        Tx::Auto => Gone::Quietly,
-                        _ => Gone::WithTransaction,
-                    };
-                    gone.insert(tab.clone(), how);
-                    ended.push(entry.session.clone());
-                }
-                keep
-            });
-            entries.values().map(|entry| entry.session.clone()).collect()
-        };
-        for session in ended {
-            session.close_idle_cursor(Duration::ZERO).await;
-        }
-        for session in sessions {
-            session.close_idle_cursor(limits.cursor_idle).await;
-        }
+        let mut tabs = lock(&entries);
+        let Tabs { entries, gone } = &mut *tabs;
+        entries.retain(|tab, entry| {
+            let keep = entry.last_seen.elapsed() < limits.session_idle || entry.session.is_busy();
+            if !keep {
+                let how = match entry.session.tx() {
+                    Tx::Auto => Gone::Quietly,
+                    _ => Gone::WithTransaction,
+                };
+                gone.insert(tab.clone(), how);
+            }
+            let limit = if keep { limits.cursor_idle } else { Duration::ZERO };
+            close_cursor(entry.session.clone(), limit);
+            keep
+        });
     }
 }

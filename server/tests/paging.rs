@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Output, TestDb, both, collect, run};
+use common::{Output, TestDb, both, collect, run, way::Way};
 use rustgres::pg::{
     event::{FailKind, Tx},
     registry::{Limits, Registry},
@@ -11,7 +11,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{sync::mpsc, time::sleep};
+use tokio::{
+    sync::mpsc,
+    time::{sleep, timeout},
+};
 
 const CHANGED: &str =
     "The connection's settings were changed, so this tab's connection was closed.";
@@ -540,6 +543,53 @@ async fn a_transaction_that_was_lost_before_the_change_is_told() {
         let fail = r.get_or_open("tab", "shop", &changed).await.err().unwrap();
         assert_eq!(fail.message, CHANGED);
         r.get_or_open("tab", "shop", &changed).await.unwrap();
+    })
+    .await;
+}
+
+/// One server says nothing any more while a result of it is being closed.
+#[tokio::test]
+async fn a_silent_server_does_not_keep_the_sessions_of_others() {
+    both(|db| async move {
+        let r = registry(400, 60_000);
+        let way = Way::to(&db).await;
+        let open = "select g from generate_series(1, 2000) g";
+        run(&r.get_or_open("silent", "far", &way.config).await.unwrap(), open).await.ok();
+        way.hold();
+        for n in 0..5 {
+            r.get_or_open(&format!("t{n}"), "shop", &db.config).await.unwrap();
+        }
+        // The result of the silent server is due now.
+        sleep(Duration::from_millis(1000)).await;
+        let mut changed = db.config.clone();
+        changed.read_only = true;
+        r.follow("shop", Some(&changed));
+        eventually(async || backends(&db).await.len() == 1).await;
+
+        // The limits still count for the others.
+        run(&r.get_or_open("later", "shop", &changed).await.unwrap(), open).await.ok();
+        let is_idle = |state: &String| state == "idle";
+        eventually(async || backends(&db).await.iter().any(is_idle)).await;
+    })
+    .await;
+}
+
+/// A statement waits for the results of other tabs to close, but not for ever.
+#[tokio::test]
+async fn a_silent_tab_does_not_stop_the_statements_of_others() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        let way = Way::to(&db).await;
+        let open = "select g from generate_series(1, 2000) g";
+        run(&r.get_or_open("silent", "shop", &way.config).await.unwrap(), open).await.ok();
+        way.hold();
+        for n in 0..3 {
+            let session = r.get_or_open(&format!("t{n}"), "shop", &way.config).await.unwrap();
+            run(&session, open).await.ok();
+        }
+        timeout(Duration::from_secs(8), r.release_results("mine", &way.config)).await.unwrap();
+        let states = backends(&db).await;
+        assert_eq!(states.iter().filter(|state| *state == "idle").count(), 3, "{states:?}");
     })
     .await;
 }
