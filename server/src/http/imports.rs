@@ -31,6 +31,8 @@ const PREVIEW_ROWS: usize = 100;
 const PREVIEW_SLICE: usize = 4096;
 
 const ENDED: &str = "This import has ended and cannot go on.";
+const CHANGED: &str = "The connection's settings were changed, so the import was undone.";
+const DELETED: &str = "The connection was deleted, so the import was undone.";
 
 type Result<T> = std::result::Result<T, ApiError>;
 
@@ -258,14 +260,14 @@ async fn unchanged(app: &AppState, id: &str) -> Result<Arc<Entry>> {
     let entry = find(app, id)?;
     let why = match resolve(app, &entry.connection).await {
         Ok(config) if config == entry.config => return Ok(entry),
-        Ok(_) => "The connection's settings were changed",
-        Err(e) if e.status == StatusCode::NOT_FOUND => "The connection was deleted",
+        Ok(_) => CHANGED,
+        Err(e) if e.status == StatusCode::NOT_FOUND => DELETED,
         Err(e) => return Err(e),
     };
     if !undo(app, id.to_owned(), entry.clone()).await? {
         return Ok(entry);
     }
-    Err(ended(&format!("{why}, so the import was undone.")))
+    Err(ended(why))
 }
 
 fn ended(message: &str) -> ApiError {
@@ -295,6 +297,7 @@ fn explain(fail: ImportFail) -> (ApiError, Option<(&'static str, serde_json::Val
         ImportFail::Pg(fail) => (fail.into(), None),
         ImportFail::Refused(message) => (ApiError::invalid(message), None),
         ImportFail::Ended => (ended(ENDED), None),
+        ImportFail::Outdated => (ended(CHANGED), None),
         ImportFail::Broken(broken) => {
             let message = format!("Line {}: {}", broken.line, broken.message);
             let error = ApiError::new(unprocessable, "broken_file", message);

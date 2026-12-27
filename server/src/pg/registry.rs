@@ -22,6 +22,8 @@ const LOOK_AGAIN: Duration = Duration::from_millis(100);
 const RELEASE_LIMIT: Duration = Duration::from_secs(5);
 const CHANGED: &str =
     "The connection's settings were changed, so this tab's connection was closed.";
+const CLOSED: &str = "This tab's connection was closed, so nothing was run.";
+const DELETED: &str = "The connection was deleted, so nothing was run.";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -51,9 +53,14 @@ struct Entry {
     outdated: bool,
     session: Arc<Session>,
     last_seen: Instant,
-    /// The number of the request that opened it.
-    asked: u64,
+    /// The latest turn of the requests that got it.
+    asked: Turn,
 }
+
+/// The place of a request among all that ask for a session, so that an earlier one cannot undo what
+/// a later one has done.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct Turn(u64);
 
 impl Entry {
     fn is_for(&self, connection: &str, config: &ConnConfig) -> bool {
@@ -76,8 +83,18 @@ struct Tabs {
     entries: HashMap<String, Entry>,
     /// Tabs that have no session any more, though the user did not end it.
     gone: HashMap<String, Gone>,
-    /// How many requests have asked for a session.
-    asked: u64,
+    /// Sessions whose tab got another one while something may still use them.
+    left: Vec<Left>,
+    /// The turns and times at which tabs were closed. Earlier requests must not open them again.
+    closed: HashMap<String, (Turn, Instant)>,
+    /// The newest turn.
+    asked: Turn,
+}
+
+struct Left {
+    tab: String,
+    connection: String,
+    session: Weak<Session>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,7 +109,35 @@ enum Gone {
 }
 
 impl Tabs {
-    fn next(&mut self, tab: &str, connection: &str, config: &ConnConfig) -> Result<Next, PgFail> {
+    /// Takes out the sessions that the condition chooses by their tab and connection.
+    fn take(&mut self, chosen: impl Fn(&str, &str) -> bool) -> Vec<Arc<Session>> {
+        let open = self.entries.extract_if(|tab, entry| chosen(tab, &entry.connection));
+        let open = open.map(|(_, entry)| entry.session);
+        let left = self.left.extract_if(.., |left| chosen(&left.tab, &left.connection));
+        open.chain(left.filter_map(|left| left.session.upgrade())).collect()
+    }
+
+    fn turn(&mut self) -> Turn {
+        self.asked.0 += 1;
+        self.asked
+    }
+
+    fn next(
+        &mut self,
+        asked: Turn,
+        tab: &str,
+        connection: &str,
+        config: &ConnConfig,
+    ) -> Result<Next, PgFail> {
+        if self.closed.get(tab).is_some_and(|(closed, _)| *closed > asked) {
+            return Err(PgFail::new(FailKind::Connection, CLOSED));
+        }
+        // A later request knows better where the tab belongs, and may have begun a transaction.
+        let is_late = |entry: &Entry| entry.asked > asked && !entry.is_for(connection, config);
+        if self.entries.get(tab).is_some_and(is_late) {
+            let message = "This tab got another connection meanwhile, so nothing was run.";
+            return Err(PgFail::new(FailKind::Connection, message));
+        }
         // Says once that a transaction was lost. The next statement was perhaps meant for it, so
         // that must not run on a new connection unless the user allows it.
         let gone = &mut self.gone;
@@ -120,6 +165,12 @@ impl Tabs {
                 true => entry.has_transaction(),
                 false => entry.session.tx() != Tx::Auto,
             };
+            self.left.retain(|left| left.session.strong_count() > 0);
+            self.left.push(Left {
+                tab: tab.to_owned(),
+                connection: entry.connection.clone(),
+                session: Arc::downgrade(&entry.session),
+            });
             self.entries.remove(tab);
             return match lost_transaction {
                 true => lost(PgFail::new(FailKind::Connection, CHANGED)),
@@ -127,6 +178,8 @@ impl Tabs {
             };
         }
         if !entry.session.is_lost() {
+            // Its transaction may be of this request from now on.
+            entry.asked = entry.asked.max(asked);
             return Ok(Next::Session(entry.session.clone()));
         }
         let lost_transaction = entry.session.lost_transaction();
@@ -139,6 +192,12 @@ impl Tabs {
 }
 
 type Entries = Mutex<Tabs>;
+
+/// Ends them all together, because each may wait for a server that does not answer.
+async fn end(sessions: Vec<Arc<Session>>, why: &'static str) {
+    let end = |session: Arc<Session>| async move { session.end(why).await };
+    sessions.into_iter().map(end).collect::<JoinSet<()>>().join_all().await;
+}
 
 /// What a tab's next statement should use.
 enum Next {
@@ -169,22 +228,25 @@ impl Registry {
         connection: &str,
         config: &ConnConfig,
     ) -> Result<Arc<Session>, PgFail> {
-        self.reopen(tab, connection, config, true).await
+        self.reopen(self.ask(), tab, connection, config, true).await
+    }
+
+    /// The turn of a request that will ask for a session. To be taken before it reads the settings,
+    /// because they can change until it asks.
+    pub fn ask(&self) -> Turn {
+        lock(&self.entries).turn()
     }
 
     /// Like [`Registry::get_or_open`], but opens a lost session again only when `allowed`.
     pub async fn reopen(
         &self,
+        asked: Turn,
         tab: &str,
         connection: &str,
         config: &ConnConfig,
         allowed: bool,
     ) -> Result<Arc<Session>, PgFail> {
-        let (asked, next) = {
-            let mut tabs = lock(&self.entries);
-            tabs.asked += 1;
-            (tabs.asked, tabs.next(tab, connection, config)?)
-        };
+        let next = lock(&self.entries).next(asked, tab, connection, config)?;
         let gone = match next {
             Next::Session(session) => return Ok(session),
             Next::Open(gone) => gone,
@@ -200,14 +262,8 @@ impl Registry {
         let opened = Arc::new(opened);
         opened.set_reopened(gone == Some(Gone::Quietly));
         let mut tabs = lock(&self.entries);
-        // A later request knows better where the tab belongs, and may have begun a transaction.
-        let is_late = |entry: &Entry| entry.asked > asked && !entry.is_for(connection, config);
-        if tabs.entries.get(tab).is_some_and(is_late) {
-            let message = "This tab got another connection meanwhile, so nothing was run.";
-            return Err(PgFail::new(FailKind::Connection, message));
-        }
         // Another request may have opened the same meanwhile. Keep the first.
-        if let Next::Session(session) = tabs.next(tab, connection, config)? {
+        if let Next::Session(session) = tabs.next(asked, tab, connection, config)? {
             return Ok(session);
         }
         let entry = Entry {
@@ -240,28 +296,20 @@ impl Registry {
 
     /// Ends the tab's session. Postgres rolls back any open transaction.
     pub async fn close(&self, tab: &str) {
-        let entry = {
+        let sessions = {
             let mut tabs = lock(&self.entries);
             tabs.gone.remove(tab);
-            tabs.entries.remove(tab)
+            let turn = tabs.turn();
+            tabs.closed.insert(tab.to_owned(), (turn, Instant::now()));
+            tabs.take(|id, _| id == tab)
         };
-        if let Some(entry) = entry {
-            end(entry.session).await;
-        }
+        end(sessions, CLOSED).await;
     }
 
-    /// Ends every session of a connection that was deleted. All together, because each may wait for
-    /// a server that does not answer.
+    /// Ends every session of a connection that was deleted.
     pub async fn close_all(&self, connection: &str) {
-        let mut ending = JoinSet::new();
-        lock(&self.entries).entries.retain(|_, entry| {
-            let keep = entry.connection != connection;
-            if !keep {
-                ending.spawn(end(entry.session.clone()));
-            }
-            keep
-        });
-        ending.join_all().await;
+        let sessions = lock(&self.entries).take(|_, of| of == connection);
+        end(sessions, DELETED).await;
     }
 
     /// Closes the sessions that were opened with other settings than the connection has now, each as
@@ -300,12 +348,6 @@ impl Registry {
         };
         let _ = timeout(RELEASE_LIMIT, closed).await;
     }
-}
-
-async fn end(session: Arc<Session>) {
-    let _ = session.cancel().await;
-    // Commits what a query may have changed in ways that were not foreseen.
-    session.close_idle_cursor(Duration::ZERO).await;
 }
 
 /// Closes a result that has not been used for `limit`, by itself, because the server may not answer.
@@ -355,7 +397,9 @@ async fn clean_up(entries: Weak<Entries>, limits: Limits) {
         timer.tick().await;
         let Some(entries) = entries.upgrade() else { return };
         let mut tabs = lock(&entries);
-        let Tabs { entries, gone, .. } = &mut *tabs;
+        let Tabs { entries, gone, closed, .. } = &mut *tabs;
+        // No request lasts that long between the settings and its session.
+        closed.retain(|_, (_, at)| at.elapsed() < limits.session_idle);
         entries.retain(|tab, entry| {
             let keep = entry.last_seen.elapsed() < limits.session_idle || entry.session.is_busy();
             if !keep {

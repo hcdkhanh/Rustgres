@@ -182,6 +182,8 @@ pub enum ImportFail {
     },
     /// The import was finished, undone or has failed.
     Ended,
+    /// It was undone because the settings of its connection were changed.
+    Outdated,
 }
 
 impl From<PgFail> for ImportFail {
@@ -219,6 +221,8 @@ enum Stage {
     Open(Box<Open>),
     /// Nothing was written.
     Undone,
+    /// The same, because the settings of the connection were changed.
+    Outdated,
     /// The connection was lost during `COMMIT`, so nobody can tell. Holds what to say about it.
     Unknown(PgFail),
     Committed(Outcome),
@@ -230,6 +234,10 @@ impl Stage {
     fn take(&mut self) -> Result<Box<Open>, ImportFail> {
         match mem::replace(self, Stage::Undone) {
             Stage::Open(open) => Ok(open),
+            Stage::Outdated => {
+                *self = Stage::Outdated;
+                Err(ImportFail::Outdated)
+            }
             ended => {
                 *self = ended;
                 Err(ImportFail::Ended)
@@ -365,7 +373,7 @@ impl Import {
         match &*stage {
             Stage::Committed(outcome) => return Ok(outcome.clone()),
             Stage::Unknown(fail) => return Err(fail.clone().into()),
-            Stage::Open(_) | Stage::Undone => {}
+            Stage::Open(_) | Stage::Undone | Stage::Outdated => {}
         }
         let mut open = stage.take_at(parts)?;
         self.copy(&mut open, None).await?;
@@ -449,7 +457,7 @@ impl Import {
         };
         // Without its connection the transaction is rolled back.
         drop(stage.take());
-        matches!(*stage, Stage::Undone)
+        matches!(*stage, Stage::Undone | Stage::Outdated)
     }
 
     pub(super) fn set_outdated(&self, outdated: bool) {
@@ -462,9 +470,9 @@ impl Import {
         let mut stage = self.stage.lock().await;
         // Held until it is undone, so that no change can come in between.
         let outdated = self.outdated.lock().unwrap_or_else(PoisonError::into_inner);
-        if *outdated {
+        if *outdated && matches!(*stage, Stage::Open(_)) {
             // Without its connection the transaction is rolled back.
-            drop(stage.take());
+            *stage = Stage::Outdated;
         }
     }
 

@@ -13,6 +13,7 @@ use crate::{
         export::{Choices, Encoder, Format, Target},
         exports::{Download, Exported, NotBegun, Order, ended},
         refine::Refinement,
+        registry::Turn,
         session::{Options, Session, expired},
     },
     sql,
@@ -99,16 +100,17 @@ pub async fn delete(State(app): State<AppState>, Path(id): Path<String>) -> Resu
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Returns the tab's session, opened with settings that were just read. One that was lost opens
-/// again only when `allowed`.
+/// Returns the tab's session, opened with settings that were read after `asked` was taken. One that
+/// was lost opens again only when `allowed`.
 async fn open(
     app: &AppState,
+    asked: Turn,
     tab: &str,
     connection: &str,
     config: &ConnConfig,
     allowed: bool,
 ) -> Result<Arc<Session>> {
-    let session = app.sessions.reopen(tab, connection, config, allowed).await?;
+    let session = app.sessions.reopen(asked, tab, connection, config, allowed).await?;
     follow(app, connection).await?;
     Ok(session)
 }
@@ -127,8 +129,10 @@ pub async fn run(
     Path(id): Path<String>,
     Json(body): Json<Run>,
 ) -> Result<Response> {
+    let asked = app.sessions.ask();
     let config = resolve(&app, &body.connection_id).await?;
-    let session = open(&app, &id, &body.connection_id, &config, body.options.reconnect).await?;
+    let session =
+        open(&app, asked, &id, &body.connection_id, &config, body.options.reconnect).await?;
     if sql::split(&body.script).iter().any(|statement| sql::needs_table_alone(&statement.text)) {
         app.sessions.release_results(&id, &config).await;
     }
@@ -160,8 +164,10 @@ pub async fn refine(
     Path(id): Path<String>,
     Json(body): Json<Refine>,
 ) -> Result<Response> {
+    let asked = app.sessions.ask();
     let config = resolve(&app, &body.connection_id).await?;
-    let session = open(&app, &id, &body.connection_id, &config, body.options.reconnect).await?;
+    let session =
+        open(&app, asked, &id, &body.connection_id, &config, body.options.reconnect).await?;
     let (sender, receiver) = mpsc::channel(QUEUE);
     tokio::spawn(async move {
         session.refine(&body.statement, body.how, body.options, sender).await;
@@ -202,12 +208,13 @@ pub async fn table(
     Path(id): Path<String>,
     Json(body): Json<OpenTable>,
 ) -> Result<Response> {
+    let asked = app.sessions.ask();
     let (config, meta, reason) = body.table.meta(&app).await?;
     let editable = reason.is_none();
     let sql = edit::select_sql(&meta, editable, body.filter.as_deref(), body.sort.as_ref())
         .map_err(ApiError::invalid)?;
     let fills = meta.columns.iter().map(|column| column.fill).collect();
-    let session = open(&app, &id, &body.table.connection_id, &config, true).await?;
+    let session = open(&app, asked, &id, &body.table.connection_id, &config, true).await?;
     let (sender, receiver) = mpsc::channel(QUEUE);
     tokio::spawn(async move {
         let event = Event::Table { editable, reason, meta: Box::new(meta) };
@@ -251,12 +258,13 @@ pub async fn apply_edits(
     Path(id): Path<String>,
     Json(edits): Json<Edits>,
 ) -> Result<Response> {
+    let asked = app.sessions.ask();
     let (config, sql) = edits.statements(&app).await?;
     if sql != edits.sql {
         let message = "The changes no longer match the SQL that was reviewed. Review them again.";
         return Err(ApiError::new(StatusCode::CONFLICT, "sql_changed", message));
     }
-    let session = open(&app, &id, &edits.table.connection_id, &config, true).await?;
+    let session = open(&app, asked, &id, &edits.table.connection_id, &config, true).await?;
     let (index, error) = match to_the_end(async move { session.apply(&sql).await }).await? {
         Ok(()) => return Ok(StatusCode::NO_CONTENT.into_response()),
         Err(ApplyFail::Error { index, error }) => (index, ApiError::from(*error)),
@@ -287,8 +295,10 @@ pub async fn explain(
     Path(id): Path<String>,
     Json(body): Json<Explain>,
 ) -> Result<Json<Value>> {
+    let asked = app.sessions.ask();
     let config = resolve(&app, &body.connection_id).await?;
-    let session = open(&app, &id, &body.connection_id, &config, body.options.reconnect).await?;
+    let session =
+        open(&app, asked, &id, &body.connection_id, &config, body.options.reconnect).await?;
     let (mut reply, plan) = oneshot::channel();
     tokio::spawn(async move {
         let plan = session.explain(&body.statement, body.analyze, reply.closed()).await;
@@ -312,8 +322,9 @@ pub async fn connect(
     Path(id): Path<String>,
     Json(body): Json<Connect>,
 ) -> Result<StatusCode> {
+    let asked = app.sessions.ask();
     let config = resolve(&app, &body.connection_id).await?;
-    open(&app, &id, &body.connection_id, &config, true).await?;
+    open(&app, asked, &id, &body.connection_id, &config, true).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

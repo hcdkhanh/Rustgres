@@ -12,7 +12,10 @@ use common::{
 };
 use rustgres::pg::imports::{Entry, Imports};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::copy_bidirectional,
     net::{TcpListener, TcpStream},
@@ -145,6 +148,35 @@ async fn an_export_that_was_ordered_or_runs_is_finished() {
     .await;
 }
 
+/// The page may ask how its export ended when the file is there already.
+#[tokio::test]
+async fn an_export_that_has_ended_can_still_be_asked_about_after_a_change() {
+    both(|db| async move {
+        let client = db.client().await;
+        let (app, id) = connected(&db).await;
+        let mut settings = form(&db);
+        for (is_asked, read_only) in [(true, true), (false, false)] {
+            let result = open(&app, &id, "t").await;
+            let order = json!({ "format": "csv", "name": "t" });
+            let order = app.post(&format!("{result}/exports"), order).await.ok().json();
+            let key = format!("/api/tabs/t/exports/{}", order["key"].as_str().unwrap());
+            settings["readOnly"] = json!(read_only);
+            put(&app, &id, &settings).await;
+            app.get(&format!("{key}/file")).await.ok();
+            let ended = Instant::now();
+            if is_asked {
+                sleep(Duration::from_millis(700)).await;
+                assert_eq!(app.get(&key).await.ok().json(), json!({ "rows": 2000, "error": null }));
+            }
+            until(&client, NO_CONNECTION).await;
+            // Nobody has to wait once it was told, and it does not wait for ever.
+            let limit = if is_asked { 2 } else { 7 };
+            assert!(ended.elapsed() < Duration::from_secs(limit), "{:?}", ended.elapsed());
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn an_import_that_is_being_saved_is_finished() {
     both(|db| async move {
@@ -217,6 +249,77 @@ async fn what_was_opening_during_a_change_closes_after_its_work() {
     .await;
 }
 
+/// Both read the table's description between the settings and the session.
+#[tokio::test]
+async fn a_slow_look_at_a_table_leaves_the_session_of_a_later_request() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int primary key)").await.unwrap();
+        let insert = json!([{ "type": "insert", "values": { "a": "1" } }]);
+        for work in ["table", "edits/apply"] {
+            let way = Way::to(&db).await;
+            let mut settings = form(&db);
+            (settings["host"], settings["port"]) = (json!(way.config.host), json!(way.config.port));
+            let app = App::new().login().await;
+            let saved = app.post("/api/connections", settings).await.ok().json();
+            let id = saved["id"].as_str().unwrap();
+            let mut body = json!({ "connectionId": id, "schema": "public", "table": "t",
+                "changes": insert });
+            let preview = app.post("/api/tabs/t/edits/preview", body.clone()).await.ok().json();
+            body["sql"] = preview["sql"].clone();
+            // The connection for descriptions exists already.
+            way.hold();
+            let later = async {
+                sleep(Duration::from_millis(300)).await;
+                put(&app, id, &form(&db)).await;
+                run(&app, id, "t", "begin; insert into t values (2)").await.ok();
+                way.release();
+            };
+            let path = format!("/api/tabs/t/{work}");
+            let (refused, ()) = tokio::join!(app.post(&path, body), later);
+            assert_eq!(
+                (refused.status.as_u16(), &refused.json()["error"]["message"]),
+                (422, &json!("This tab got another connection meanwhile, so nothing was run."))
+            );
+            run(&app, id, "t", "commit").await.ok();
+            let rows = client.query("delete from t returning a", &[]).await.unwrap();
+            assert_eq!(rows.iter().map(|row| row.get(0)).collect::<Vec<i32>>(), [2]);
+        }
+    })
+    .await;
+}
+
+/// The settings are right again before the next request, but the import is gone.
+#[tokio::test]
+async fn an_import_that_was_undone_says_why_when_the_change_was_taken_back() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int)").await.unwrap();
+        let (app, id) = connected(&db).await;
+        let import = begin_import(&app, &id).await;
+        app.put_bytes(&format!("{import}/chunks/0"), "a\n1\n").await.ok();
+        let mut settings = form(&db);
+        settings["readOnly"] = json!(true);
+        put(&app, &id, &settings).await;
+        until(&client, NO_CONNECTION).await;
+        put(&app, &id, &form(&db)).await;
+        let message = "The connection's settings were changed, so the import was undone.";
+        for _ in 0..2 {
+            let part = app.put_bytes(&format!("{import}/chunks/1"), "2\n").await;
+            let finish = app.post(&format!("{import}/finish"), json!({ "parts": 1 })).await;
+            for refused in [part, finish] {
+                assert_eq!(
+                    (refused.status.as_u16(), &refused.json()["error"]["message"]),
+                    (410, &json!(message))
+                );
+            }
+        }
+        app.delete(&import).await.ok();
+        assert!(client.query("select from t", &[]).await.unwrap().is_empty());
+    })
+    .await;
+}
+
 /// Its settings are right again when the part ends.
 #[tokio::test]
 async fn an_import_goes_on_when_a_change_was_taken_back() {
@@ -277,6 +380,44 @@ async fn deleting_a_connection_closes_every_session_of_it() {
         until(&client, &connections(2)).await;
         for tab in ["other", "moved"] {
             run(&app, other, tab, "select * from mine").await.ok();
+        }
+    })
+    .await;
+}
+
+/// It has its session, but waits for a result of a tab whose server is silent.
+#[tokio::test]
+async fn a_statement_that_waits_is_not_run_after_its_tab_or_connection_has_ended() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int)").await.unwrap();
+        let (tab, disconnect) = ("/api/tabs/t", "/api/tabs/t/disconnect");
+        for how in ["close the tab", "disconnect", "delete the connection"] {
+            let way = Way::to(&db).await;
+            let mut settings = form(&db);
+            (settings["host"], settings["port"]) = (json!(way.config.host), json!(way.config.port));
+            let app = App::new().login().await;
+            let saved = app.post("/api/connections", settings).await.ok().json();
+            let id = saved["id"].as_str().unwrap();
+            open(&app, id, "silent").await;
+            way.hold();
+            run(&app, id, "t", "select 1").await.ok();
+
+            let end = async {
+                sleep(Duration::from_millis(500)).await;
+                match how {
+                    "close the tab" => app.delete(tab).await.ok(),
+                    "disconnect" => app.post(disconnect, json!({})).await.ok(),
+                    _ => app.delete(&format!("/api/connections/{id}")).await.ok(),
+                }
+            };
+            let (out, _) = tokio::join!(run(&app, id, "t", "drop table t"), end);
+            let why = match how {
+                "delete the connection" => "The connection was deleted, so nothing was run.",
+                _ => "This tab's connection was closed, so nothing was run.",
+            };
+            assert_eq!(out.one("failed")["error"]["message"], why, "{how}");
+            client.query("select from t", &[]).await.unwrap();
         }
     })
     .await;
