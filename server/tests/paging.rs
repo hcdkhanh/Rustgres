@@ -522,6 +522,26 @@ async fn a_change_closes_every_session_that_nothing_uses() {
 }
 
 #[tokio::test]
+async fn a_transaction_that_was_lost_before_the_change_is_told() {
+    both(|db| async move {
+        let r = registry(60_000, 60_000);
+        run(&r.get_or_open("tab", "shop", &db.config).await.unwrap(), "begin").await.ok();
+        let kill = "select pg_terminate_backend(pid) from pg_stat_activity
+                    where application_name = 'Rustgres' and datname = current_database()";
+        db.client().await.batch_execute(kill).await.unwrap();
+        sleep(Duration::from_millis(200)).await;
+        let mut changed = db.config.clone();
+        changed.read_only = true;
+        r.follow("shop", Some(&changed));
+        eventually(async || r.get("tab").is_none()).await;
+        let fail = r.get_or_open("tab", "shop", &changed).await.err().unwrap();
+        assert_eq!(fail.message, CHANGED);
+        r.get_or_open("tab", "shop", &changed).await.unwrap();
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn settings_that_are_changed_back_in_time_keep_the_session() {
     both(|db| async move {
         let r = registry(60_000, 60_000);

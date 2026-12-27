@@ -3,7 +3,7 @@
 mod common;
 
 use common::{
-    ssh::{HostKey, Odd, Reaction, file, key, password, public_key, right_password, ssh},
+    ssh::{HostKey, Odd, Reaction, file, key, made_key, password, public_key, right_password, ssh},
     word,
 };
 use russh::{
@@ -165,7 +165,7 @@ async fn an_unknown_key_ends_the_login_before_it_begins() {
             let TunnelFail::UnknownKey { key, message } = fail(&server).await else {
                 panic!("not an unknown key");
             };
-            assert_eq!(key.key_data(), public_key("ed25519-openssh.plain.pub").key_data());
+            assert_eq!(key.key_data(), made_key(9).public_key().key_data());
             let address = format!("127.0.0.1:{}", odd.port);
             assert_eq!(message, format!("The key of {address} {how}. No login was sent."));
             tokio::time::sleep(Duration::from_millis(200)).await;

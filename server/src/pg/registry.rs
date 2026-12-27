@@ -53,7 +53,7 @@ impl Entry {
         Arc::strong_count(&self.session) > 1 || self.session.has_exports()
     }
 
-    /// Whether closing it loses a transaction that nobody was told about.
+    /// Whether a transaction ends with it, or has ended with its connection and nobody was told.
     fn has_transaction(&self) -> bool {
         self.session.tx() != Tx::Auto || self.session.lost_transaction().is_some()
     }
@@ -173,7 +173,7 @@ impl Registry {
         entry.last_seen = Instant::now();
         // Another connection may have the same settings. It is changed and deleted by itself.
         if entry.connection != connection || entry.config != *config {
-            let lost_transaction = entry.has_transaction();
+            let lost_transaction = entry.session.tx() != Tx::Auto;
             tabs.entries.remove(tab);
             return match lost_transaction {
                 true => lost(PgFail::new(FailKind::Connection, CHANGED)),
