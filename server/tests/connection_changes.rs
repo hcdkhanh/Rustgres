@@ -217,6 +217,46 @@ async fn what_was_opening_during_a_change_closes_after_its_work() {
     .await;
 }
 
+/// Both read the table's description between the settings and the session.
+#[tokio::test]
+async fn a_slow_look_at_a_table_leaves_the_session_of_a_later_request() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int primary key)").await.unwrap();
+        let insert = json!([{ "type": "insert", "values": { "a": "1" } }]);
+        for work in ["table", "edits/apply"] {
+            let way = Way::to(&db).await;
+            let mut settings = form(&db);
+            (settings["host"], settings["port"]) = (json!(way.config.host), json!(way.config.port));
+            let app = App::new().login().await;
+            let saved = app.post("/api/connections", settings).await.ok().json();
+            let id = saved["id"].as_str().unwrap();
+            let mut body = json!({ "connectionId": id, "schema": "public", "table": "t",
+                "changes": insert });
+            let preview = app.post("/api/tabs/t/edits/preview", body.clone()).await.ok().json();
+            body["sql"] = preview["sql"].clone();
+            // The connection for descriptions exists already.
+            way.hold();
+            let later = async {
+                sleep(Duration::from_millis(300)).await;
+                put(&app, id, &form(&db)).await;
+                run(&app, id, "t", "begin; insert into t values (2)").await.ok();
+                way.release();
+            };
+            let path = format!("/api/tabs/t/{work}");
+            let (refused, ()) = tokio::join!(app.post(&path, body), later);
+            assert_eq!(
+                (refused.status.as_u16(), &refused.json()["error"]["message"]),
+                (422, &json!("This tab got another connection meanwhile, so nothing was run."))
+            );
+            run(&app, id, "t", "commit").await.ok();
+            let rows = client.query("delete from t returning a", &[]).await.unwrap();
+            assert_eq!(rows.iter().map(|row| row.get(0)).collect::<Vec<i32>>(), [2]);
+        }
+    })
+    .await;
+}
+
 /// Its settings are right again when the part ends.
 #[tokio::test]
 async fn an_import_goes_on_when_a_change_was_taken_back() {
