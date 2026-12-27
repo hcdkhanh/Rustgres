@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
 import { expect, test, type Backend } from "./fixtures";
 import { button, cell, cells, editor, menuItem, run, setting, status, treeItem } from "./helpers";
+import { gate } from "./importing";
 
 // What the grid does with keys, the mouse, scrolling and the focus, as a user notices it.
 
@@ -162,7 +163,7 @@ test("the menu acts on the selection, and gives the focus back", async ({ worksp
   await cell(page, "20").click({ button: "right" });
   expect(await texts(page)).toEqual(["2", "20", "3", "30"]);
   expect(await items(page)).toEqual(
-    ["Copy cells", "Copy rows", "Copy rows with headers", "View value", "Sort ascending", "Sort descending", "Filter by this value"]);
+    ["Copy cells", "Copy rows", "Copy rows with headers", "Copy as CSV", "Copy as JSON", "View value", "Sort ascending", "Sort descending", "Filter by this value"]);
   await menuItem(page, "Copy cells").click();
   await expect.poll(() => copied(page)).toBe("2\t20\n3\t30");
   await expect(grid(page)).toBeFocused();
@@ -235,19 +236,26 @@ test("dragging an edge changes only the width, which a sort of a query keeps", a
 });
 
 test("widths follow the first rows as they arrive", async ({ workspace: page }) => {
-  // A slow network, on which the rows of one page arrive one by one.
+  // A slow network, on which the wide row and the end arrive when the test says so.
+  const [wide, end] = [gate(), gate()];
+  await page.exposeFunction("until", (part: "wide" | "end") => (part === "wide" ? wide : end).opened);
   await page.evaluate(() => {
+    const { until } = window as unknown as { until(part: "wide" | "end"): Promise<void> };
     const real = window.fetch;
     window.fetch = async (input, init) => {
       const reply = await real(input, init);
       if (!String(input).endsWith("/run")) return reply;
-      const lines = (await reply.text()).split(/(?<=\n)/);
+      const text = await reply.text();
+      const wide = text.indexOf('["ww');
+      const end = text.indexOf("\n", wide) + 1;
+      const bytes = (from: number, to?: number) => new TextEncoder().encode(text.slice(from, to));
       const body = new ReadableStream({
         async start(stream) {
-          for (const line of lines) {
-            stream.enqueue(new TextEncoder().encode(line));
-            await new Promise((done) => setTimeout(done, 200));
-          }
+          stream.enqueue(bytes(0, wide));
+          await until("wide");
+          stream.enqueue(bytes(wide, end));
+          await until("end");
+          stream.enqueue(bytes(end));
           stream.close();
         },
       });
@@ -258,8 +266,12 @@ test("widths follow the first rows as they arrive", async ({ workspace: page }) 
   await page.keyboard.press("Control+Enter");
   await expect(cells(page).first()).toBeVisible();
   expect(await width(page, /^a/)).toBeLessThan(150);
+  wide.open();
   await expect(cell(page, "w".repeat(40))).toBeVisible();
   await expect.poll(() => width(page, /^a/)).toBeGreaterThan(300);
+  await expect(status(page)).toContainText("Running");
+  end.open();
+  await expect(status(page)).toContainText(" ms");
 });
 
 test("each tab and each result keeps its cursor, place and widths", async ({ workspace: page }) => {
@@ -315,21 +327,6 @@ test("rows that were never on screen are copied too, up to a limit", async ({ wo
   await page.keyboard.press("Control+c");
   const all = Array.from({ length: 10_000 }, (_, i) => String(i + 2)).join("\n");
   await expect.poll(async () => (await copied(page)) === all).toBe(true);
-});
-
-test("a copy of several long values says that it has only their start", async ({ workspace: page, context }) => {
-  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  // The first ones arrive in full.
-  await run(page, "select g as n, repeat('é', 6000) as long from generate_series(1, 200) g");
-  await cell(page, "1").click();
-  await page.keyboard.press("Control+End");
-  await expect(cell(page, "200")).toBeVisible();
-  await page.keyboard.press("Control+c");
-  await expect.poll(async () => (await copied(page)) === "é".repeat(6000)).toBe(true);
-  await expect(page.getByRole("alert")).toHaveCount(0);
-  await page.keyboard.press("Shift+ArrowUp");
-  await page.keyboard.press("Control+c");
-  await expect(page.getByRole("alert")).toContainText("Long values were copied only in part");
 });
 
 test("a copy that waits for its rows ends with the result", async ({ workspace: page, context }) => {
@@ -474,7 +471,7 @@ test("rows are deleted and set to NULL together, new ones as well", async ({ wor
   await expect(grid(page)).toBeFocused();
   await cell(page, "NULL").first().click({ button: "right" });
   expect(await items(page)).toEqual(
-    ["Copy cells", "Copy rows", "Copy rows with headers", "View value", "Sort ascending", "Sort descending", "Edit value", "Set NULL", "Delete row"]);
+    ["Copy cells", "Copy rows", "Copy rows with headers", "Copy as CSV", "Copy as JSON", "Copy as INSERT", "View value", "Sort ascending", "Sort descending", "Edit value", "Set NULL", "Delete row"]);
   await menuItem(page, "Delete row").click();
   await expect(rowHeader(page, "deleted")).toHaveCount(4);
 });

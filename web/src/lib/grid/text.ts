@@ -12,7 +12,10 @@ export const cellText = (cell: Cell): string =>
 export function displayText(cell: Cell, typeName: string, how: Pick<Preferences, "nullText" | "booleans" | "groupDigits">): string {
   if (cell === null) return how.nullText;
   const text = cellText(cell);
-  if (how.booleans === "words" && typeName === "bool") return text === "t" ? "true" : "false";
+  if (how.booleans === "words" && typeName === "bool") {
+    // Postgres sends only these two. Anything else was typed, such as "yes" or "o", and may be wrong.
+    return text === "t" ? "true" : text === "f" ? "false" : text;
+  }
   if (how.groupDigits && typeName !== "oid" && isNumeric(typeName)) {
     // Only plain numbers. Exponents, NaN and money stay as they are.
     const [, whole, rest] = /^(-?\d+)(\.\d+)?$/.exec(text) ?? [];
@@ -25,21 +28,26 @@ export function displayText(cell: Cell, typeName: string, how: Pick<Preferences,
 export const mixedLineEndings = (value: string | null) =>
   !!value?.includes("\r") && /\r|\n/.test(value.replaceAll("\r\n", ""));
 
-/** Tab-separated text, as spreadsheets read it. */
-export function toTsv(rows: Cell[][]): string {
-  const quote = (text: string) => (/[\t\n\r"]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text);
-  return rows.map((row) => row.map((cell) => quote(cellText(cell))).join("\t")).join("\n");
+/**
+ * How much a cell adds to a copy, with what separates it from the next. `name` is that of its column when
+ * every row repeats it, or empty when only NULL is a word. Counting characters is enough to bound the memory.
+ */
+export function sizeInCopy(cell: Cell, name?: string): number {
+  const size = cell === null ? 0 : typeof cell === "string" ? cell.length : cell.bytes;
+  // The name has two quotes and a colon. In an `INSERT`, two quotes and a space take their place.
+  return size + 1 + (name === undefined ? 0 : name.length + 3 + (cell === null ? 4 : 0));
 }
 
-export async function copyText(text: string) {
-  // The clipboard interface exists only on localhost and over HTTPS.
-  if (navigator.clipboard) return navigator.clipboard.writeText(text);
-  const focused = document.activeElement as HTMLElement | null;
-  const area = document.createElement("textarea");
-  area.value = text;
-  document.body.append(area);
-  area.select();
-  document.execCommand("copy");
-  area.remove();
-  focused?.focus();
+/**
+ * Tab-separated text, as spreadsheets read it. NULL is an empty field, and an empty text is `""`, as
+ * in exported files.
+ */
+export function toTsv(rows: (string | null)[][]): string {
+  const field = (text: string | null) => {
+    if (text === null) return "";
+    return !text || /[\t\n\r"]/.test(text) ? `"${text.replaceAll('"', '""')}"` : text;
+  };
+  const text = rows.map((row) => row.map(field).join("\t")).join("\n");
+  // Who pastes this ignores one line break at the end, which must not be the one before an empty line.
+  return text.endsWith("\n") ? `${text}\n` : text;
 }

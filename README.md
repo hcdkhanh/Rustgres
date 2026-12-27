@@ -103,14 +103,15 @@ text alone if it cannot read it. **Explain** shows the plan. Before a `DROP`, a
 Click a heading to sort, or use **Filter**. Both run the query again in
 Postgres, so they cover all rows and not only the ones you see. They work for a
 single plain query, and Rustgres says why when it cannot do it. Copy cells or
-rows, and move by page or scroll.
+rows for a spreadsheet, as CSV or as JSON, always with their whole values. Those of
+a table can also be copied as `INSERT` statements. Move by page or scroll.
 
 **Export…** saves the whole result as CSV, TSV, JSON, JSONL, Markdown, or a script
 with `INSERT` or `COPY`, and says beforehand what the file will not have. In the
-palette, "Export CSV" and "Export JSON" do it at once. When Postgres has closed the result, it can read the
-rows again. A script is refused when another Postgres could misread its values,
-and the message says how to change the query. When a download breaks off,
-Rustgres says so, also if your browser kept a part of the file.
+palette, "Export CSV" and "Export JSON" do it at once. When Postgres has closed the
+result, it can read the rows again. A script is refused when another Postgres could
+misread its values, and the message says how to change the query. When a download
+breaks off, Rustgres says so, also if your browser kept a part of the file.
 
 ### Edit rows
 
@@ -136,6 +137,9 @@ update or keep those with the same key, or delete them all first. Choose **New
 table…** to create the table from the file, with names and types that you can
 change. Values that do not fit are marked before you import. You see the SQL
 first, and if anything fails, nothing changes.
+
+A `json` column keeps lists and objects as the file has them. A single text
+keeps its value, but not its escapes: `"\u00e9"` becomes `"é"`.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/import-dark.png">
@@ -298,7 +302,13 @@ other sites.
   committed at once, as in `psql`. Rustgres goes by the function's volatility.
   Postgres treats functions as `VOLATILE` unless they are declared otherwise, so
   declare read-only ones `STABLE` to see the first rows of a large result
-  sooner. Functions called only through operators or casts are not noticed.
+  sooner. Functions called only through operators or casts are not noticed here.
+- **Going back in a result works out its rows again**, and so does an export.
+  The rows are kept instead when the query calls a `VOLATILE` function, also
+  through an operator or a cast that you wrote. A function that is declared
+  `STABLE` or `IMMUTABLE` by mistake, although it calls `random()` for example,
+  shows other values then. So does a `VOLATILE` cast that Postgres adds by
+  itself in a few places, such as a `UNION`.
 - **Closing the browser ends its sessions** after 10 minutes, and rolls back
   open transactions. The text of your tabs is kept.
 - **Editing needs a primary key**, and is off while a tab has a transaction that
@@ -330,7 +340,7 @@ Docker Desktop. CI fails when a limit is exceeded.
 You need Docker and Node 26. Cargo runs in a container.
 
 ```sh
-docker compose -f compose.test.yaml up -d --wait pg15 pg19
+docker compose -f compose.test.yaml up -d --wait pg15 pg19 ssh pg15tls pg19tls
 
 cd web
 npm ci

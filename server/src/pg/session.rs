@@ -7,7 +7,7 @@ use super::{
     edit::ApplyFail,
     event::{
         Cell, ColumnInfo, Depends, End, Event, FailKind, Fill, LONG_VALUES, PgFail, Styles, Tx,
-        TypeParts, char_position, unexplained,
+        TypeParts, char_position, holds_dates, unexplained,
     },
     export::Encoder,
     exports::{BEGIN_WITHIN, Download, Exported, Exports, NotBegun, Order},
@@ -39,6 +39,9 @@ const PAGE_STEPS: [u64; 3] = [10, 90, 400];
 const EXPORT_BATCH: u64 = 2000;
 const EXPORT_PART: usize = 64 * 1024;
 const DIRECT_LIMIT: u64 = 10_000;
+/// The most values and bytes that are read in full at once. The browser holds both.
+const FULL_VALUES: usize = 500;
+const FULL_BYTES: usize = 10 * 1024 * 1024;
 /// How long a statement gets to stop before it is asked again.
 const CANCEL_AGAIN: Duration = Duration::from_secs(1);
 /// How long Postgres gets to act on a cancel after it was sent. It does not say when it has.
@@ -51,6 +54,20 @@ const REFINE: &str = "rustgres_r";
 /// Volatile functions that change nothing. Their rows can be worked out as they are needed.
 const HARMLESS: &str = "'{random,random_normal,gen_random_uuid,uuidv4,uuidv7,clock_timestamp,
     timeofday,pg_sleep,pg_sleep_for,pg_sleep_until}'";
+
+/// What a plan shows instead of the names of volatile functions: the user's operators, and the types
+/// that the user's casts lead to. Postgres has no such operators and casts of its own.
+///
+/// A plan does not show an implicit cast that is a whole output column, nor the operator that
+/// `NULLIF`, `IS DISTINCT FROM` and `CASE x WHEN` compare with.
+///
+/// This is asked for every query. Joins would take Postgres twice as long to plan.
+const UNNAMED: &str = "
+    SELECT oprname::text FROM pg_catalog.pg_operator WHERE oid >= 16384
+        AND (SELECT provolatile FROM pg_catalog.pg_proc f WHERE f.oid = oprcode) = 'v'
+    UNION ALL
+    SELECT pg_catalog.format_type(casttarget, NULL) FROM pg_catalog.pg_cast WHERE oid >= 16384
+        AND (SELECT provolatile FROM pg_catalog.pg_proc f WHERE f.oid = castfunc) = 'v'";
 
 /// All types that a type consists of. Before Postgres 14 there is no `rngmultitypid`, and a query
 /// that names it would fail the user's transaction.
@@ -103,6 +120,13 @@ impl Default for Options {
     fn default() -> Self {
         Options { row_limit: None, timeout_ms: None, autocommit: true, reconnect: true }
     }
+}
+
+/// Values of one row that are wanted in full. Rows and columns count from 0.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RowCells {
+    pub row: u64,
+    pub columns: Vec<usize>,
 }
 
 /// Why Rustgres told Postgres to stop a statement.
@@ -355,7 +379,8 @@ impl Session {
     async fn checked(&self, text: &str, how: &Refinement) -> Result<String, PgFail> {
         let (prepared, plan) = tokio::join!(self.client.prepare(text), self.plan(text, true));
         let prepared = prepared.map_err(|e| self.fail(e))?;
-        if self.side_effects(plan).await.map_err(|e| self.fail(e))? == Some(true) {
+        let plan = plan.map_err(|e| self.fail(e))?;
+        if self.side_effects(&plan).await.map_err(|e| self.fail(e))? == Some(true) {
             return Err(not_again("calls a function that may change data", how));
         }
         let names: Vec<&str> = prepared.columns().iter().map(|column| column.name()).collect();
@@ -568,10 +593,11 @@ impl Session {
         }
 
         // The requests are sent at once, so that they cost one round trip.
-        let (rounded, prepared, plan) = tokio::join!(
+        let (rounded, prepared, plan, unnamed) = tokio::join!(
             self.rounds_floats(),
             self.client.prepare(text),
-            self.plan(text, use_cursor)
+            self.plan(text, use_cursor),
+            self.unnamed(use_cursor)
         );
         let prepared = match prepared {
             Ok(prepared) => prepared,
@@ -598,8 +624,9 @@ impl Session {
             .iter()
             .map(|c| ColumnInfo::new(c.name(), c.type_(), parts))
             .collect();
-        for (column, fill) in columns.iter_mut().zip(&state.fills) {
+        for ((column, fill), of) in columns.iter_mut().zip(&state.fills).zip(prepared.columns()) {
             column.fill = *fill;
+            column.dates = holds_dates(of.type_(), parts);
         }
         let floats: Vec<bool> =
             prepared.columns().iter().map(|c| Depends::Floats.is_in(c.type_(), parts)).collect();
@@ -608,7 +635,7 @@ impl Session {
         let mut side_effects = false;
         let mut limit = state.options.row_limit;
         if use_cursor {
-            match self.declare(text, plan, owns_tx, limit).await {
+            match self.declare(text, plan, unnamed, owns_tx, limit).await {
                 Ok(found) => {
                     side_effects = found;
                     limit = limit.filter(|_| !found);
@@ -716,13 +743,18 @@ impl Session {
         self.client.query_typed(&format!("EXPLAIN (VERBOSE, COSTS OFF) {text}"), &[]).await
     }
 
-    /// Whether a planned query may change data. Absent when it calls no volatile function.
-    async fn side_effects(
-        &self,
-        plan: Result<Vec<Row>, tokio_postgres::Error>,
-    ) -> Result<Option<bool>, tokio_postgres::Error> {
+    /// See `UNNAMED`.
+    async fn unnamed(&self, wanted: bool) -> Result<Vec<Row>, tokio_postgres::Error> {
+        if !wanted {
+            return Ok(Vec::new());
+        }
+        self.client.query_typed(UNNAMED, &[]).await
+    }
+
+    /// Whether a planned query may change data. Absent when it calls no volatile function by name.
+    async fn side_effects(&self, plan: &[Row]) -> Result<Option<bool>, tokio_postgres::Error> {
         let mut names = Vec::new();
-        for line in plan? {
+        for line in plan {
             names.extend(sql::called_functions(line.try_get(0)?));
         }
         if names.is_empty() {
@@ -742,16 +774,23 @@ impl Session {
     /// Moving a cursor back makes Postgres work out the rows again. With volatile functions that
     /// would change values the user has seen, or repeat side effects, so those rows are kept.
     ///
+    /// For operators and casts, the rows are only kept. That does little harm when it was not needed.
+    ///
     /// Side effects must happen for every row and must last, as they do in `psql`. Such a query is
     /// declared to outlive its transaction, so that ending the transaction runs all of it.
     async fn declare(
         &self,
         text: &str,
         plan: Result<Vec<Row>, tokio_postgres::Error>,
+        unnamed: Result<Vec<Row>, tokio_postgres::Error>,
         owns_tx: bool,
         limit: Option<u64>,
     ) -> Result<bool, tokio_postgres::Error> {
-        let side_effects = self.side_effects(plan).await?;
+        let (plan, unnamed) = (plan?, unnamed?);
+        let side_effects = match self.side_effects(&plan).await? {
+            None if shows_any(&plan, &unnamed)? => Some(false),
+            found => found,
+        };
         let hold = if side_effects == Some(true) && owns_tx { "WITH HOLD " } else { "" };
         // Side effects must happen for every row, so a limit cannot apply to them.
         let limit = limit.filter(|_| side_effects != Some(true));
@@ -1128,9 +1167,9 @@ impl Session {
         Ok(true)
     }
 
-    /// Waits for an export to end.
-    pub async fn export_end(&self, key: &str) -> Result<Exported, NotBegun> {
-        self.exports.end(key).await
+    /// How an export ended, or nothing while it goes on.
+    pub fn export_end(&self, key: &str) -> Result<Option<Exported>, NotBegun> {
+        self.exports.end(key)
     }
 
     /// The full value of one cell. Rows and columns count from 0.
@@ -1152,8 +1191,69 @@ impl Session {
             SimpleQueryMessage::Row(row) if column < row.len() => Some(row.try_get(column)),
             _ => None,
         });
-        let value = found.ok_or_else(|| rejected("The result has no such cell."))??;
+        let value = found.ok_or_else(no_cell)??;
         Ok(value.map(str::to_owned))
+    }
+
+    /// The full values of several cells, in the order asked. Each row is read once.
+    pub async fn cells(
+        &self,
+        result_id: u64,
+        wanted: &[RowCells],
+    ) -> Result<Vec<Vec<Option<String>>>, PgFail> {
+        let count: usize = wanted.iter().map(|at| at.columns.len()).sum();
+        if count > FULL_VALUES || wanted.len() > FULL_VALUES {
+            let message = format!("At most {FULL_VALUES} long values can be read at a time.");
+            return Err(rejected(&message));
+        }
+        // Postgres takes no larger number here.
+        if wanted.iter().any(|at| at.row >= i32::MAX as u64) {
+            return Err(no_cell());
+        }
+        let state = &mut *self.start().await;
+        self.use_cursor(state, result_id)?;
+        let fetch = |at: &RowCells| format!("FETCH ABSOLUTE {} FROM {CURSOR}", at.row + 1);
+        let fetches: Vec<String> = wanted.iter().map(fetch).collect();
+        let (values, bytes) = match self.read_cells(&fetches.join("; "), wanted).await {
+            Ok(read) => read,
+            Err(e) => return Err(self.failed_page(state, self.fail(e)).await),
+        };
+        state.touch();
+        if bytes > FULL_BYTES {
+            let message = "These values have more than 10 MB together. Export the result instead.";
+            return Err(rejected(message));
+        }
+        if values.len() < wanted.len() {
+            return Err(no_cell());
+        }
+        Ok(values)
+    }
+
+    /// Reads a row with each `FETCH`, and returns the wanted values and how many bytes they have.
+    /// Leaves out a row that does not exist, or lacks a wanted column. Keeps no more than
+    /// [`FULL_BYTES`].
+    async fn read_cells(
+        &self,
+        fetches: &str,
+        wanted: &[RowCells],
+    ) -> Result<(Vec<Vec<Option<String>>>, usize), tokio_postgres::Error> {
+        let mut stream = pin!(self.client.simple_query_raw(fetches).await?);
+        let mut rows = Vec::with_capacity(wanted.len());
+        let mut bytes = 0;
+        // It is read to its end in any case, or the tab's next statement would have to wait for it.
+        while let Some(message) = stream.next().await {
+            let SimpleQueryMessage::Row(row) = message? else { continue };
+            let columns = &wanted[rows.len()].columns;
+            if columns.iter().any(|column| *column >= row.len()) {
+                continue;
+            }
+            let mut values = Vec::with_capacity(columns.len());
+            for column in columns {
+                values.push(keep(row.try_get(*column)?, &mut bytes));
+            }
+            rows.push(values);
+        }
+        Ok((rows, bytes))
     }
 
     /// Returns the plan of one statement. Analyzing runs it, and then undoes what it did.
@@ -1341,6 +1441,23 @@ fn tell_rounded(columns: &mut [ColumnInfo], floats: &[bool], rounded: bool) {
     }
 }
 
+/// Whether a plan shows one of these operators or casts. It also finds others of the same name,
+/// which cannot be told apart here.
+fn shows_any(plan: &[Row], unnamed: &[Row]) -> Result<bool, tokio_postgres::Error> {
+    for name in unnamed {
+        let name: &str = name.try_get(0)?;
+        let shown =
+            [format!(" {name} "), format!("({name} "), format!(".{name})"), format!("::{name}")];
+        for line in plan {
+            let line: &str = line.try_get(0)?;
+            if shown.iter().any(|text| line.contains(text)) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether a statement starts a transaction when auto-commit is off, as it does in `psql`.
 fn opens_transaction(statement: &Statement) -> bool {
     matches!(statement.kind, Kind::Cursor | Kind::Direct)
@@ -1360,6 +1477,16 @@ pub fn expired() -> PgFail {
 
 fn rejected(message: &str) -> PgFail {
     PgFail::new(FailKind::Rejected, message)
+}
+
+fn no_cell() -> PgFail {
+    rejected("The result has no such cell.")
+}
+
+/// Counts a value, and keeps it only while all together have no more than [`FULL_BYTES`].
+fn keep(value: Option<&str>, bytes: &mut usize) -> Option<String> {
+    *bytes += value.map_or(0, str::len);
+    value.filter(|_| *bytes <= FULL_BYTES).map(str::to_owned)
 }
 
 /// Why a query is not run once more, be it to refine its result or only to read the rows again.
@@ -1404,4 +1531,22 @@ async fn forward_notices(state: &mut State, out: &Out) -> Result<(), Stop> {
         send(out, notice).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_past_the_limit_are_counted_but_not_kept() {
+        let half = "x".repeat(FULL_BYTES / 2);
+        let mut bytes = 0;
+        for _ in 0..2 {
+            assert_eq!(keep(Some(&half), &mut bytes).as_ref(), Some(&half));
+        }
+        assert_eq!(keep(None, &mut bytes), None);
+        assert_eq!(keep(Some("y"), &mut bytes), None);
+        assert_eq!(keep(Some(&half), &mut bytes), None);
+        assert_eq!(bytes, FULL_BYTES / 2 * 3 + 1);
+    }
 }

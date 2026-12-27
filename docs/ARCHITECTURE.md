@@ -34,13 +34,24 @@ connection is running. Both give up after 10 seconds without an answer.
 - Each import has its own, an `Import` in `pg/import.rs`. `pg/imports.rs` finds it
   by its id, and undoes it when nothing has used it for 10 minutes, or when its
   saved connection is deleted. If the connection was changed, the next request
-  undoes it.
+  undoes it. When Postgres does not stop within 10 seconds, the import ends
+  without its answer.
+
+**SSH tunnels.** When `ConnConfig` has a `SharedTunnel`, `connect` opens a channel
+through that SSH server and gives it to the library as its connection. The
+sessions, imports and catalog of a saved connection share one SSH connection.
+`pg/tunnel.rs` checks the server's key before it sends anything about the user,
+and logs in. `pg/tunnel/shared.rs` gives everybody who waits the result of one
+login. The channels keep the SSH connection open, so it closes with the last one.
+No saved connection can have an SSH server yet.
 
 **Running a query.** `Session::run` splits the script and runs one statement at
 a time. A plain query becomes a scrollable server cursor inside a transaction,
-so only the rows on screen are worked out. Everything else runs directly. A
-query that may change data runs in full. Rows travel as NDJSON, defined in
-`pg/event.rs`, and long values are shortened until someone opens them.
+so only the rows on screen are worked out. Going back works them out again,
+unless the plan shows a volatile function, whose rows are kept. Everything else
+runs directly. A query that may change data runs in full. Rows travel as NDJSON,
+defined in `pg/event.rs`, and long values are shortened until someone opens or
+copies them.
 
 **Transactions.** `Session` tracks whether one is open, failed or absent. Work
 that starts a transaction of its own must always end it, also when the browser
@@ -57,8 +68,11 @@ is one transaction, and each statement must affect exactly one row.
 An export takes two requests. The first checks the choices and the result, and
 returns a key. The second is the download, which `pg/exports.rs` gives out once for
 each key and only for 30 seconds. The reply breaks off unless the export says that
-it ended well, so that the browser never takes a part of a file for the whole. Rows
-that only the browser holds are sent to the server and come back as a file.
+it ended well, so that the browser never takes a part of a file for the whole. A
+third request asks how the export ended. It is answered at once, also while the
+export goes on: a browser opens only six connections to a server that speaks
+HTTP/1.1, and each download has one already. Rows that only the browser holds are
+sent to the server and come back as a file.
 
 **Importing.** A file arrives in numbered parts. `import/` turns each into rows,
 which go through `COPY` into a temporary table as JSON objects of texts, a small
@@ -96,13 +110,18 @@ what Postgres said, as received.
   covers the workspace.
 - `lib/grid/` holds what the grid knows and does, without any markup.
   `Grid.svelte` draws only the visible cells.
-- `lib/focus.svelte.ts` gives the focus back to the grid when rows are read again.
+- `lib/focus.svelte.ts` keeps the keyboard where the user was: when rows are read
+  again, when a tab goes away, and when a button disables itself (`resting`).
 - `lib/export.ts` saves a result as a file. `prepare` has the server check an
   export and returns what starts the download, so that whoever stops or closes the
-  panel meanwhile gets no file. The page then always asks how the export ended,
-  because the browser cannot tell a part of a file from the whole.
-  `ExportPanel.svelte` is downloaded when it is opened. `lib/export-notes.ts` says
-  beforehand what the server would refuse, but only the server decides.
+  panel meanwhile gets no file. The page then asks again and again how the export
+  ended, because the browser cannot tell a part of a file from the whole.
+  `incomplete` says what a result lacks. A result has all of its rows only when that
+  is known; any other state is told to the user, also one that is new.
+- `openExportPanel` downloads `ExportPanel.svelte` and then opens it, unless the user
+  has pressed a key or clicked meanwhile. Nothing else may open it.
+  `lib/export-notes.ts` says beforehand what the server would refuse, but only the
+  server decides.
 
 **The grid.** `GridState` puts its parts together: `Cells` reads values, stored or
 staged, `Columns` knows where each column stands, `Viewport` what is in view,
@@ -113,6 +132,22 @@ it through `GridTools`, which the result holds while its grid is on screen.
 the workspace is open, or with the first result when that comes earlier. Until
 then, buttons that need the grid are disabled (`gridIsHere`). The file is fetched
 before it is imported, because some browsers do not try a failed import again.
+
+**Copying.** `grid/copy.ts` takes the selected cells as they are at that moment, has
+the server read long values in full (`Session::cells`), and writes tab-separated
+text itself. CSV, JSON and `INSERT` come from the code that writes files. For an
+`INSERT` the server gets the columns as they came with the rows, because they tell
+what another session could misread. It has not seen staged values, so
+`grid/dates.ts` checks the dates among them. A copy has everything or fails. So the
+server sends its text as JSON: behind some proxies, an answer that breaks off looks
+like a whole one, but a part of JSON is no JSON.
+`grid/clipboard.ts` asks for the clipboard at once, before the text is there,
+because browsers forget a key press after a few seconds. The newest copy wins,
+even when an older one ends later. A copy that waits is soon shown as loading. Stop
+ends it in the browser, so that the result stays open, and `Esc` does so even
+before it is shown. Rows on their way are different: stopping them closes their
+result, so nothing does that before the page shows that it loads.
+`app.remark` holds what is worth knowing about a copy that went well.
 
 **Importing a file.** `lib/import/` reads the file piece by piece, matches its
 columns with those of the table or drafts a new one, and sends the parts one after
@@ -150,7 +185,11 @@ downloaded only when it is opened.
   type around it. Never put what `expose` returns, or a part of an address that
   could not be read, into a message.
 - Stop a statement with the `Canceller`, never with the cancel token of the
-  library. That one can only connect directly, and an SSH tunnel will need more.
+  library. That one can only connect directly, and not through an SSH tunnel.
+- Never put what an SSH server says into a message: a banner, the title of a
+  question, or the reason why it closed a connection or refused a channel. And
+  do not give up a request for a channel without somebody who closes it when it
+  opens later, as `Tunnel::stream` does.
 - State that outlives a component must not be created in its scope, because every
   `$derived` in it stops with the component and keeps its last value. Give it a
   scope with `$effect.root`, as `ImportState.open` does.
@@ -171,7 +210,7 @@ downloaded only when it is opened.
 | Where | What | Needs |
 |---|---|---|
 | `server/src`, unit tests | SQL scanning, encoding | Nothing |
-| `server/tests` | The server against real databases, on Postgres 15 and 19 | `pg15`, `pg19`, and a built `web/dist` |
+| `server/tests` | The server against real databases, on Postgres 15 and 19 | `pg15`, `pg19`, and a built `web/dist`. The tests of TLS and SSH also need `ssh`, `pg15tls` and `pg19tls` |
 | `web/**/*.test.ts` | Arithmetic and parsing | Nothing |
 | `web/e2e` | The interface in Chromium, with accessibility checks | `pg19`, `app` |
 | `scripts/budgets.mjs` | Size, startup and memory of the image | Docker |

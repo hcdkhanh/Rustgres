@@ -12,14 +12,17 @@
 
 | Case | What happens |
 |---|---|
-| A failure after the browser saved a part | The page always asks for the end. The message names the file and the reason, and asks to delete the file. It does not replace a message about another file |
+| A failure after the browser saved a part | The page always asks for the end. The message names the file and the reason, and asks to delete the file. It names the file as the browser saved it, and stays until it is dismissed, whatever else goes wrong |
 | Nobody can say how it ended: Rustgres restarted, or a proxy gave up waiting | The page asks again. If no answer comes, it says that the file may be incomplete, and never stays silent |
+| A query that was stopped, or failed on the way | Its rows on the screen are only a part, and the panel and the commands say so with the reason. The same holds for every state that is not known to be complete |
 | An expired result | No download starts. The panel offers to read the rows again, and the loaded rows with their number. Without a first row it offers no loaded rows, where 0.2 saved a file without rows |
 | Stop, while the server checks or the browser waits | While it checks, the request is dropped and no download starts, even if the answer was on its way. Later the server ends it and says so |
-| Two exports at once | One for each tab. A tab cannot start a second one. Each message names its file |
+| Reading again brings something new to say, such as a lower row limit | The panel stays and shows it. The file is saved only when it is asked for once more |
+| Two exports at once | One for each tab. The page asks for the end at intervals, because a waiting request would take one more of the six connections of the browser, and Stop would have to wait | A tab cannot start a second one. Each message names its file |
 | A tab closed meanwhile | Closing asks first, because the file would be incomplete. So does the browser when the page is closed |
 | A refused script | The panel says why as soon as the format is chosen, with the way out. The server decides, and its answer takes the place of the note. The choices stay |
-| A late answer after the user went on | Who closed the panel gets no download. When a command finds the result expired, the panel opens only if no key was pressed and nothing was clicked since. Otherwise a message says it |
+| A late answer after the user went on | Who closed the panel gets no download. The panel opens, for a command as for the button, only if no key was pressed and nothing was clicked until its code was there. Otherwise a message says it |
+| The login ends | The panel closes, so that it does not lie over the login page |
 
 ## Decisions
 

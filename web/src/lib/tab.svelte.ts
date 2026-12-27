@@ -67,11 +67,15 @@ export class Tab {
   /** Whether the last run was stopped by the user. */
   cancelled = $state(false);
   exporting = $state(false);
+  /** Whether the user has closed it. */
+  closed = false;
   /** Set while the server checks an export whose download would follow. */
   stopExport?: () => void;
   /** Whether more of a result is taking a while to load. */
   loading = $state(false);
   private waiting = 0;
+  /** Each ends something that waits only in the browser. */
+  private readonly stops = new Set<(why: string) => void>();
   results = $state<Result[]>([]);
   shown = $state<Result>();
   pane = $state<Pane>("result");
@@ -153,7 +157,8 @@ export class Tab {
 
   /** Whether something goes on here that the user can stop. */
   get canStop() {
-    return this.running || this.exporting || this.loading || !!this.importing?.busy;
+    // What ends in the browser harms nothing, so it can be stopped before it is shown.
+    return this.running || this.exporting || this.loading || this.stops.size > 0 || !!this.importing?.busy;
   }
 
   /** Whether the server does not have the tab as it is here. */
@@ -244,6 +249,14 @@ export class Tab {
     let result: Result | undefined;
     let rows: Cell[][] = [];
     let drawn = 0;
+    /** Set while rows wait to be drawn. The next row can take long, so it is not waited for. */
+    let late: ReturnType<typeof setTimeout> | undefined;
+    const draw = () => {
+      clearTimeout(late);
+      late = undefined;
+      result?.draw(rows.slice());
+      drawn = performance.now();
+    };
     let elapsed = 0;
     const fail = (error: PgFail) => {
       const text = this.explained(error);
@@ -257,10 +270,8 @@ export class Tab {
       for await (const event of readEvents(reply)) {
         if (Array.isArray(event)) {
           rows.push(event);
-          if (result && performance.now() - drawn > DRAW_INTERVAL) {
-            result.draw(rows.slice());
-            drawn = performance.now();
-          }
+          if (performance.now() - drawn > DRAW_INTERVAL) draw();
+          else late ??= setTimeout(draw, DRAW_INTERVAL);
           continue;
         }
         switch (event.type) {
@@ -289,6 +300,8 @@ export class Tab {
             drawn = 0;
             break;
           case "done": {
+            clearTimeout(late);
+            late = undefined;
             elapsed += event.ms;
             result?.finish(rows, event.end, event.rows, event.ms, event.open);
             this.messages.push({ kind: "info", text: summary(sql, event.rows, event.ms, event.end, !!result) });
@@ -298,7 +311,6 @@ export class Tab {
             this.messages.push({ kind: "notice", text: `${event.severity}: ${event.message}` });
             break;
           case "failed":
-            result?.draw(rows);
             fail(event.error);
             this.cancelled = event.error.kind === "cancelled";
             this.ms = elapsed + event.ms;
@@ -315,14 +327,25 @@ export class Tab {
       };
       fail((e instanceof ApiFail && e.pg) || unknown);
     } finally {
+      if (late) draw();
       this.running = false;
-      for (const result of this.results) result.settle();
+      for (const result of this.results) {
+        if (!result.end) result.broken = this.endedEarly();
+        result.settle();
+      }
       if (this.schemaChanged && this.tx === "auto") {
         this.schemaChanged = false;
         if (this.connectionId === app.connectionId) void catalog.refresh();
       }
       if (action === "run") history.changed();
     }
+  }
+
+  /** Why a result of the last run has only some of its rows. */
+  private endedEarly(): string {
+    const text = this.cancelled ? undefined : this.failure?.text;
+    const ended = this.cancelled ? "was stopped" : text ? "failed" : "ended";
+    return `The query ${ended} before all of its rows were here${text ? `: ${text}` : ""}`.replace(/[^.!?]$/, "$&.");
   }
 
   /** An error's text. A lost connection takes an open transaction with it. */
@@ -351,13 +374,15 @@ export class Tab {
           Object.assign(fresh, { columns: event.columns, styles: event.styles, resultId: event.resultId, limit: event.limit });
         } else if (event.type === "done") {
           fresh.finish(rows, event.end, event.rows, event.ms, event.open);
-          this.results[this.results.indexOf(old)] = fresh;
-          this.shown = fresh;
-          this.ms = event.ms;
         } else if (event.type === "failed") {
           this.cancelled = event.error.kind === "cancelled";
           old.problem = this.explained(event.error);
         } else if (event.type === "tx") this.tx = event.state;
+      }
+      if (fresh.end) {
+        this.results[this.results.indexOf(old)] = fresh;
+        this.shown = fresh;
+        this.ms = fresh.ms;
       }
     } catch (e) {
       old.problem = e instanceof ApiFail && e.pg ? this.explained(e.pg) : errorText(e);
@@ -393,26 +418,45 @@ export class Tab {
 
   async cancel() {
     if (this.importing?.busy) return this.importing.cancel();
+    // Stopping rows on their way closes their result, so that is only for what the user can see.
+    const onServer = this.running || this.loading;
+    this.stopWaiting("it was stopped");
     if (this.exporting) {
       this.stopExport?.();
       await api("POST", `/tabs/${this.id}/cancel`);
     }
     // A request that arrives before the statement starts has no effect, so repeat it.
-    while (this.running || this.waiting) {
+    while (onServer && (this.running || this.waiting)) {
       await api("POST", `/tabs/${this.id}/cancel`);
       for (let i = 0; i < 20 && (this.running || this.waiting); i++) await new Promise((resolve) => setTimeout(resolve, 10));
     }
   }
 
-  /** Counts `work` as loading, which can be cancelled. */
-  async waitFor<T>(work: Promise<T>): Promise<T> {
-    this.waiting++;
+  /** Ends the work that can be stopped in the browser, and tells it why. */
+  private stopWaiting(why: string) {
+    for (const stop of this.stops) stop(why);
+  }
+
+  /** Ends what waits for this tab, which is closed. What still arrives for its results does not matter. */
+  leave() {
+    this.closed = true;
+    this.stopExport?.();
+    this.stopWaiting("the tab was closed");
+    for (const result of this.results) result.pages.clear();
+  }
+
+  /** Counts `work` as loading, which can be cancelled: by `stop`, or else by stopping the server. */
+  async waitFor<T>(work: Promise<T>, stop?: (why: string) => void): Promise<T> {
+    if (stop) this.stops.add(stop);
+    else this.waiting++;
     const timer = setTimeout(() => (this.loading = true), SHOW_LOADING);
     try {
       return await work;
     } finally {
       clearTimeout(timer);
-      if (!--this.waiting) this.loading = false;
+      if (stop) this.stops.delete(stop);
+      else this.waiting--;
+      if (!this.waiting && !this.stops.size) this.loading = false;
     }
   }
 

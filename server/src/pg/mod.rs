@@ -12,3 +12,4 @@ pub mod refine;
 pub mod registry;
 pub mod session;
 pub mod template;
+pub mod tunnel;

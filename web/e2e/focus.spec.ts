@@ -337,12 +337,12 @@ test("the grid of a query takes the focus only from what is beside it", async ({
   again.release();
   await expect(grid(page)).toBeFocused();
 
-  // "Run all" is not beside it, and cannot be used while the query runs.
+  // "Run all" is not beside it, and a click on it leaves the focus in the text.
   await editor(page).fill("select pg_sleep(0.3), 3 as a");
   await button(page, "Run all").click();
   await expect(cell(page, "3")).toBeVisible();
   await expect(button(page, "Run all")).toBeEnabled();
-  await expect(page.locator("body")).toBeFocused();
+  await expect(editor(page)).toBeFocused();
 });
 
 test("dismissing a message gives the focus back", async ({ workspace: page, backend }) => {
@@ -374,4 +374,21 @@ test("a menu that closes by itself gives the focus back", async ({ workspace: pa
     await expect(page.getByRole("menu")).toHaveCount(0);
     await expect(grid(page)).toBeFocused();
   }
+});
+
+test("the focus is not lost when nothing had it before a message was dismissed", async ({ workspace: page }) => {
+  const dismissed = async () => {
+    await page.route("**/api/settings/theme", (route) => route.abort());
+    await command(page, "Change theme");
+    await expect(alert(page)).toBeVisible();
+    await page.evaluate(() => (document.activeElement as HTMLElement).blur());
+    await button(page, "Dismiss").click();
+    await expect(alert(page)).toHaveCount(0);
+  };
+  await dismissed();
+  await expect(editor(page)).toBeFocused();
+  await run(page, MANY);
+  await expect(grid(page)).toBeVisible();
+  await dismissed();
+  await expect(grid(page)).toBeFocused();
 });
