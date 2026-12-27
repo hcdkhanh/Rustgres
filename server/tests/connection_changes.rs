@@ -31,6 +31,15 @@ async fn open(app: &App, id: &str, tab: &str) -> String {
     format!("/api/tabs/{tab}/results/{}", out.one("columns")["resultId"])
 }
 
+/// The path of an import into the column `a` of the table `t`.
+async fn begin_import(app: &App, id: &str) -> String {
+    let columns = json!([{ "from": "a", "to": "a" }]);
+    let request = json!({ "schema": "public", "table": "t", "format": { "type": "csv" },
+        "columns": columns, "seen": ["a"] });
+    let begun = app.post(&format!("/api/connections/{id}/imports"), request).await.ok().json();
+    format!("/api/imports/{}", begun["id"].as_str().unwrap())
+}
+
 async fn put(app: &App, id: &str, form: &Value) {
     app.put(&format!("/api/connections/{id}"), form.clone()).await.ok();
 }
@@ -52,10 +61,7 @@ async fn a_change_closes_what_nothing_uses() {
         let result = open(&app, &id, "idle").await;
         run(&app, &id, "open", "begin; insert into t values (1)").await.ok();
         app.get(&format!("/api/connections/{id}/catalog/schemas")).await.ok();
-        let columns = json!([{ "from": "a", "to": "a" }]);
-        let import = json!({ "schema": "public", "table": "t", "format": { "type": "csv" },
-            "columns": columns, "seen": ["a"] });
-        let import = app.post(&format!("/api/connections/{id}/imports"), import).await.ok().json();
+        let import = begin_import(&app, &id).await;
         until(&client, &connections(4)).await;
 
         // A new name or colour closes nothing.
@@ -89,8 +95,7 @@ async fn a_change_closes_what_nothing_uses() {
             (422, &json!(CHANGED))
         );
         assert!(run(&app, &id, "open", "select * from t").await.ok().rows().is_empty());
-        let part = format!("/api/imports/{}/chunks/0", import["id"].as_str().unwrap());
-        let part = app.put_bytes(&part, "a\n1\n").await;
+        let part = app.put_bytes(&format!("{import}/chunks/0"), "a\n1\n").await;
         let message = "The connection's settings were changed, so the import was undone.";
         assert_eq!(
             (part.status.as_u16(), &part.json()["error"]["message"]),
@@ -134,6 +139,34 @@ async fn an_export_that_was_ordered_or_runs_is_finished() {
         let (file, ()) = tokio::join!(app.get(&path), change);
         assert_eq!(file.ok().body.iter().filter(|byte| **byte == b'\n').count(), 2001);
         until(&client, NO_CONNECTION).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_import_that_is_being_saved_is_finished() {
+    both(|db| async move {
+        let client = db.client().await;
+        let slow = "create table t(a int);
+            create function slow() returns trigger language plpgsql
+                as $$ begin perform pg_sleep(1); return new; end $$;
+            create trigger slow before insert on t for each row execute function slow()";
+        client.batch_execute(slow).await.unwrap();
+        let (app, id) = connected(&db).await;
+        let import = begin_import(&app, &id).await;
+        app.put_bytes(&format!("{import}/chunks/0"), "a\n1\n").await.ok();
+        let mut settings = form(&db);
+        settings["readOnly"] = json!(true);
+        let change = async {
+            until(&client, &running("INSERT INTO")).await;
+            put(&app, &id, &settings).await;
+        };
+        let finish = format!("{import}/finish");
+        let (saved, ()) = tokio::join!(app.post(&finish, json!({ "parts": 1 })), change);
+        assert_eq!(saved.ok().json()["inserted"], 1);
+        until(&client, NO_CONNECTION).await;
+        // Asking again gives the same answer.
+        assert_eq!(app.post(&finish, json!({ "parts": 1 })).await.ok().json()["inserted"], 1);
     })
     .await;
 }

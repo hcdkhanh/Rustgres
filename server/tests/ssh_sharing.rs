@@ -113,7 +113,7 @@ async fn after_a_change_everybody_moves_to_the_new_tunnel() {
         // What runs goes on to its end.
         let slow = run(&app, &id, "busy", "select 'done', pg_sleep(2)");
         let change = async {
-            until(&client, &running("pg_sleep(2)")).await;
+            until(&client, &running("FETCH")).await;
             app.put(&format!("/api/connections/{id}"), behind(&db, &new)).await.ok();
         };
         let (slow, ()) = tokio::join!(slow, change);
@@ -157,7 +157,7 @@ async fn deleting_a_connection_closes_all_its_tunnels() {
         app.put("/api/tabs/before", tab.clone()).await.ok();
         app.put("/api/tabs/busy", tab).await.ok();
         // This one still uses the tunnel from before the change.
-        let mut before = pin!(run(&app, &id, "before", "select pg_sleep(61)"));
+        let mut before = pin!(run(&app, &id, "before", "do $$ begin perform pg_sleep(61); end $$"));
         let started = running("pg_sleep(61)");
         tokio::select! {
             _ = &mut before => panic!("it ended too soon"),
@@ -170,7 +170,7 @@ async fn deleting_a_connection_closes_all_its_tunnels() {
         let part = begin_import(&app, &id).await;
         assert_eq!((old.open(), new.open()), (1, 1));
 
-        let busy = run(&app, &id, "busy", "select pg_sleep(60)");
+        let busy = run(&app, &id, "busy", "do $$ begin perform pg_sleep(60); end $$");
         let delete = async {
             until(&client, &running("pg_sleep(60)")).await;
             app.delete(&path).await.ok();
