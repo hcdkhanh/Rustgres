@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
-import { expect, test as base, type Backend } from "./fixtures";
+import { expect, login, test as base, type Backend } from "./fixtures";
 import { button, cell, cells, editor, menuItem, run, status, treeItem } from "./helpers";
 
 // What is copied is complete, or nothing is.
@@ -234,6 +234,22 @@ test("Escape in the grid still does nothing when no copy waits", async ({ worksp
   expect(cancelled).toBe(0);
 });
 
+test("deleting the connection ends a copy that waits, and says so", async ({ workspace: page, backend }) => {
+  await openNotes(page, backend);
+  await selectAll(page, 5);
+  const { asked, go } = await holdValues(page);
+  await page.keyboard.press("Control+c");
+  await asked;
+  await command(page, "delete connection");
+  await page.getByRole("dialog").getByRole("button", { name: /^Delete/ }).click();
+  await expect(alert(page)).toHaveText("Nothing was copied, because the tab was closed.");
+  go();
+  await page.unrouteAll({ behavior: "wait" });
+  await page.waitForTimeout(300);
+  await expect(alert(page)).toHaveText("Nothing was copied, because the tab was closed.");
+  expect(await copied(page)).toBe("before");
+});
+
 test("rows that arrive for a closed tab say nothing", async ({ workspace: page, backend }) => {
   await selectMany(page, backend);
   await goToEnd(page, 2000);
@@ -286,6 +302,60 @@ test("INSERT says which column it leaves out, when the rows get other values the
   await command(page, "copy as insert");
   await expect.poll(() => copied(page)).toBe('INSERT INTO "public"."given" ("id", "a") VALUES\n(1, 7);\n');
   await expect(page.getByText("Copied without")).toHaveCount(0);
+});
+
+test("the remark about a copy is dismissed alone, and is gone after the next login", async ({ workspace: page, backend }) => {
+  await backend.sql("create table always(id int primary key generated always as identity, a int); insert into always(a) values (5)");
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "always").click();
+  await cell(page, "5").click();
+  await page.keyboard.press("Shift+Home");
+  await command(page, "copy as insert");
+  const remark = page.getByRole("status", { name: "Remark" });
+  await expect(remark).toContainText('Copied without "id".');
+  // A copy that fails leaves the clipboard as it was, so the remark is still true.
+  await page.route("**/api/export", (route) => route.abort());
+  await command(page, "copy as csv");
+  await expect(alert(page)).toContainText("Rustgres is not answering.");
+  await expect(remark).toContainText('Copied without "id".');
+  await remark.getByRole("button", { name: "Dismiss" }).click();
+  await expect(remark).toHaveText("");
+  await expect(alert(page)).toContainText("Rustgres is not answering.");
+  await alert(page).getByRole("button", { name: "Dismiss" }).click();
+  await expect(alert(page)).toHaveCount(0);
+  await expect(grid(page)).toBeFocused();
+
+  await page.unroute("**/api/export");
+  await command(page, "copy as insert");
+  await expect(remark).toContainText('Copied without "id".');
+  await command(page, "log out");
+  await expect(page.getByLabel("Password")).toBeVisible();
+  await expect(page.getByText("Copied without")).toHaveCount(0);
+  await login(page);
+  await expect(button(page, "Refresh all schemas")).toBeVisible();
+  await expect(remark).toHaveCount(1);
+  await expect(remark).toHaveText("");
+});
+
+test("files and copies are offered side by side, with the same names for their formats", async ({ workspace: page, backend }) => {
+  await openNotes(page, backend);
+  await cells(page).first().click();
+  const offered = async (what: string) => {
+    await page.keyboard.press("Control+k");
+    await page.keyboard.type(what);
+    const options = page.getByRole("listbox").getByRole("option");
+    await expect(options.first()).toBeVisible();
+    const names = await options.allInnerTexts();
+    await page.keyboard.press("Escape");
+    return names.map((name) => name.trim());
+  };
+  expect(await offered("csv")).toEqual(expect.arrayContaining(["Export CSV", "Copy as CSV"]));
+  expect(await offered("json")).toEqual(expect.arrayContaining(["Export JSON", "Copy as JSON"]));
+  await button(page, "Export…").click();
+  for (const name of ["CSV", "JSON", "INSERT"]) await expect(page.getByRole("radio", { name, exact: true })).toBeVisible();
+  await page.keyboard.press("Escape");
+  await cells(page).first().click({ button: "right" });
+  for (const name of ["CSV", "JSON", "INSERT"]) await expect(menuItem(page, `Copy as ${name}`)).toBeVisible();
 });
 
 test("a copy that a newer one replaced says nothing about its columns", async ({ workspace: page, backend }) => {
@@ -366,6 +436,50 @@ test("rows that do not arrive are not copied as empty ones", async ({ workspace:
   await selectAll(page, 2000);
   await page.keyboard.press("Control+c");
   await expect(alert(page)).toContainText("Nothing was copied, because some of the selected rows could not be loaded.");
+  expect(await copied(page)).toBe("before");
+});
+
+/** What a proxy with HTTP/1.0 makes of an answer that breaks off: it ends as if that were all. */
+const CUT: Record<string, (whole: string) => string> = {
+  half: (whole) => whole.slice(0, whole.length / 2),
+  "nothing at all": () => "",
+};
+
+for (const [what, address, format] of [
+  ["a CSV text", "**/api/export", "copy as csv"],
+  ["the long values", "**/cells", "copy selected cells"],
+  ["a page of rows", /\/rows\?offset=500$/, "copy selected cells"],
+] as const) {
+  test(`nothing is copied when ${what} comes without its end`, async ({ workspace: page }) => {
+    await run(page, `select g as n, repeat('x', case when g = 1 then ${LONG} else 1 end) as body from generate_series(1, 1200) g`);
+    await selectAll(page, 1200);
+    for (const cut of Object.values(CUT)) {
+      await page.route(address, async (route) => {
+        const response = await route.fetch();
+        const { "content-length": _, "content-encoding": __, ...headers } = response.headers();
+        await route.fulfill({ status: 200, headers, body: cut(await response.text()) });
+      });
+      await command(page, format);
+      await expect(alert(page)).toHaveText("The answer of Rustgres broke off, or something else answered in its place.");
+      expect((await copied(page)).slice(0, 100)).toBe("before");
+      await page.unroute(address);
+      await button(page, "Dismiss").click();
+    }
+    await command(page, format);
+    await expect.poll(async () => (await copied(page)).trim().split("\n").length).toBe(format === "copy as csv" ? 1201 : 1200);
+    await expect(alert(page)).toHaveCount(0);
+  });
+}
+
+test("a query that was stopped before its first row does not count as one without rows", async ({ workspace: page }) => {
+  await editor(page).fill("select g as late, pg_sleep(5) from generate_series(1, 3) g");
+  await page.keyboard.press("Control+Enter");
+  await expect(page.getByRole("columnheader", { name: /^late/ })).toBeVisible();
+  await button(page, "Stop").click();
+  await expect(alert(page).or(page.getByText("The statement was cancelled.")).first()).toBeVisible();
+  await page.getByRole("tab", { name: /^Result/ }).click();
+  await command(page, "copy as csv");
+  await expect(alert(page)).toHaveText("Nothing was copied. The query was stopped before all of its rows were here.");
   expect(await copied(page)).toBe("before");
 });
 

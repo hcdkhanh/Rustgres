@@ -70,7 +70,7 @@ pub struct RowCells { pub row: u64, pub columns: Vec<usize> }
 pub async fn cells(&self, result_id: u64, wanted: &[RowCells]) -> Result<Vec<Vec<Option<String>>>, PgFail>;
 ```
 
-CSV and JSON use `POST /api/export` as it is. For `INSERT`, its body has `table`, and says that only the statements are wanted, in the way that the export branch offers. A cell `{ "default": true }` becomes `DEFAULT`. `Encoder::row` keeps its signature for the rows of a cursor, which have no such cells.
+CSV, JSON and `INSERT` use `POST /api/export` with `clipboard`. The text then comes inside of JSON, so that the browser notices when it breaks off, and an `INSERT` has no transaction around it. For `INSERT`, the body also has `table`. A cell `{ "default": true }` becomes `DEFAULT`. `Encoder::row` keeps its signature for the rows of a cursor, which have no such cells.
 
 ```ts
 // lib/clipboard.ts, in the first page load

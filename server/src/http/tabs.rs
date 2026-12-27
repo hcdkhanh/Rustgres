@@ -496,9 +496,10 @@ pub struct ExportRows {
     table: Option<Target>,
     #[serde(default)]
     harmless_formulas: bool,
-    /// Whether an `INSERT` is wanted without a transaction around it.
+    /// Whether it is for the clipboard: an `INSERT` has no transaction around it, and the text
+    /// comes as JSON. When that breaks off, the browser notices, whatever is in between.
     #[serde(default)]
-    bare: bool,
+    clipboard: bool,
     /// These two are as they came with the result.
     columns: Vec<ColumnInfo>,
     #[serde(default)]
@@ -518,11 +519,11 @@ enum Given {
 }
 
 pub async fn export_rows(Json(body): Json<ExportRows>) -> Result<Response> {
-    let ExportRows { format, name, table, harmless_formulas, bare, columns, styles, rows } = body;
+    let ExportRows { format, name, table, harmless_formulas, clipboard, columns, styles, rows } = body;
     let choices = Choices { format, table, harmless_formulas };
     let mut encoder = Encoder::new(&choices, &columns, &styles)
         .map_err(|message| PgFail::new(FailKind::Rejected, message))?;
-    if bare {
+    if clipboard {
         encoder = encoder.bare();
     }
     let mut file = encoder.head();
@@ -546,6 +547,10 @@ pub async fn export_rows(Json(body): Json<ExportRows>) -> Result<Response> {
         file.extend(encoder.row_with(&values, lacks));
     }
     file.extend(encoder.tail());
+    if clipboard {
+        let text = String::from_utf8(file).map_err(|e| ApiError::internal(e.to_string()))?;
+        return Ok(Json(json!({ "text": text })).into_response());
+    }
     Ok((attachment(format, &name), file).into_response())
 }
 

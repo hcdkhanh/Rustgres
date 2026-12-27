@@ -1,5 +1,5 @@
 import { app } from "../app.svelte";
-import { api, request, type Cell, type Column } from "../api";
+import { api, wordless, type Cell, type Column } from "../api";
 import type { Shown } from "./cells.svelte";
 import { copyLater } from "./clipboard";
 import { isPlainDate } from "./dates";
@@ -47,6 +47,7 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
   const { as, headers } = how;
   const { result, table } = of;
   if (!cells.total) {
+    if (result.broken) throw new Error(`Nothing was copied. ${result.broken}`);
     if (result.end === undefined) throw new Error("Nothing was copied, because no rows are here yet.");
     if (!as || as === "insert") throw new Error("There are no rows to copy.");
     return encode(as, result.columns, [], signal);
@@ -80,7 +81,7 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
     const open = (row: number, column: number) => top + row < lead && staged(row, column) === undefined;
     const given = rows.map((row, i) => row.map((value, j) => (open(i, j) ? { default: true } : value)));
     const { schema, name } = table!.object;
-    return encode(as, columns, given, signal, { table: { schema, name }, styles: result.styles, bare: true });
+    return encode(as, columns, given, signal, { table: { schema, name }, styles: result.styles });
   }
   if (as) return encode(as, columns, rows, signal);
   // A single value mostly goes to other programs, which want it without quotes.
@@ -88,10 +89,17 @@ async function collect(grid: GridState, how: How, signal: AbortSignal): Promise<
   return toTsv(headers ? [columns.map(({ name }) => name), ...rows] : rows);
 }
 
+/** Asks for something that is all here or nothing. Behind some proxies, an answer can end early without an error. */
+async function whole<T extends object>(path: string, body: unknown, signal: AbortSignal): Promise<T> {
+  const answer = await api<T | undefined>("POST", path, body, { signal });
+  if (!answer) throw wordless(200);
+  return answer;
+}
+
 /** The text of a file with these rows. */
 async function encode(format: CopyFormat, columns: Column[], rows: unknown[][], signal: AbortSignal, more = {}) {
-  const reply = await request("POST", "/export", { format, name: "copy", columns, rows, ...more }, { signal });
-  return reply.text();
+  const body = { format, name: "copy", clipboard: true, columns, rows, ...more };
+  return (await whole<{ text: string }>("/export", body, signal)).text;
 }
 
 /** Refuses dates that a user has typed in a way that could mean another day where they are pasted. */
@@ -120,7 +128,7 @@ async function inFull({ tab, result }: Shown, rows: Cell[][], top: number, place
       throw new Error("Nothing was copied, because the result is closed and only the start of its long values is here.");
     }
     const path = `/tabs/${tab.id}/results/${result.resultId}/cells`;
-    const { values } = await api<{ values: (string | null)[][] }>("POST", path, { cells: wanted }, { signal });
+    const { values } = await whole<{ values: (string | null)[][] }>(path, { cells: wanted }, signal);
     wanted.forEach(({ row, columns }, i) => columns.forEach((column, j) => (rows[row - top]![places.indexOf(column)] = values[i]![j]!)));
   }
   return rows as (string | null)[][];

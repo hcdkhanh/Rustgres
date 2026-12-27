@@ -1671,13 +1671,13 @@ async fn rows_held_by_the_browser_can_have_any_format() {
     assert_eq!(String::from_utf8(file.body).unwrap(), expected.join("\n"));
     // A copy has only the statements, and a new row may lack values.
     let copy = json!({
-        "format": "insert", "table": { "schema": "public", "name": "t" }, "bare": true,
+        "format": "insert", "table": { "schema": "public", "name": "t" }, "clipboard": true,
         "columns": [{ "name": "d", "typeName": "date", "dates": true }],
         "rows": [[{ "default": true }], [null], ["2024-12-31"]],
     });
-    let text = String::from_utf8(export(copy).await.ok().body).unwrap();
     let start = "INSERT INTO \"public\".\"t\" (\"d\") VALUES";
-    assert_eq!(text, format!("{start}\n(DEFAULT),\n(NULL),\n('2024-12-31');\n"));
+    let text = format!("{start}\n(DEFAULT),\n(NULL),\n('2024-12-31');\n");
+    assert_eq!(export(copy).await.ok().json(), json!({ "text": text }));
     let file = export(json!({ "format": "csv", "harmlessFormulas": true })).await.ok();
     let text = String::from_utf8(file.body).unwrap();
     assert_eq!(text, "\"id\",\"g\",\"d\"\r\n1,2,\"2024-12-31\"\r\n2,,\r\n");

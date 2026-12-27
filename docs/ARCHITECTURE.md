@@ -135,7 +135,9 @@ the server read long values in full (`Session::cells`), and writes tab-separated
 text itself. CSV, JSON and `INSERT` come from the code that writes files. For an
 `INSERT` the server gets the columns as they came with the rows, because they tell
 what another session could misread. It has not seen staged values, so
-`grid/dates.ts` checks the dates among them. A copy has everything or fails.
+`grid/dates.ts` checks the dates among them. A copy has everything or fails. So the
+server sends its text as JSON: behind some proxies, an answer that breaks off looks
+like a whole one, but a part of JSON is no JSON.
 `grid/clipboard.ts` asks for the clipboard at once, before the text is there,
 because browsers forget a key press after a few seconds. The newest copy wins,
 even when an older one ends later. A copy that waits is soon shown as loading. Stop
