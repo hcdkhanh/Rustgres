@@ -430,6 +430,20 @@ test("only long values that are selected count as cut off", () => {
   expect(lacks(0, 2, 0, 1, 2)).toBeNull();
 });
 
+test("the panel does not open for a selection that is gone, and says so", async () => {
+  const { tab, result } = open();
+  const gone = "Nothing was exported, because nothing is selected any more. Select the rows again.";
+  // The grid goes with the rows that it showed, while the menu of a cell can still be open.
+  await expect(openExportPanel({ tab, result, selection: true })).rejects.toThrow(gone);
+  result.grid = { selected: () => undefined } as unknown as GridTools;
+  await expect(openExportPanel({ tab, result, selection: true })).rejects.toThrow(gone);
+  expect(app.exportPanel).toBeNull();
+  expect(app.fileNotice).toBeNull();
+  // All rows need no selection.
+  await openExportPanel({ tab, result });
+  expect(app.exportPanel).toEqual({ tab, result });
+});
+
 test("the panel gets the selection as it is at the press", async () => {
   const { tab, result } = open();
   let selected = { first: 0, rows: 1, added: 0, columns: [0] };

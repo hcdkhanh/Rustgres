@@ -60,8 +60,10 @@ export async function openExportPanel(
   wentOn = nextAct(),
   otherwise = "The panel for the export was not opened, because you went on with something else while it was loading.",
 ) {
-  const mine = ++openings;
   const part = of.result.grid?.selected();
+  // The menu of a cell can outlive the rows that it was opened for. All rows are not what was asked for.
+  if (of.selection && !part) throw new Error("Nothing was exported, because nothing is selected any more. Select the rows again.");
+  const mine = ++openings;
   await load(() => import("../components/ExportPanel.svelte"));
   if (!wentOn.aborted) app.exportPanel = { ...of, part };
   // Or the user has just asked for it once more.

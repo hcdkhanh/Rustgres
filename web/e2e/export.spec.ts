@@ -885,6 +885,20 @@ test("what the file will lack belongs to what a screen reader says when the pane
   await expect(panel).toHaveAccessibleDescription("5 rows 1 change that you have not applied is not in the file.");
 });
 
+test("a selection that is gone when its menu is used is not taken for all rows", async ({ workspace: page }) => {
+  await run(page, THREE);
+  await cell(page, "row 2").click();
+  await page.mouse.move(0, 0);
+  await page.keyboard.press("Shift+F10");
+  await expect(menuItem(page, "Export selection…")).toBeVisible();
+  // The plan takes the place of the rows.
+  await page.keyboard.press("Alt+e");
+  await expect(page.getByRole("tab", { name: "Plan" })).toHaveAttribute("aria-selected", "true");
+  await menuItem(page, "Export selection…").click();
+  await expect(page.getByRole("alert")).toHaveText("Nothing was exported, because nothing is selected any more. Select the rows again.");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+});
+
 test("there is no choice where nothing is selected", async ({ workspace: page }) => {
   await run(page, "select 1 as a where false");
   const panel = await exportPanel(page);
