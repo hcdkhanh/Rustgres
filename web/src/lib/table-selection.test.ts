@@ -8,10 +8,13 @@ import { Table } from "./table.svelte";
 
 vi.mock("./app.svelte", () => ({ app: { notice: null }, ask: vi.fn(), report: vi.fn() }));
 
-const page = (number: number) => Array.from({ length: PAGE }, (_, i) => [String(number * PAGE + i), "a", "b", "1"]);
+/** Makes the pages of a table whose rows have these keys. */
+const pageOf = (key = (row: number) => row) => (number: number) =>
+  Array.from({ length: PAGE }, (_, i) => [String(key(number * PAGE + i)), "a", "b", "1"]);
+const page = pageOf();
 
 /** A table with the columns `id`, `a` and `b`, of which the browser has the first and the third page. */
-function open() {
+function open(page = pageOf()) {
   const table = new Table(() => ({}) as Tab, { schema: "public", name: "t", kind: "table" } as CatalogObject);
   table.meta = { columns: [{ name: "id" }, { name: "a" }, { name: "b" }], primaryKey: ["id"] } as TableMeta;
   const result = new Result("", {} as Tab);
@@ -57,4 +60,16 @@ test("nobody can tell whether a changed row is selected that is not here any mor
   expect(changes(400, 200, 1)).toEqual({ rows: 0, sure: false });
   // All of these are here, and it is none of them.
   expect(changes(400, 100, 1)).toEqual({ rows: 0, sure: true });
+});
+
+test("two rows with one key, as in a table and one that inherits from it, do not stand for a change that is not here", () => {
+  const twins = pageOf((row) => (row === 1 ? 0 : row));
+  const { result, set, changes } = open(twins);
+  set(0, 1);
+  set(1007, 1);
+  expect(changes(0, 5000, 1)).toEqual({ rows: 3, sure: true });
+  result.pages.clear();
+  result.pages.put(0, twins(0));
+  // The change in row 1007 is selected, and not here.
+  expect(changes(400, 1000, 1)).toEqual({ rows: 0, sure: false });
 });
