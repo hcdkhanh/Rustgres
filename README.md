@@ -251,6 +251,13 @@ and start are `docker compose stop` and `docker compose start`.
 stored data when it first starts, and the old version refuses to open it
 afterwards. Your connections, tabs, history and settings are kept.
 
+The history of 0.1 stored passwords in statements such as `ALTER ROLE … PASSWORD
+'…'` as they were. 0.2 took them out, but in larger files some of the old text
+stayed where it is no longer shown. The first start therefore writes the whole
+file anew, once. It needs free space for two more copies of the file, and takes a
+few seconds when that has hundreds of megabytes. If it fails, the log says so,
+and the next start tries again. Backups from before still hold those passwords.
+
 If you mount a folder instead of a volume, user 10001 must be able to write to
 it: `sudo chown 10001:10001 <folder>`.
 

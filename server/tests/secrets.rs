@@ -162,6 +162,12 @@ async fn a_start_that_is_killed_leaves_no_passwords_behind() {
             tokio::time::sleep(Duration::from_millis(ms)).await;
             child.kill().unwrap();
             child.wait().unwrap();
+            let names = std::fs::read_dir(data.path()).unwrap().map(|f| f.unwrap().file_name());
+            let names: Vec<_> = names.map(|name| name.into_string().unwrap()).collect();
+            let known = |name: &String| name.contains("rustgres.db") || name == "key";
+            let left: Vec<_> = names.iter().filter(|name| !known(name)).collect();
+            // A probe without anything in it, whether the folder can be written to.
+            assert!(left.iter().all(|name| *name == ".write-test"), "{left:?}");
             Running::start(data.path(), "").await.end();
             assert!(!contains(data.path(), &secret), "{release}, killed after {ms} ms");
         }
