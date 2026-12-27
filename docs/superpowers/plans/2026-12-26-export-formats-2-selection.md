@@ -64,12 +64,10 @@ pub struct Order { pub result_id: u64, pub name: String, pub choices: Choices, p
 `POST …/exports` takes `"part": { "first": 120, "rows": 30, "columns": [2, 0] }`. Without it, the file has everything. A server of step 1 refuses the unknown field, so it never sends more than was asked for. Refused as well: no rows or columns, a column twice or one that the result does not have (such as the hidden `xmin` of a table), and rows past 2,147,483,647, the highest that a cursor can go to.
 
 ```ts
-// lib/grid/selection.svelte.ts, in the part with the grid
+// lib/grid/selection.svelte.ts
 /** The columns of the selection as they stand on the screen, or all of them. */
 places(whole?: boolean): number[];
-/** The selected rows that the result has, and how many new ones are selected with them. */
-readonly stored: { first: number; rows: number; added: number };
-// GridTools: what is selected now, or nothing in an empty grid
+// The same in GridTools: what is selected now, or nothing in an empty grid
 selected(): Selected | undefined;
 interface Selected { first: number; rows: number; added: number; columns: number[] }
 
@@ -80,10 +78,10 @@ changesIn(result: Result, part: Selected): { rows: number; sure: boolean };
 prepare(tab, result, choice, { part, signal }): Promise<() => Promise<void>>;
 incomplete(result, part?): { text: string; rows: number; again: boolean } | null;
 // lib/app.svelte.ts
-exportPanel: null | { tab: Tab; result: Result; format?: Format; part?: Selected };
+exportPanel: null | { tab: Tab; result: Result; format?: Format; selection?: boolean; part?: Selected };
 ```
 
-The panel takes the selection once, when it opens. After "Read again and export" there is none, but only "All rows" leads there.
+`openExportPanel` takes the selection once, at the press, and `selection` says that the panel starts with it. After "Read again and export" there is none, but only "All rows" leads there.
 
 ## Review focus
 
@@ -101,10 +99,10 @@ A plan that cannot be read does not lead there. When `EXPLAIN` fails, no cursor 
 
 Tests come first in each task, and each ends with a commit.
 
-- [ ] **1. The server** (`pg/exports.rs`, `pg/session.rs`, `http/tabs.rs`; `tests/export.rs`, `tests/export_back.rs`). On 15 and 19: the first, the last and middle rows; more rows than one `FETCH` takes; a part that begins before the place where the cursor stands; columns in another order; repeated names; each refusal above; fewer rows than asked for; Stop during the way to a row far down; inside a transaction of the user; the open result can still be paged afterwards. A part of each format is the same as those rows and columns of the whole file. An exported part of `select random()` with rows far apart equals what the page showed.
-- [ ] **2. What is selected** (`selection.svelte.ts`, `copy.ts`, `state.svelte.ts`, `table.svelte.ts`). First move the code out of `copy.ts`, with the tests of copying unchanged. Then `changesIn`: changes inside and outside the selection, in a column that is not selected, a deletion, and a row that is not here any more.
-- [ ] **3. The request** (`lib/export.ts`, `export-notes.ts` and their tests). The part, the name of the file, and a closed result: everything here, a row missing in the middle, a long value inside and outside the selection. When the server says only then that the result is closed, the same rules hold.
-- [ ] **4. The panel** (`ExportPanel.svelte`, `menu.ts`, `commands.ts`; `e2e/export.spec.ts`). Radio buttons "All rows" and "Selection". With the keyboard only: select, open the menu, export, and the focus is in the grid again. A selection over 20,000 rows of which the middle is not loaded; new and changed rows; only a new row; a result that has expired; a script of two columns that is run again.
-- [ ] **5. Accessibility** (`e2e/a11y.spec.ts`): the panel with a selection, and with one that is refused, in both themes.
-- [ ] **6. Documents:** `README.md`, `docs/ARCHITECTURE.md`, and the design where a decision above adds to it.
+- [x] **1. The server** (`pg/exports.rs`, `pg/session.rs`, `http/tabs.rs`; `tests/export.rs`, `tests/export_back.rs`). On 15 and 19: the first, the last and middle rows; more rows than one `FETCH` takes; a part that begins before the place where the cursor stands; columns in another order; repeated names; each refusal above; fewer rows than asked for; Stop during the way to a row far down; inside a transaction of the user; the open result can still be paged afterwards. A part of each format is the same as those rows and columns of the whole file. An exported part of `select random()` with rows far apart equals what the page showed.
+- [x] **2. What is selected** (`selection.svelte.ts`, `copy.ts`, `state.svelte.ts`, `table.svelte.ts`). First move the code out of `copy.ts`, with the tests of copying unchanged. Then `changesIn`: changes inside and outside the selection, in a column that is not selected, a deletion, and a row that is not here any more.
+- [x] **3. The request** (`lib/export.ts`, `export-notes.ts` and their tests). The part, the name of the file, and a closed result: everything here, a row missing in the middle, a long value inside and outside the selection. When the server says only then that the result is closed, the same rules hold.
+- [x] **4. The panel** (`ExportPanel.svelte`, `menu.ts`, `commands.ts`; `e2e/export.spec.ts`). Radio buttons "All rows" and "Selection". With the keyboard only: select, open the menu, export, and the focus is in the grid again. A selection over 20,000 rows of which the middle is not loaded; new and changed rows; only a new row; a result that has expired; a script of two columns that is run again.
+- [x] **5. Accessibility** (`e2e/a11y.spec.ts`): the panel with a selection, and with one that is refused, in both themes.
+- [x] **6. Documents:** `README.md`, `docs/ARCHITECTURE.md`, and the design where a decision above adds to it.
 - [ ] **7. Checks:** all of them, new tests ten times, the first load, and an export of the last 1,000 of 1,000,000 rows in a measured time and memory. Break each rule above on purpose, and see a test notice it.
