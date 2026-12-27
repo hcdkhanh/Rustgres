@@ -2,7 +2,10 @@
 
 mod common;
 
-use common::both;
+use common::{
+    both,
+    old::{VERSION_1, VERSION_2, contains},
+};
 use rustgres::{
     pg::connect::ConnConfig,
     store::{EditorTab, HistoryStatus, NewHistory, NewSavedQuery, Store},
@@ -35,6 +38,11 @@ fn program(data: &Path, port: u16, url: &str) -> Command {
     command
 }
 
+async fn free_port() -> u16 {
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    free.local_addr().unwrap().port()
+}
+
 fn text(output: &Output) -> String {
     [&output.stdout, &output.stderr].map(|bytes| String::from_utf8_lossy(bytes)).concat()
 }
@@ -64,10 +72,12 @@ impl Drop for Running {
 
 impl Running {
     async fn start(data: &Path, url: &str) -> Running {
-        let free = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = free.local_addr().unwrap().port();
-        drop(free);
-        let child = Some(program(data, port, url).spawn().unwrap());
+        let port = free_port().await;
+        Running::started(&mut program(data, port, url), port).await
+    }
+
+    async fn started(command: &mut Command, port: u16) -> Running {
+        let child = Some(command.spawn().unwrap());
         let running = Running { child, port, cookie: String::new() };
         for _ in 0..200 {
             if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
@@ -99,6 +109,86 @@ impl Running {
         child.kill().unwrap();
         text(&child.wait_with_output().unwrap())
     }
+}
+
+/// A file of an earlier release, too large for SQLite to write anew in memory.
+fn old_data(release: &str, secret: &str) -> tempfile::TempDir {
+    let data = tempfile::tempdir().unwrap();
+    let mut db = rusqlite::Connection::open(data.path().join("rustgres.db")).unwrap();
+    db.execute_batch("PRAGMA journal_mode = WAL").unwrap();
+    db.execute_batch(VERSION_1).unwrap();
+    let tx = db.transaction().unwrap();
+    let insert = "INSERT INTO history (connection_id, sql) VALUES (?1, ?2)";
+    for n in 0..20_000 {
+        let role = format!("create role r{n} password '{secret}'");
+        tx.execute(insert, ["gone", &role]).unwrap();
+        match release {
+            "0.1" => tx.execute(insert, ["a", &role]).unwrap(),
+            _ => tx.execute(insert, ["a", &format!("select {n}, '{}'", "x".repeat(200))]).unwrap(),
+        };
+    }
+    // The secrets of deleted statements stay in the file.
+    tx.execute("DELETE FROM history WHERE connection_id = 'gone'", []).unwrap();
+    tx.commit().unwrap();
+    if release == "0.2" {
+        db.execute_batch(VERSION_2).unwrap();
+    }
+    drop(db);
+    assert!(contains(data.path(), secret), "the test must leave something behind");
+    data
+}
+
+#[tokio::test]
+async fn passwords_from_the_history_of_old_releases_leave_the_file() {
+    let secret = common::word();
+    for release in ["0.1", "0.2"] {
+        let data = old_data(release, &secret);
+        let printed = Running::start(data.path(), "").await.end();
+        assert!(!contains(data.path(), &secret), "{release}");
+        assert!(!printed.contains("Cannot clean"), "{printed}");
+    }
+}
+
+#[tokio::test]
+async fn a_start_that_is_killed_leaves_no_passwords_behind() {
+    let secret = common::word();
+    for release in ["0.1", "0.2"] {
+        for ms in [0, 10, 30, 60, 100, 200, 400] {
+            let data = old_data(release, &secret);
+            let mut child = program(data.path(), 1, "").spawn().unwrap();
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            child.kill().unwrap();
+            child.wait().unwrap();
+            Running::start(data.path(), "").await.end();
+            assert!(!contains(data.path(), &secret), "{release}, killed after {ms} ms");
+        }
+    }
+}
+
+/// Like a full disk: no file can grow beyond a limit.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_that_cannot_be_cleaned_is_cleaned_at_a_later_start() {
+    let secret = common::word();
+    let data = old_data("0.2", &secret);
+    let port = free_port().await;
+    let plain = program(data.path(), port, "");
+    let mut limited = Command::new("sh");
+    limited.args(["-c", "trap '' XFSZ; ulimit -f 2048; exec \"$0\""]).arg(plain.get_program());
+    for (name, value) in plain.get_envs() {
+        limited.env(name, value.unwrap());
+    }
+    limited.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for _ in 0..2 {
+        let printed = Running::started(&mut limited, port).await.end();
+        assert!(printed.contains("Rustgres is ready on port"), "{printed}");
+        assert!(printed.contains("Cannot clean the saved data"), "{printed}");
+        assert!(!printed.contains(&secret), "a secret was printed");
+        assert!(contains(data.path(), &secret), "the limit must have an effect");
+    }
+    let printed = Running::start(data.path(), "").await.end();
+    assert!(!printed.contains("Cannot clean"), "{printed}");
+    assert!(!contains(data.path(), &secret));
 }
 
 #[test]

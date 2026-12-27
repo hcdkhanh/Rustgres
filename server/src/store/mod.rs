@@ -91,6 +91,9 @@ impl Store {
              PRAGMA synchronous = NORMAL;
              PRAGMA cache_size = -1024;",
         )?;
+        // The image has no other folder that can be written to, and what is stored should not get
+        // into one.
+        db.pragma_update(None, "temp_store_directory", dir.to_string_lossy())?;
         upgrade::run(&mut db)?;
         Ok(Store { db: Mutex::new(db), cipher: Cipher::new(key) })
     }
