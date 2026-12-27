@@ -78,7 +78,7 @@ test("a running export shows and can be cancelled", async ({ workspace: page }) 
   await expect(status(page)).toContainText("Exporting");
   await page.waitForTimeout(300);
   await page.keyboard.press("Escape");
-  await expect(status(page)).not.toContainText("Exporting");
+  await expect(status(page)).not.toContainText(/Exporting|Stopping/);
   await expect(page.getByRole("alert")).toContainText("statement was cancelled");
 });
 
@@ -257,7 +257,7 @@ test("Stop while the server checks an export saves nothing, however late the ans
   await waiting;
   await expect(status(page)).toContainText("Exporting");
   await page.keyboard.press("Escape");
-  await expect(status(page)).not.toContainText("Exporting");
+  await expect(status(page)).not.toContainText(/Exporting|Stopping/);
   arrive();
   await page.waitForTimeout(300);
   expect(files).toEqual([]);
