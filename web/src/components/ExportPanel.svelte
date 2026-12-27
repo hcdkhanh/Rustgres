@@ -164,7 +164,7 @@
   }
 </script>
 
-<dialog bind:this={dialog} aria-labelledby="{uid}-title" {...events}>
+<dialog bind:this={dialog} aria-labelledby="{uid}-title" aria-describedby="{uid}-notes" {...events}>
   <form
     novalidate
     onclickcapture={keepChoices}
@@ -221,7 +221,7 @@
       </div>
     {/if}
 
-    <div class="notes" aria-live="polite">
+    <div id="{uid}-notes" class="notes" aria-live="polite">
       {#if blocked}
         {#if !error}<p class="warning">{blocked}</p>{/if}
       {:else if missing}

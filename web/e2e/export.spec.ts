@@ -874,6 +874,17 @@ test("the fields can be used again when the server has refused", async ({ worksp
   await expect(panel.getByRole("alert")).toHaveCount(0);
 });
 
+test("what the file will lack belongs to what a screen reader says when the panel opens", async ({ workspace: page, backend }) => {
+  await openTable(page, backend, "t", "create table t(id int primary key, a text); insert into t select g, 'a' || g from generate_series(1, 5) g");
+  await cell(page, "a2").click();
+  await page.keyboard.press("Control+Delete");
+  const panel = await exportSelection(page);
+  const lacks = "1 selected row has changes that you have not applied. The file has what is in the database.";
+  await expect(panel).toHaveAccessibleDescription(lacks);
+  await choice(page, "All rows").check();
+  await expect(panel).toHaveAccessibleDescription("5 rows 1 change that you have not applied is not in the file.");
+});
+
 test("there is no choice where nothing is selected", async ({ workspace: page }) => {
   await run(page, "select 1 as a where false");
   const panel = await exportPanel(page);
