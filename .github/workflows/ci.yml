@@ -30,6 +30,14 @@ jobs:
       - uses: actions/checkout@v7
       - run: docker compose run --rm cargo clippy --locked --all-targets -- -D warnings
 
+  # Fails when a package has a known security problem.
+  advisories:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo install --locked cargo-audit@0.23.0
+      - run: cargo audit
+
   # Every test that needs a database runs on Postgres 15 and on Postgres 19.
   server:
     runs-on: ubuntu-24.04
@@ -43,7 +51,7 @@ jobs:
       # One test checks how the server delivers the built interface.
       - run: npm ci && npm run build
         working-directory: web
-      - run: docker compose up -d --wait pg15 pg19
+      - run: docker compose up -d --wait pg15 pg19 ssh pg15tls pg19tls
       - run: docker compose run --rm cargo test --locked
 
   web:
