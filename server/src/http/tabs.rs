@@ -374,6 +374,8 @@ pub async fn rows(
             Some(session) => session.rows(result, query.offset, sender).await,
             None => {
                 let _ = sender.send(Event::Failed { index: 0, error: expired(), ms: 0 }).await;
+                // The end of every answer, without which it counts as broken off.
+                let _ = sender.send(Event::Tx { state: Tx::Auto }).await;
             }
         }
     });
