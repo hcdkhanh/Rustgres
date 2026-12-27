@@ -1637,6 +1637,23 @@ async fn a_browser_that_hangs_up_frees_the_tab() {
     .await;
 }
 
+/// Without it, a browser behind a proxy with HTTP/1.0 takes an answer that breaks off for whole.
+#[tokio::test]
+async fn rows_held_by_the_browser_come_back_with_their_length() {
+    let app = App::new().login().await;
+    for clipboard in [false, true] {
+        let body = json!({
+            "format": "csv", "name": "x", "clipboard": clipboard,
+            "columns": [{ "name": "a", "typeName": "text" }],
+            "rows": vec![["é".repeat(1000)]; 1000],
+        });
+        let reply = app.post("/api/export", body).await.ok();
+        assert!(reply.body.len() > 2_000_000);
+        let length = reply.header("content-length");
+        assert_eq!(length, Some(reply.body.len().to_string()), "clipboard: {clipboard}");
+    }
+}
+
 #[tokio::test]
 async fn rows_held_by_the_browser_can_have_any_format() {
     let app = App::new().login().await;
