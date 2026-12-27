@@ -33,18 +33,46 @@
 
   const refusedLocally = $derived(failure?.pg?.kind === "refused" && LOCAL.includes(fields.host.trim()));
 
-  async function readAddress() {
+  /** The server reads the address, which can take a while. Says whether it could be read. */
+  let reading: Promise<boolean> | undefined;
+  let turn = 0;
+
+  function addressChanged() {
     addressError = "";
-    if (!address.trim()) return;
+    turn++;
+    reading = address.trim() ? readAddress(turn) : undefined;
+  }
+
+  async function readAddress(mine: number) {
+    // Answers can overtake each other, and only the last address counts.
     try {
       const parsed = await api<ConnectionFields>("POST", "/connections/parse-url", { url: address });
+      if (mine !== turn) return true;
       const { host, port, database, user, password, sslMode } = parsed;
       Object.assign(fields, { host, port, database, user, password: password ?? "", sslMode });
       errors = {};
       failure = null;
+      return true;
     } catch (e) {
+      if (mine !== turn) return true;
       addressError = errorText(e);
+      return false;
+    } finally {
+      if (mine === turn) reading = undefined;
     }
+  }
+
+  /** Waits for the address, which may change meanwhile. If it is wrong, the form still holds the one before it. */
+  async function addressIsRead() {
+    let read = true;
+    while (reading) read = await reading;
+    if (!read) await focusProblem();
+    return read;
+  }
+
+  async function focusProblem() {
+    await tick();
+    form.querySelector<HTMLElement>("[aria-invalid=true]")?.focus();
   }
 
   async function isComplete() {
@@ -54,18 +82,17 @@
     if (!fields.database.trim()) errors.database = "Enter the database.";
     if (!fields.user.trim()) errors.user = "Enter the user.";
     if (Object.keys(errors).length === 0) return true;
-    await tick();
-    form.querySelector<HTMLElement>("[aria-invalid=true]")?.focus();
+    await focusProblem();
     return false;
   }
 
   async function attempt(work: () => Promise<void>) {
     failure = null;
     success = "";
-    if (busy || !(await isComplete())) return;
+    if (busy) return;
     busy = true;
     try {
-      await work();
+      if ((await addressIsRead()) && (await isComplete())) await work();
     } catch (e) {
       failure = e instanceof ApiFail ? e : new ApiFail(0, "unknown", errorText(e));
     } finally {
@@ -136,7 +163,7 @@
           id="address"
           bind:this={first}
           bind:value={address}
-          oninput={readAddress}
+          oninput={addressChanged}
           placeholder="postgres://user:password@host:5432/database"
           autocomplete="off"
           spellcheck="false"
