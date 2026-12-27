@@ -168,6 +168,13 @@ impl Between {
         self.held.store(1, Ordering::SeqCst);
     }
 
+    /// Waits until the connection that is to be held back has come.
+    async fn until_asked(&self) {
+        while self.held.load(Ordering::SeqCst) > 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Nothing arrives any more from the connections that are open now.
     fn freeze(&self) {
         self.frozen.send_modify(|times| *times += 1);
@@ -560,10 +567,12 @@ async fn a_limit_that_came_too_late_is_over() {
         let between = Between::new(db.clone(), SslMode::Disable).await;
         let s = between.session().await;
         between.hold();
-        let options = Options { timeout_ms: Some(700), ..Options::default() };
-        let script = "do 'begin perform pg_sleep(1); end'; select 1";
+        // The second statement gets as long to wait for the request.
+        let options = Options { timeout_ms: Some(2000), ..Options::default() };
+        let script = "do 'begin perform pg_sleep(2.5); end'; select 1";
         let events = start(&s, script, options);
-        sleep(Duration::from_millis(1200)).await;
+        between.until_asked().await;
+        until(&db.client().await, &sleeping(0)).await;
         between.let_go();
         assert_eq!(ended(events).await.ok().rows(), [&json!(["1"])]);
     })
@@ -746,9 +755,7 @@ async fn a_stop_before_the_statement_itself_is_sent_is_enough() {
                     Early::Cancel => s.cancel().await.unwrap(),
                     // It has been reached when the request comes.
                     Early::Limit => {
-                        while between.held.load(Ordering::SeqCst) > 0 {
-                            sleep(Duration::from_millis(5)).await;
-                        }
+                        between.until_asked().await;
                         between.let_go();
                         between.through.notified().await;
                     }
