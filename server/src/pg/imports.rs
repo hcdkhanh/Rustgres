@@ -60,14 +60,20 @@ impl Imports {
     }
 
     /// Undoes the imports that began with other settings than their connection has now. A request
-    /// that runs ends first. They stay known, so that the next request learns why.
+    /// that runs ends first, and if the settings are the same again by then, the import goes on.
+    /// They stay known, so that the next request learns why.
     ///
     /// Must be called inside a Tokio runtime.
     pub fn follow(&self, connection: &str, config: Option<&ConnConfig>) {
         for entry in lock(&self.entries).values() {
-            if entry.connection == connection && Some(&entry.config) != config {
+            if entry.connection != connection {
+                continue;
+            }
+            let outdated = Some(&entry.config) != config;
+            entry.import.set_outdated(outdated);
+            if outdated {
                 let entry = entry.clone();
-                tokio::spawn(async move { entry.import.leave().await });
+                tokio::spawn(async move { entry.import.leave_outdated().await });
             }
         }
     }

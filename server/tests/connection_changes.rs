@@ -7,10 +7,12 @@ use common::{
     Output, TestDb,
     app::{App, connected, form, running, until},
     both,
-    importing::NO_CONNECTION,
+    importing::{NO_CONNECTION, begin, same},
+    way::Way,
 };
+use rustgres::pg::imports::{Entry, Imports};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::{
     io::copy_bidirectional,
     net::{TcpListener, TcpStream},
@@ -211,6 +213,39 @@ async fn what_was_opening_during_a_change_closes_after_its_work() {
         assert_eq!(out.ok().rows(), [&json!(["done"])]);
         tree.ok();
         until(&client, NO_CONNECTION).await;
+    })
+    .await;
+}
+
+/// Its settings are right again when the part ends.
+#[tokio::test]
+async fn an_import_goes_on_when_a_change_was_taken_back() {
+    both(|db| async move {
+        db.client().await.batch_execute("create table t(a int)").await.unwrap();
+        let way = Way::to(&db).await;
+        let mut far = db.clone();
+        far.config = way.config.clone();
+        let imports = Imports::new(Duration::from_secs(60));
+        let import = begin(&far, same("csv", "t", &["a"])).await.unwrap();
+        let entry = Entry { connection: "shop".into(), config: far.config.clone(), import };
+        let id = imports.add(entry).unwrap();
+        let entry = imports.get(&id).unwrap();
+        way.hold();
+        let part = tokio::spawn({
+            let entry: Arc<Entry> = entry.clone();
+            async move { entry.import.part(0, b"a\n1\n").await }
+        });
+        sleep(Duration::from_millis(200)).await;
+        let mut changed = far.config.clone();
+        changed.read_only = true;
+        imports.follow("shop", Some(&changed));
+        sleep(Duration::from_millis(200)).await;
+        imports.follow("shop", Some(&far.config));
+        way.release();
+        part.await.unwrap().unwrap();
+        sleep(Duration::from_millis(300)).await;
+        entry.import.part(1, b"2\n").await.unwrap();
+        assert_eq!(entry.import.finish(2).await.unwrap().inserted, 2);
     })
     .await;
 }

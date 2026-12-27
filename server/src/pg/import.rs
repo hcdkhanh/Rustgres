@@ -207,6 +207,8 @@ pub struct Import {
     canceller: Canceller,
     lost: Arc<SyncMutex<Option<PgFail>>>,
     cancelled: AtomicBool,
+    /// Whether the connection has other settings now.
+    outdated: SyncMutex<bool>,
     /// Whether Postgres did not stop in time. Work then ends without its answer.
     given_up: watch::Sender<bool>,
     last_used: SyncMutex<Instant>,
@@ -322,6 +324,7 @@ impl Import {
             canceller,
             lost,
             cancelled: AtomicBool::new(false),
+            outdated: SyncMutex::new(false),
             given_up: watch::Sender::new(false),
             last_used: SyncMutex::new(Instant::now()),
             stage: Mutex::new(Stage::Open(Box::new(open))),
@@ -449,11 +452,20 @@ impl Import {
         matches!(*stage, Stage::Undone)
     }
 
-    /// Undoes everything unless it was committed, but lets work that runs end first.
-    pub async fn leave(&self) {
+    pub(super) fn set_outdated(&self, outdated: bool) {
+        *self.outdated.lock().unwrap_or_else(PoisonError::into_inner) = outdated;
+    }
+
+    /// Lets work that runs end. If the import is outdated then, undoes everything unless it was
+    /// committed.
+    pub(super) async fn leave_outdated(&self) {
         let mut stage = self.stage.lock().await;
-        // Without its connection the transaction is rolled back.
-        drop(stage.take());
+        // Held until it is undone, so that no change can come in between.
+        let outdated = self.outdated.lock().unwrap_or_else(PoisonError::into_inner);
+        if *outdated {
+            // Without its connection the transaction is rolled back.
+            drop(stage.take());
+        }
     }
 
     /// Never ends. A request that arrives between two statements has no effect, so repeat it.
