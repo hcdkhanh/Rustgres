@@ -1,48 +1,200 @@
-import { api, request } from "./api";
+import { api, ApiFail, errorText, request, wordless } from "./api";
 import { app, ask } from "./app.svelte";
-import { newId } from "./ids";
+import { load } from "./load";
 import type { Result } from "./result.svelte";
 import type { Tab } from "./tab.svelte";
 
-export type Format = "csv" | "json";
+/** What each format ends its files with. */
+const EXTENSIONS = { csv: "csv", tsv: "tsv", json: "json", jsonl: "jsonl", markdown: "md", insert: "sql", copy: "sql" };
+export type Format = keyof typeof EXTENSIONS;
 
-/** Saves the result on screen as a file. */
+export interface Choice {
+  format: Format;
+  /** The table that a script writes to. */
+  table?: { schema: string; name: string };
+  /** Only for CSV and TSV. */
+  harmlessFormulas?: boolean;
+}
+
+/** How long to wait before asking again how an export ended: at first, at most, and after no answer. */
+const FIRST_PAUSE = 25;
+const LONGEST_PAUSE = 500;
+const PAUSE_AFTER_FAILURE = 1_000;
+/** How often without an answer that makes sense. */
+const ASK_TIMES = 5;
+/** How often without any, which is about a minute. After sleep the network takes a while to come back. */
+const ASK_TIMES_OFFLINE = 60;
+
+/** The most that the server takes back of rows that only the browser holds: `EXPORT_BODY_LIMIT` in `http/tabs.rs`. */
+const BODY_LIMIT = 64 * 1024 * 1024;
+const TOO_LARGE =
+  "These rows are too large to export this way. Only this page has them and must send them back, but Rustgres takes at most 64 MB, "
+  + "and a proxy in front of it often less. Read them with a single SELECT, which has no such limit, or with fewer columns.";
+
+const nameOf = (tab: Tab) => tab.object?.name ?? tab.title;
+/** The name that the file gets, without what no file name can hold: `attachment` in `http/tabs.rs`. */
+const fileOf = (tab: Tab, format: Format) => `${nameOf(tab).replace(/[\p{Cc}"\\/:*?<>|%]/gu, "_")}.${EXTENSIONS[format]}`;
+
+let openings = 0;
+
+/**
+ * Opens the panel, once its code is here. Who has gone on with something else by then gets a message
+ * instead, because a key would act in the panel that was meant for what lies behind it.
+ */
+export async function openExportPanel(
+  of: { tab: Tab; result: Result; format?: Format },
+  wentOn = nextAct(),
+  otherwise = "The panel for the export was not opened, because you went on with something else while it was loading.",
+) {
+  const mine = ++openings;
+  await load(() => import("../components/ExportPanel.svelte"));
+  if (!wentOn.aborted) app.exportPanel = of;
+  // Or the user has just asked for it once more.
+  else if (mine === openings) tell(otherwise);
+}
+
+/** Exports the result on screen, without the panel unless there is something to decide. */
 export async function exportResult(tab: Tab, format: Format) {
   const result = tab.shown;
   if (!result || tab.running || tab.exporting) return;
-  const name = tab.object?.name ?? tab.title;
-  if (!result.canOpenCells) {
-    const missing = incomplete(result);
-    if (missing && !(await ask({ title: "Export an incomplete result?", text: missing, confirm: "Export anyway" }))) return;
-    const rows = result.held().map((row) => row.slice(0, result.columns.length));
-    const file = await request("POST", "/export", { format, name, columns: result.columns, rows });
-    return saveBlob(await file.blob(), `${name}.${format}`);
+  const wentOn = nextAct();
+  const openPanel = (why: string) =>
+    openExportPanel({ tab, result, format }, wentOn, `${fileOf(tab, format)} was not exported. ${why}`);
+  const missing = incomplete(result);
+  if (missing && result.expired) return openPanel(missing.text);
+  if (missing && !(await ask({ title: "Export an incomplete result?", text: missing.text, confirm: "Export anyway" }))) return;
+
+  const stop = new AbortController();
+  tab.exporting = true;
+  tab.stopExport = () => stop.abort();
+  let save: () => Promise<void>;
+  try {
+    save = await prepare(tab, result, { format }, stop.signal);
+  } catch (e) {
+    if (stop.signal.aborted) return;
+    if (!result.expired) throw e;
+    return openPanel(errorText(e));
+  } finally {
+    tab.exporting = false;
+    tab.stopExport = undefined;
   }
-  const key = newId();
+  await save();
+}
+
+/**
+ * Has the server check an export. What this returns saves the file, and tells the user when that did
+ * not end well.
+ */
+export async function prepare(tab: Tab, result: Result, choice: Choice, signal?: AbortSignal): Promise<() => Promise<void>> {
+  const name = nameOf(tab);
+  const file = fileOf(tab, choice.format);
+  if (result.onServer) {
+    try {
+      const path = `/tabs/${tab.id}/results/${result.resultId}/exports`;
+      const { key } = await api<{ key: string }>("POST", path, { ...choice, name }, { signal });
+      return () => download(tab, key, file);
+    } catch (e) {
+      if (e instanceof ApiFail && (e.code === "expired" || e.pg?.kind === "connection")) result.expired = true;
+      throw e;
+    }
+  }
+  const { columns, styles } = result;
+  const rows = result.held().map((row) => row.slice(0, columns.length));
+  const body = { ...choice, name, columns, styles, rows };
+  // The server would hang up in the middle of a larger one, which looks as if it were gone.
+  if (new Blob([JSON.stringify(body)]).size > BODY_LIMIT) throw new Error(TOO_LARGE);
+  const reply = await request("POST", "/export", body, { signal }).catch((e) => {
+    throw e instanceof ApiFail && e.status === 413 ? new Error(TOO_LARGE) : e;
+  });
+  const blob = await reply.blob().catch((e) => {
+    throw signal?.aborted ? e : wordless(reply.status);
+  });
+  return async () => saveBlob(blob, file);
+}
+
+/**
+ * Lets the browser download a file, and asks the server how it ended. The browser cannot tell: behind
+ * some proxies a part of a file looks like the whole.
+ */
+async function download(tab: Tab, key: string, file: string) {
   tab.exporting = true;
   try {
-    saveLink(`/api/tabs/${tab.id}/results/${result.resultId}/export?${new URLSearchParams({ format, name, key })}`);
-    const end = await api<{ rows: number; error: string | null } | null>("GET", `/tabs/${tab.id}/exports/${key}`);
-    if (end?.error) app.notice = `The export is incomplete: ${end.error}`;
+    saveLink(`/api/tabs/${tab.id}/exports/${key}/file`);
+    const { error } = await end(tab, `/tabs/${tab.id}/exports/${key}`);
+    if (error) tell(`${file} is incomplete: ${error}\nIf the browser kept the file, delete it.`);
+  } catch (e) {
+    tell(`${file} may be incomplete, because Rustgres did not say how the export ended: ${errorText(e)}\nExport it again to be sure.`);
   } finally {
     tab.exporting = false;
   }
 }
 
-/** What an export of rows held by the browser would lack, or `null`. */
-function incomplete(result: Result): string | null {
-  const rows = result.held();
-  const count = rows.length.toLocaleString("en");
-  if (result.end === "firstPage") {
-    return `Only the first ${count} rows were loaded, because other statements follow this one. Run it alone to export every row.`;
+/**
+ * Asks again and again how an export ended. The server answers at once: a request that waited would take
+ * one more of the six connections that browsers open to it, and three exports would use them all.
+ */
+async function end(tab: Tab, path: string): Promise<{ error: string | null }> {
+  let pause = FIRST_PAUSE;
+  for (let failures = 0, offline = 0; ; ) {
+    await new Promise((resolve) => setTimeout(resolve, pause));
+    try {
+      const ended = await api<{ error: string | null } | null | undefined>("GET", path);
+      if (ended?.error !== undefined) return ended;
+      if (ended !== null) throw wordless(200);
+      failures = offline = 0;
+      pause = Math.min(2 * pause, LONGEST_PAUSE);
+    } catch (e) {
+      // The server forgets the exports of a tab with the tab.
+      if (tab.closed) throw new Error("Its tab was closed.");
+      // What Rustgres itself says is final.
+      if (!(e instanceof ApiFail)) throw e;
+      const patience = e.code === "offline" ? ++offline < ASK_TIMES_OFFLINE : e.code === "unknown" && ++failures < ASK_TIMES;
+      if (!patience) throw e;
+      pause = PAUSE_AFTER_FAILURE;
+    }
   }
-  if (result.end === "discarded") {
-    return `Only the first ${count} rows were kept, because this statement cannot be read in pages.`;
+}
+
+/**
+ * What an export lacks, or `null` when it is known to have everything: because Postgres holds the rows, or
+ * because all of them are here. `again` says whether reading them again could help.
+ */
+export function incomplete(result: Result): { text: string; rows: number; again: boolean } | null {
+  if (result.onServer) return null;
+  const { end, broken, total } = result;
+  const held = result.held();
+  const rows = held.length;
+  const [first, are, were] = rows === 1 ? ["first row", "is", "was"] : [`first ${rows.toLocaleString("en")} rows`, "are", "were"];
+  const short = held.flat().filter((cell) => cell !== null && typeof cell === "object").length;
+  const texts: string[] = [];
+  if (end !== "all" && rows !== total) {
+    if (broken) texts.push(`${broken} ${rows ? `Only the ${first} ${are} here.` : "None of them is here."}`);
+    else if (end === "firstPage") {
+      texts.push(`Only the ${first} ${were} loaded, because other statements follow this one. Run it alone to export every row.`);
+    } else if (end === "discarded") {
+      texts.push(`Only the ${first} ${were} kept, because this statement cannot be read in pages.`);
+    } else if (end === "more") {
+      texts.push(`This result is closed. ${rows ? `Only its ${first} ${are} still here.` : "The page has none of its first rows any more."}`);
+    } else texts.push(`The page cannot tell whether these are all rows. ${rows ? `Only the ${first} ${are} here.` : "None is here."}`);
   }
-  if (result.expired) return `This result is closed. Only the first ${count} rows are still available. Run it again to export every row.`;
-  const short = rows.flat().filter((cell) => cell !== null && typeof cell === "object").length;
-  if (short) return `${short.toLocaleString("en")} long values were loaded only in part, and would be cut off in the file.`;
-  return null;
+  if (short) {
+    const values = short === 1 ? "1 long value was" : `${short.toLocaleString("en")} long values were`;
+    texts.push(`${values} loaded only in part, and would be cut off in the file.`);
+  }
+  return texts.length ? { text: texts.join(" "), rows, again: end !== "discarded" } : null;
+}
+
+/** Aborted as soon as the user presses a key or clicks. A key that is still held is not a new one. */
+function nextAct(): AbortSignal {
+  const act = new AbortController();
+  const went = (event: Event) => (event as KeyboardEvent).repeat || act.abort();
+  for (const type of ["keydown", "pointerdown"]) addEventListener(type, went, { capture: true, signal: act.signal });
+  return act.signal;
+}
+
+/** Adds to a message that is still there, because that can be about another file. */
+function tell(text: string) {
+  app.fileNotice = app.fileNotice ? `${app.fileNotice}\n\n${text}` : text;
 }
 
 /** Lets the browser download a file straight from the server. */

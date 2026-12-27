@@ -2,8 +2,8 @@
   import { errorText } from "./lib/api";
   import { app, start } from "./lib/app.svelte";
   import { handleShortcut } from "./lib/commands";
-  import { ignoreHeldKey } from "./lib/dialog";
   import { dragFile } from "./lib/files";
+  import { wayBack } from "./lib/focus.svelte";
   import { load } from "./lib/load";
   import { menu } from "./lib/menu.svelte";
   import { saved } from "./lib/saved.svelte";
@@ -21,14 +21,11 @@
 
   start();
 
-  /** Where the focus was before the button that dismisses a message got it. */
-  let before: HTMLElement | null = null;
+  const { onfocus, back } = wayBack();
 
-  function dismiss(message: "notice" | "remark") {
-    app[message] = null;
-    // The button is gone, and a key that is still held was meant for it.
-    ignoreHeldKey();
-    before?.focus();
+  function dismiss(...messages: ("notice" | "fileNotice" | "remark")[]) {
+    for (const message of messages) app[message] = null;
+    back();
   }
 
   /** Without the download nothing opens, so Settings are closed again. Shortcuts wait for as long as they are open. */
@@ -61,11 +58,11 @@
   </div>
 {/if}
 
-{#snippet message(kind: "notice" | "remark", role?: "alert")}
-  {#if app[kind]}
+{#snippet message(text: string, dismissed: () => void, role?: "alert")}
+  {#if text}
     <div class="notice" {role}>
-      <span>{app[kind]}</span>
-      <button class="icon" aria-label="Dismiss" onfocus={(event) => (before = event.relatedTarget as HTMLElement | null)} onclick={() => dismiss(kind)}><Icon name="close" /></button>
+      <span>{text}</span>
+      <button class="icon" aria-label="Dismiss" {onfocus} onclick={dismissed}><Icon name="close" /></button>
     </div>
   {/if}
 {/snippet}
@@ -73,9 +70,9 @@
 <div class="notices">
   {#if app.loggedIn && !app.form}
     <!-- It is there without a remark too, because screen readers say only what changes in it. -->
-    <div role="status" aria-label="Remark">{@render message("remark")}</div>
+    <div role="status" aria-label="Remark">{@render message(app.remark ?? "", () => dismiss("remark"))}</div>
   {/if}
-  {@render message("notice", "alert")}
+  {@render message([app.fileNotice, app.notice].filter(Boolean).join("\n\n"), () => dismiss("notice", "fileNotice"), "alert")}
 </div>
 
 {#if app.palette}
@@ -87,6 +84,12 @@
 {#if app.settings}
   {#await loadSettings() then Settings}
     <Settings />
+  {/await}
+{/if}
+{#if app.exportPanel}
+  <!-- `openExportPanel` has downloaded it. -->
+  {#await import("./components/ExportPanel.svelte") then { default: ExportPanel }}
+    <ExportPanel {...app.exportPanel} />
   {/await}
 {/if}
 {#if menu.open}

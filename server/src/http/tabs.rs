@@ -429,28 +429,6 @@ pub async fn cells(
     Ok(Json(json!({ "values": values })))
 }
 
-#[derive(Deserialize)]
-pub struct Export {
-    format: Format,
-    /// Chosen by the browser, to ask how the export ended.
-    key: String,
-    /// The file name, without its extension.
-    name: String,
-}
-
-/// The page of 0.2 exports with this one request.
-pub async fn export(
-    State(app): State<AppState>,
-    Path((id, result_id)): Path<(String, u64)>,
-    Query(query): Query<Export>,
-) -> Result<Response> {
-    let session = session(&app, &id)?;
-    let choices = Choices { format: query.format, table: None, harmless_formulas: false };
-    let order = Order { result_id, name: query.name, choices };
-    let download = session.begin_unprepared(&query.key, order).map_err(not_begun)?;
-    send_file(session, download).await
-}
-
 fn not_begun(why: NotBegun) -> ApiError {
     match why {
         NotBegun::Unknown => ApiError::not_found("The export"),
@@ -494,13 +472,16 @@ async fn send_file(session: Arc<Session>, download: Download) -> Result<Response
     Ok((headers, Body::from_stream(parts)).into_response())
 }
 
-/// Waits for an export to end, and says how.
+/// Says how an export ended, or `null` while it goes on.
+///
+/// It does not wait. Browsers open only six connections to a server that speaks HTTP/1.1, and each
+/// download has one already.
 pub async fn export_end(
     State(app): State<AppState>,
     Path((id, key)): Path<(String, String)>,
-) -> Result<Json<Exported>> {
+) -> Result<Json<Option<Exported>>> {
     let session = app.sessions.get(&id).ok_or_else(|| not_begun(NotBegun::Unknown))?;
-    Ok(Json(session.export_end(&key).await.map_err(not_begun)?))
+    Ok(Json(session.export_end(&key).map_err(not_begun)?))
 }
 
 /// Direct results are held only by the browser, which sends them back to be written.

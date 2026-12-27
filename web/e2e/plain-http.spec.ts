@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import { expect, PASSWORD, server, test } from "./fixtures";
-import { button, cell, editor, run, treeItem } from "./helpers";
+import { button, cell, command, editor, run, treeItem } from "./helpers";
 import { give, openImport, rows } from "./importing";
 
 // Browsers keep some functions for HTTPS and for this computer. The other tests use an address of
@@ -37,7 +37,7 @@ test("everything works over plain HTTP from another computer", async ({ page, ba
 
   // Only a result of several pages is exported by the server, under an id of its own.
   const waiting = page.waitForEvent("download");
-  await button(page, "Export CSV").click();
+  await command(page, "Export CSV");
   expect(await readFile(await (await waiting).path(), "utf8")).toMatch(/^word\r\nrow 1\r\n[^]*\r\nrow 2000\r\n$/);
 
   await treeItem(page, "people").click();

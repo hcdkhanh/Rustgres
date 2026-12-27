@@ -3,7 +3,7 @@ import {
   app, ask, currentConnection, logOut, nextTheme, refreshConnections, report, selectConnection,
 } from "./app.svelte";
 import { catalog } from "./catalog.svelte";
-import { exportResult } from "./export";
+import { exportResult, openExportPanel } from "./export";
 import { history } from "./history.svelte";
 import { layout, showSidebar, toggleResults, toggleTree } from "./layout.svelte";
 import { currentStatement, format, run, runAll } from "./run.svelte";
@@ -98,6 +98,10 @@ const WORKSPACE: Command[] = [
   { id: "rollback", title: "Roll back", enabled: () => !!tabs.active && tabs.active.tx !== "auto" && !tabs.active.running, run: () => report(tabs.active!.run("rollback")) },
   { id: "export-csv", title: "Export CSV", enabled: rows, run: () => report(exportResult(tabs.active!, "csv")) },
   { id: "export-json", title: "Export JSON", enabled: rows, run: () => report(exportResult(tabs.active!, "json")) },
+  {
+    id: "export", title: "Export…", enabled: () => rows() && !tabs.active!.exporting,
+    run: () => report(openExportPanel({ tab: tabs.active!, result: tabs.active!.shown! })),
+  },
   { id: "copy", title: "Copy selected cells", shortcut: "Ctrl+C", within: "grid", enabled: () => !!grid(), run: () => grid()!.copy() },
   { id: "copy-row", title: "Copy selected rows", enabled: () => !!grid(), run: () => grid()!.copyRow() },
   { id: "copy-csv", title: "Copy as CSV", enabled: () => !!grid(), run: () => grid()!.copyAs("csv") },
@@ -174,8 +178,8 @@ export function handleShortcut(event: KeyboardEvent) {
   if (!command) return;
   event.preventDefault();
   event.stopPropagation();
-  // Settings may still be on their way. Until they are closed, no key acts on the page behind them.
-  if (app.settings) return;
+  // These may still be on their way. Until they are closed, no key acts on the page behind them.
+  if (app.settings || app.exportPanel) return;
   if (app.palette) app.palette = null;
   if (command.enabled()) command.run();
 }
