@@ -3,6 +3,7 @@
 pub mod app;
 pub mod importing;
 pub mod psql;
+pub mod ssh;
 
 use rustgres::{
     pg::{
@@ -14,6 +15,17 @@ use rustgres::{
 use serde_json::Value;
 use std::{future::Future, sync::Arc};
 use tokio::sync::mpsc;
+
+pub fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).unwrap();
+    bytes
+}
+
+/// For a password whose value does not matter.
+pub fn word() -> String {
+    format!("{:032x}", u128::from_be_bytes(random()))
+}
 
 /// A database that exists for one test.
 #[derive(Clone)]
@@ -82,14 +94,15 @@ fn server(version: u32) -> ConnConfig {
         ca_cert: None,
         read_only: false,
         default_schema: None,
+        ssh: None,
     }
 }
 
 async fn on<F: Future<Output = ()> + Send + 'static>(
     version: u32,
+    mut config: ConnConfig,
     test: impl FnOnce(TestDb) -> F + Send + 'static,
 ) {
-    let mut config = server(version);
     let admin = client(&config).await;
     let mut id = [0; 8];
     getrandom::fill(&mut id).unwrap();
@@ -108,7 +121,17 @@ async fn on<F: Future<Output = ()> + Send + 'static>(
 pub async fn both<F: Future<Output = ()> + Send + 'static>(
     test: impl FnOnce(TestDb) -> F + Clone + Send + 'static,
 ) {
-    tokio::join!(on(15, test.clone()), on(19, test));
+    tokio::join!(on(15, server(15), test.clone()), on(19, server(19), test));
+}
+
+/// Like [`both`], on servers that offer TLS. Their certificate names `pg15tls` and `pg19tls`, and
+/// `/keys/pg/ca.crt` can check it.
+pub async fn both_with_tls<F: Future<Output = ()> + Send + 'static>(
+    test: impl FnOnce(TestDb) -> F + Clone + Send + 'static,
+) {
+    let server =
+        |version| ConnConfig { host: format!("pg{version}tls"), port: 5432, ..server(version) };
+    tokio::join!(on(15, server(15), test.clone()), on(19, server(19), test));
 }
 
 /// Everything one run sent, in the JSON form the browser receives.
@@ -116,6 +139,13 @@ pub async fn both<F: Future<Output = ()> + Send + 'static>(
 pub struct Output(pub Vec<Value>);
 
 impl Output {
+    /// The page takes an answer without the state of the transaction at its end for a broken one.
+    #[track_caller]
+    pub fn new(values: Vec<Value>) -> Self {
+        assert_eq!(values.last().map(|last| &last["type"]), Some(&"tx".into()), "{values:?}");
+        Output(values)
+    }
+
     pub fn all(&self, kind: &str) -> Vec<&Value> {
         self.0.iter().filter(|v| v["type"] == kind).collect()
     }
@@ -150,7 +180,7 @@ pub async fn collect<F: Future<Output = ()>>(
         }
     };
     tokio::join!(start(sender), read);
-    Output(values)
+    Output::new(values)
 }
 
 pub async fn run(session: &Session, script: &str) -> Output {

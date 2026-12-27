@@ -2,7 +2,7 @@
   import { flushSync } from "svelte";
   import { ApiFail, errorText } from "../lib/api";
   import { app, report } from "../lib/app.svelte";
-  import { closing } from "../lib/dialog";
+  import { closing, ignoreHeldKey } from "../lib/dialog";
   import { incomplete, prepare, type Choice, type Format } from "../lib/export";
   import { canHoldFormulas, FORMATS, isScript, notes, refusal } from "../lib/export-notes";
   import type { Result } from "../lib/result.svelte";
@@ -27,6 +27,8 @@
   /** What goes on, or nothing. */
   let work = $state<"" | "reading" | "checking">("");
   let error = $state("");
+  /** Whether the rows were read again, and the file lacks something that was not said before. */
+  let look = $state(false);
   /** Whether the table was left empty. */
   let nameless = $state(false);
 
@@ -55,12 +57,16 @@
   $effect(() => {
     dialog.showModal();
     dialog.querySelector<HTMLInputElement>("input:checked")!.focus();
+    // It also goes away when the login ends.
+    return () => closed.abort();
   });
 
   const about = $derived(FORMATS.find(({ value }) => value === format)!.about);
   const missing = $derived(incomplete(result));
   const lacks = $derived(notes(format, result, tab.table?.count ?? 0));
   const refused = $derived(refusal(format, result));
+  /** All that the user can read about what the file lacks. */
+  const said = $derived([missing?.text, refused, ...lacks].filter(Boolean));
   const rows = $derived(result.total === undefined ? "All rows" : result.total === 1 ? "1 row" : `${result.total.toLocaleString("en")} rows`);
   const loaded = $derived(missing?.rows === 1 ? "the loaded row" : `the ${missing?.rows.toLocaleString("en")} loaded rows`);
 
@@ -72,13 +78,16 @@
   /** Has Postgres read the rows once more. Returns whether they are there. */
   async function readAgain(): Promise<boolean> {
     const before = tab.shown;
+    const { failure } = tab;
+    result.problem = null;
     if (tab.table) await tab.table.reload();
     else await tab.refine(result, result.refinement);
     if (tab.shown?.end && tab.shown !== before) {
       result = tab.shown;
       return true;
     }
-    const problem = tab.failure?.text ?? result.problem;
+    // A failure from before is not the reason.
+    const problem = result.problem ?? (tab.failure === failure ? null : tab.failure?.text);
     // It is said here, so not behind the panel as well.
     result.problem = null;
     if (problem) throw new Error(problem);
@@ -89,14 +98,21 @@
   async function start(again: boolean) {
     if (work) return;
     error = "";
+    look = false;
     nameless = isScript(format) && !(schema && table);
     if (nameless) return (schema ? tableField : schemaField)?.focus();
     try {
       if (again) {
+        const before = said;
         work = "reading";
-        if (!(await readAgain())) return;
+        if (!(await readAgain()) || closed.signal.aborted) return;
+        if (said.some((text) => !before.includes(text))) {
+          // A key that is still held was not meant for what is said now.
+          ignoreHeldKey();
+          look = true;
+          return;
+        }
       }
-      if (closed.signal.aborted) return;
       work = "checking";
       const save = await prepare(tab, result, choice(), closed.signal);
       if (closed.signal.aborted) return;
@@ -132,7 +148,7 @@
         {/each}
       </div>
     </fieldset>
-    <p id="{uid}-about" class="muted">{about}</p>
+    <p id="{uid}-about" class="muted" aria-live="polite">{about}</p>
 
     {#if isScript(format)}
       <div class="two">
@@ -173,7 +189,7 @@
     {#if error}<p class="error" role="alert">{error}</p>{/if}
 
     <div class="actions">
-      <span class="muted" role="status">{work === "reading" ? "Reading the rows again…" : work === "checking" ? "Asking the server…" : ""}</span>
+      <span class="muted" role="status">{work === "reading" ? "Reading the rows again…" : work === "checking" ? "Asking the server…" : look ? "The rows were read again. Look at what is new above, then export them." : ""}</span>
       <button type="button" onclick={close}>Cancel</button>
       {#if missing?.again && missing.rows}
         <button type="button" onclick={() => start(false)}>Export {loaded}</button>

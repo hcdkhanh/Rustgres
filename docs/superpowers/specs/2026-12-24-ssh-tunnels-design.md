@@ -39,6 +39,8 @@ With a tunnel, the database's host and port are **as seen from the SSH server**.
 - Keys: Ed25519, ECDSA and RSA, in the formats of OpenSSH, PEM and PuTTY. RSA
   signs with SHA-2 only. DSA keys, and servers that know nothing newer than
   SHA-1, are refused.
+- Two old kinds of encrypted PEM file cannot be read: ECDSA keys that begin with
+  `BEGIN EC PRIVATE KEY`, and RSA keys encrypted with anything but AES-128.
 - A key is read before anything is sent. A missing or wrong passphrase is
   therefore reported at once, and does not count as a failed login.
 - Many servers ask for the password as a question. Rustgres answers one hidden
@@ -72,6 +74,15 @@ connection. The SSH connection opens with the first of them and closes after the
 last. Test always opens its own. One for each tab would survive the loss of
 another, but every new tab would cost a login, and servers limit those.
 
+A channel receives at most 512 KB before its tab reads any of it. So a tab that
+nobody reads holds up neither the others nor the memory.
+
+A channel that is given up while the SSH server still tries to reach the database
+keeps the connection open until the server answers. The library cannot take the
+request back. At most 16 such requests wait at once. After three minutes without
+an answer the connection gets no new channels, and whoever needs one gets a new
+connection.
+
 **When it drops,** each tab behaves as it does today when the network fails:
 
 - An open transaction is rolled back, and the tab says so once before it runs
@@ -81,12 +92,19 @@ another, but every new tab would cost a login, and servers limit those.
 - An import is undone. If Postgres was saving at that moment, the answer says
   that nobody can know how it ended.
 
-**Time limits.** 10 seconds for each SSH server, and 10 seconds for Postgres
-behind it. After 15 seconds of silence Rustgres asks for a sign of life. After
-three without an answer the connection counts as lost, about a minute in all.
+**Time limits.** 10 seconds to open a private key, 10 seconds for each SSH
+server, and 10 seconds for Postgres behind it. After 15 seconds of silence
+Rustgres asks for a sign of life. After three without an answer the connection
+counts as lost, about a minute in all. A server can also go on talking and answer
+nothing any more. So it is asked once a minute in any case, and has three minutes
+to answer.
 
 **Stopping a statement** needs a second connection to Postgres. The `Canceller`
 in `pg/connect.rs` opens it as a second channel, or directly without a tunnel.
+Through a tunnel it also waits until Postgres has the request. A late request can
+still stop the next statement of the tab: a statement that ends by itself does
+not wait for it, and neither does the next one. That is so without a tunnel too,
+and a change of its own will end it for both.
 
 **TLS to Postgres** works as before, inside the tunnel. `verify-full` compares
 the certificate with the database's host, never with the SSH host. If the
@@ -104,12 +122,21 @@ variables, the approved key among them. A saved connection does the same.
 | Name not found | The SSH server `bastion` was not found. |
 | Refused | Nothing answers at `bastion:22`. |
 | Silence | `bastion:22` did not answer in 10 seconds. |
+| Something else answers | `bastion:22` closed the connection. Is it an SSH server? |
 | No common method | The SSH server only offers methods that are no longer safe. |
 | Key changed | The key of `bastion:22` has changed. No login was sent. |
+| Passphrase missing | The private key needs its passphrase. |
+| Passphrase wrong | The passphrase does not open the private key. |
+| Key file not readable | This is not a private key that Rustgres can read. |
+| Key too costly | Opening this private key would take too much time or memory. Encrypt it again with the usual settings. |
+| Key takes too long | Opening the private key took more than 10 seconds. |
+| Old encrypted PEM file | The private key is encrypted in an old way. Convert it with: `ssh-keygen -p -f <file>` |
 | Login refused | The SSH server refused the login of `ana`. It accepts: key. |
+| A code or a second login wanted | The SSH server asks for more than a key or a password. Rustgres does not support that. |
 | Forwarding forbidden | The SSH server does not allow connections to `db:5432`. |
 | Database not reached | The SSH server could not reach `db:5432`: the name is wrong, or nothing answers there. |
 | Database refused | The message of Postgres, as today |
+| Lost | The SSH connection to `bastion:22` was lost. |
 
 Messages never hold a key, passphrase or password, nor free text that the SSH
 server sent. With jump hosts, they name the server that failed.
@@ -166,22 +193,50 @@ secrets of another.
 
 ## Costs
 
-The expected values are rough guesses. Step 2 begins by measuring them.
+Measured on 2026-12-25 at the beginning of step 2, on an amd64 PC with Docker
+Desktop that was busy with other work.
 
-| | Now | Expected | Limit |
+| | Before | With `russh` | Limit |
 |---|---|---|---|
-| Image, compressed | 4.3 MB | 5 to 6 MB | 20 MB |
-| Memory without a tunnel | 3 MB | Unchanged | 30 MB |
-| Memory for each tab in a tunnel | | Up to 2 MB of unread data | 60 MB in all |
-| First page load | 278 KB | 1 KB more | 300 KB |
-| Clean build | | 1 to 2 minutes longer | |
+| Image for amd64, compressed | 4.45 MB | 5.20 MB | 20 MB |
+| Program for arm64, compressed | 4.13 MB | 4.79 MB | |
+| Memory when idle, without a tunnel | 1.43 MB | 1.51 MB | 30 MB |
+| First page load, only expected: it changes in step 4 | 278 KB | 1 KB more | 300 KB |
+| Clean build for amd64 | 143 and 174 s | 249 and 178 s | |
+| Program for arm64, cross-compiled | 228 s | 310 s | |
+| Packages in `Cargo.lock` | 184 | 279 | |
+
+What a build on an arm64 computer takes is only known after the first run of CI.
+
+**What a channel may receive in advance.** One tab does not read a large export.
+Another exports 200 MB, on a fast line:
+
+| At most | Memory of the tab that does not read | Export of 200 MB |
+|---|---|---|
+| 2 MB, as in `russh` | 2.6 MB | 3.1 to 4.2 s |
+| 1 MB | 1.6 MB | 2.4 to 2.8 s |
+| **512 KB, chosen** | 1 MB, and ten such tabs 9.5 to 11.2 MB | 1.9 to 2.3 s |
+| 256 KB | 0.7 MB | 2.4 to 2.5 s |
+| Without a tunnel | | 1.4 to 1.8 s |
+
+- Measured: a statement in another tab took 2 to 3 ms, and 1 ms without a tunnel.
+  Stopping it took 2 to 4 ms. Ten exports that nobody read changed neither.
+- Calculated, not measured: on a slow line a tab waits for the answer to every
+  512 KB. With 50 ms for the way there and back, that allows about 10 MB/s.
+- Measured: each closed channel leaves 0.8 KB in the library until the tunnel
+  ends ([#865](https://github.com/Eugeny/russh/issues/865)). That is 0.8 MB after
+  1,000 stopped statements.
+- Measured: a connection without any traffic was alive after 75 minutes. A line
+  that was only silent counted as lost after 60 seconds, also while an import
+  could write nothing more.
 
 - `russh` brings several dozen more packages. It can use `aws-lc-rs`, which
   Rustgres already builds for both processors, so no new C compiler or library is
   needed. Compression, SHA-1 key exchange and old ciphers are left out.
 - `russh` changes quickly. It has published security advisories in every month
   since July, and new versions often break older code. Expect an update every few
-  weeks. This is the largest lasting cost of the feature.
+  weeks. This is the largest lasting cost of the feature. CI fails on a known
+  advisory.
 - Version 0.67.1, of 2026-12-22, is the least that will do. Before it, one tab
   that nobody reads could hold up all others in the same SSH connection.
 

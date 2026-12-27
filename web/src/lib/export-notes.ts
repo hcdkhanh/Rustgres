@@ -62,6 +62,9 @@ const CASTABLE = /^(money|reg(class|type|proc|procedure|oper|operator|collation|
  * only says it earlier. See `fit_a_script` in `pg/event.rs`.
  */
 export function refusal(format: Format, { columns, styles }: Result): string | null {
+  if (!columns.length && !["csv", "json", "jsonl"].includes(format)) {
+    return "A result without columns can be exported only as CSV, JSON or JSONL.";
+  }
   if (!isScript(format)) return null;
   if (styles?.date || styles?.interval) {
     const change = [styles.date && "SET DateStyle = 'ISO';", styles.interval && "SET IntervalStyle = 'postgres';"].filter(Boolean);

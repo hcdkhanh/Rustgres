@@ -37,6 +37,8 @@ export const app = $state({
   theme: readTheme(),
   /** A message about something that needs attention. */
   notice: null as string | null,
+  /** What went wrong with exported files. Other messages do not replace it. */
+  fileNotice: null as string | null,
   question: null as Question | null,
   palette: null as null | "commands" | "history" | "tables",
 });
@@ -64,7 +66,12 @@ export function setTheme(theme: Theme) {
   report(api("PUT", "/settings/theme", { value: app.theme }));
 }
 
-whenLoggedOut(() => (app.loggedIn = false));
+function showLogin() {
+  // It would lie over the login.
+  app.exportPanel = null;
+  app.loggedIn = false;
+}
+whenLoggedOut(showLogin);
 
 /** Work to finish before the workspace is shown. */
 export const whenEntering: (() => Promise<void>)[] = [];
@@ -145,5 +152,5 @@ export function askWith(question: Omit<Question, "answer">): Promise<{ yes: bool
 
 export async function logOut() {
   await api("POST", "/logout");
-  app.loggedIn = false;
+  showLogin();
 }

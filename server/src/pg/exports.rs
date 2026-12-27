@@ -7,10 +7,7 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
-use tokio::{
-    sync::watch,
-    time::{Instant, sleep_until},
-};
+use tokio::{sync::watch, time::Instant};
 
 /// How long a download has to begin.
 pub const BEGIN_WITHIN: Duration = Duration::from_secs(30);
@@ -138,22 +135,18 @@ impl Exports {
         }
     }
 
-    /// Waits until an export has ended. When its download does not begin in time, that ends it.
-    pub async fn end(&self, key: &str) -> Result<Exported, NotBegun> {
-        let (end, until) = {
-            let mut kept = self.lock();
-            let export = kept.get(key).ok_or(NotBegun::Unknown)?;
-            (export.end.clone(), export.until)
-        };
-        tokio::select! {
-            biased;
-            exported = ended(end.clone()) => return Ok(exported),
-            () = sleep_until(until) => {}
-        }
-        if let Some(export) = self.lock().get(key) {
+    /// How an export ended, or nothing while it goes on. When its download did not begin in time,
+    /// that ends it.
+    pub fn end(&self, key: &str) -> Result<Option<Exported>, NotBegun> {
+        let mut kept = self.lock();
+        let export = kept.get(key).ok_or(NotBegun::Unknown)?;
+        if Instant::now() >= export.until {
             export.give_up(&self.late());
         }
-        Ok(ended(end).await)
+        // In this order, because it can end in between.
+        let without_a_word = export.end.has_changed().is_err();
+        let ended = export.end.borrow().clone();
+        Ok(ended.or_else(|| without_a_word.then(stopped)))
     }
 
     /// Ends the exports whose downloads have not begun, and counts one more stop.

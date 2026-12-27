@@ -75,7 +75,7 @@ pub async fn save(
         id,
         connection_id: form.connection_id,
         title: form.title,
-        sql: form.sql,
+        sql: form.sql.into(),
         position: form.position,
         revision: form.revision,
     };
@@ -456,13 +456,16 @@ async fn send_file(session: Arc<Session>, download: Download) -> Result<Response
     Ok((headers, Body::from_stream(parts)).into_response())
 }
 
-/// Waits for an export to end, and says how.
+/// Says how an export ended, or `null` while it goes on.
+///
+/// It does not wait. Browsers open only six connections to a server that speaks HTTP/1.1, and each
+/// download has one already.
 pub async fn export_end(
     State(app): State<AppState>,
     Path((id, key)): Path<(String, String)>,
-) -> Result<Json<Exported>> {
+) -> Result<Json<Option<Exported>>> {
     let session = app.sessions.get(&id).ok_or_else(|| not_begun(NotBegun::Unknown))?;
-    Ok(Json(session.export_end(&key).await.map_err(not_begun)?))
+    Ok(Json(session.export_end(&key).map_err(not_begun)?))
 }
 
 /// Direct results are held only by the browser, which sends them back to be written.
@@ -634,7 +637,7 @@ impl Recorder {
                 };
                 self.record(status, |entry| {
                     entry.ms = Some(*ms as i64);
-                    entry.error = Some(error.message.clone());
+                    entry.error = Some(error.message.clone().into());
                 });
             }
             _ => {}
@@ -645,7 +648,7 @@ impl Recorder {
         let Some(sql) = self.running.take() else { return };
         let mut entry = NewHistory {
             connection_id: self.connection_id.clone(),
-            sql,
+            sql: sql.into(),
             ms: None,
             rows: None,
             rows_partial: false,

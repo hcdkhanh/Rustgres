@@ -24,7 +24,7 @@
   const { onfocus, back } = wayBack();
 
   function dismiss() {
-    app.notice = null;
+    app.notice = app.fileNotice = null;
     back();
   }
 
@@ -34,16 +34,6 @@
       return (await load(() => import("./components/Settings.svelte"))).default;
     } catch (e) {
       app.settings = null;
-      app.notice = errorText(e);
-    }
-  }
-
-  /** As above. */
-  async function loadExportPanel() {
-    try {
-      return (await load(() => import("./components/ExportPanel.svelte"))).default;
-    } catch (e) {
-      app.exportPanel = null;
       app.notice = errorText(e);
     }
   }
@@ -68,9 +58,9 @@
   </div>
 {/if}
 
-{#if app.notice}
+{#if app.fileNotice || app.notice}
   <div class="notice" role="alert">
-    <span>{app.notice}</span>
+    <span>{[app.fileNotice, app.notice].filter(Boolean).join("\n\n")}</span>
     <button class="icon" aria-label="Dismiss" {onfocus} onclick={dismiss}><Icon name="close" /></button>
   </div>
 {/if}
@@ -87,7 +77,8 @@
   {/await}
 {/if}
 {#if app.exportPanel}
-  {#await loadExportPanel() then ExportPanel}
+  <!-- `openExportPanel` has downloaded it. -->
+  {#await import("./components/ExportPanel.svelte") then { default: ExportPanel }}
     <ExportPanel {...app.exportPanel} />
   {/await}
 {/if}

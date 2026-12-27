@@ -3,7 +3,7 @@ import {
   app, ask, currentConnection, logOut, nextTheme, refreshConnections, report, selectConnection,
 } from "./app.svelte";
 import { catalog } from "./catalog.svelte";
-import { exportResult } from "./export";
+import { exportResult, openExportPanel } from "./export";
 import { history } from "./history.svelte";
 import { layout, showSidebar, toggleResults, toggleTree } from "./layout.svelte";
 import { currentStatement, format, run, runAll } from "./run.svelte";
@@ -99,7 +99,7 @@ const WORKSPACE: Command[] = [
   { id: "export-json", title: "Export JSON", enabled: rows, run: () => report(exportResult(tabs.active!, "json")) },
   {
     id: "export", title: "Export…", enabled: () => rows() && !tabs.active!.exporting,
-    run: () => (app.exportPanel = { tab: tabs.active!, result: tabs.active!.shown! }),
+    run: () => report(openExportPanel({ tab: tabs.active!, result: tabs.active!.shown! })),
   },
   { id: "copy", title: "Copy selected cells", shortcut: "Ctrl+C", within: "grid", enabled: () => !!grid(), run: () => grid()!.copy() },
   { id: "copy-row", title: "Copy selected rows", enabled: () => !!grid(), run: () => grid()!.copyRow() },

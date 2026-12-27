@@ -1,6 +1,7 @@
 import type { Page } from "@playwright/test";
 import { expect, login, PASSWORD, server, test } from "./fixtures";
 import { button, editor } from "./helpers";
+import { gate } from "./importing";
 
 test("a wrong password is explained beside the field", async ({ page, backend }) => {
   void backend;
@@ -29,6 +30,92 @@ test("a pasted address fills the form, which tests and saves", async ({ page, ba
   await page.getByRole("button", { name: "Save and connect" }).click();
   await expect(page.getByRole("combobox", { name: "Connection" })).toContainText(backend.database);
 });
+
+const reading = "**/connections/parse-url";
+
+test("saving right after pasting an address waits until it is read", async ({ page, backend }) => {
+  await login(page);
+  const { open, opened } = gate();
+  await page.route(reading, async (route) => {
+    await opened;
+    await route.continue();
+  });
+  await page.getByLabel("Address").fill(
+    `postgres://${server.user}:${server.password}@${server.host}:${server.port}/${backend.database}?sslmode=disable`,
+  );
+  await button(page, "Save and connect").click();
+  await expect(page.getByRole("status")).toHaveText("Connecting…");
+  await expect(page.getByLabel("Database")).toHaveAccessibleDescription("");
+  open();
+  await expect(page.getByRole("combobox", { name: "Connection" })).toContainText(backend.database);
+});
+
+test("a wrong address is not saved as the one before it", async ({ page, backend }) => {
+  await login(page);
+  const { open, opened } = gate();
+  await page.route(reading, async (route) => {
+    if (route.request().postDataJSON().url === "http://wrong") await opened;
+    await route.continue();
+  });
+  const address = page.getByLabel("Address");
+  await address.fill(
+    `postgres://${server.user}:${server.password}@${server.host}:${server.port}/${backend.database}?sslmode=disable`,
+  );
+  await expect(page.getByLabel("Database")).toHaveValue(backend.database);
+  await address.fill("http://wrong");
+  await button(page, "Save and connect").click();
+  await expect(page.getByRole("status")).toHaveText("Connecting…");
+  open();
+  await expect(address).toHaveAttribute("aria-invalid", "true");
+  await expect(button(page, "Save and connect")).toBeEnabled();
+  await expect(address).toBeFocused();
+  // Whoever saves with the error in view means the fields.
+  await button(page, "Save and connect").click();
+  await expect(page.getByRole("combobox", { name: "Connection" })).toContainText(backend.database);
+});
+
+test("an address that is replaced while saving waits is not saved", async ({ page, backend }) => {
+  await login(page);
+  const [first, second] = [gate(), gate()];
+  await page.route(reading, async (route) => {
+    await (route.request().postDataJSON().url === "postgres://ana@db/old" ? first : second).opened;
+    await route.continue();
+  });
+  const address = page.getByLabel("Address");
+  await address.fill("postgres://ana@db/old");
+  await button(page, "Save and connect").click();
+  await address.fill(
+    `postgres://${server.user}:${server.password}@${server.host}:${server.port}/${backend.database}?sslmode=disable`,
+  );
+  first.open();
+  await page.waitForResponse((r) => r.url().endsWith("/parse-url"));
+  await expect(page.getByLabel("Database")).toHaveAccessibleDescription("");
+  second.open();
+  await expect(page.getByRole("combobox", { name: "Connection" })).toContainText(backend.database);
+});
+
+for (const [kind, old] of [["one", "postgres://ana@db/old"], ["a wrong one", "http://old"]] as const) {
+  test(`only the last address counts, when ${kind} from before is read later`, async ({ page, backend }) => {
+    void backend;
+    await login(page);
+    const { open, opened } = gate();
+    await page.route(reading, async (route) => {
+      if (route.request().postDataJSON().url === old) await opened;
+      await route.continue();
+    });
+    const address = page.getByLabel("Address");
+    await address.fill(old);
+    await address.fill("postgres://ana@db/new");
+    await expect(page.getByLabel("Database")).toHaveValue("new");
+    const late = page.waitForResponse((r) => r.url().endsWith("/parse-url") && r.request().postDataJSON().url === old);
+    open();
+    await (await late).finished();
+    // What the page does with an answer is done before it draws again.
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => setTimeout(done))));
+    await expect(page.getByLabel("Database")).toHaveValue("new");
+    await expect(address).toHaveAccessibleDescription(/^Paste an address/);
+  });
+}
 
 test("problems are shown and nothing is saved", async ({ page, backend }) => {
   await login(page);
