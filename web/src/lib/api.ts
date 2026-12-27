@@ -17,12 +17,22 @@ export interface PgFail {
 export interface Column {
   name: string;
   typeName: string;
+  /** Only in a table tab: what gives a new row its value. */
+  fill?: "generated" | "identity" | "sequence";
+  /** Why another Postgres could misread its values in a script. */
+  depends?: "money" | "names" | "floats";
+}
+
+/** How the session writes dates and intervals, where another Postgres could misread them. */
+export interface Styles {
+  date?: string;
+  interval?: string;
 }
 
 export type StreamEvent =
   | { type: "table"; editable: boolean; reason: string | null; meta: TableMeta }
   | { type: "statement"; index: number; start: number; end: number; sql: string; ddl: boolean }
-  | { type: "columns"; index: number; resultId?: number; limit?: number; columns: Column[] }
+  | { type: "columns"; index: number; resultId?: number; limit?: number; columns: Column[]; styles?: Styles }
   | { type: "done"; index: number; rows: number; ms: number; end: End; open: boolean }
   | { type: "notice"; severity: string; message: string }
   | { type: "failed"; index: number; error: PgFail; ms: number }
@@ -118,24 +128,32 @@ export async function api<T = void>(method: string, path: string, body?: unknown
   }
 }
 
-/** Reads a streamed reply, one JSON value per line, as it arrives. */
+/**
+ * Reads a streamed reply, one JSON value per line, as it arrives. The server ends every one with the state
+ * of the transaction. Without that it broke off, and fails here, so that no reader takes a part for the whole.
+ */
 export async function* readEvents(response: Response): AsyncGenerator<StreamItem> {
-  if (!response.body) return;
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  const reader = response.body?.pipeThrough(new TextDecoderStream()).getReader();
   let rest = "";
+  let last: StreamItem | undefined;
+  const parse = (line: string) => (last = JSON.parse(line) as StreamItem);
+  const brokeOff = () => wordless(response.status);
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = (await reader?.read().catch(() => Promise.reject(brokeOff()))) ?? { done: true };
       if (done) break;
       const lines = (rest + value).split("\n");
       rest = lines.pop() ?? "";
-      for (const line of lines) if (line) yield JSON.parse(line);
+      for (const line of lines) if (line) yield parse(line);
     }
-    if (rest) yield JSON.parse(rest);
+    if (rest) yield parse(rest);
+  } catch (e) {
+    throw e instanceof SyntaxError ? brokeOff() : e;
   } finally {
     // Leaving the loop early stops the work on the server.
-    reader.cancel().catch(() => {});
+    reader?.cancel().catch(() => {});
   }
+  if (!last || Array.isArray(last) || last.type !== "tx") throw brokeOff();
 }
 
 export function errorText(e: unknown): string {

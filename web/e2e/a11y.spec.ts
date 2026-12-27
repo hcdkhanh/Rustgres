@@ -1,7 +1,7 @@
 import AxeBuilder from "@axe-core/playwright";
 import type { Page } from "@playwright/test";
 import { expect, login, test } from "./fixtures";
-import { button, menuItem, run, treeItem } from "./helpers";
+import { button, expire, exportPanel, menuItem, run, treeItem } from "./helpers";
 import {
   ended, field, forget, give, importButton, openImport, reviewButton, screen, target,
 } from "./importing";
@@ -125,6 +125,28 @@ for (const theme of ["dark", "light"] as const) {
     await page.keyboard.press("Enter");
     await expect(page.getByRole("heading", { name: "Connections" })).toBeVisible();
     await check(page, "connections");
+  });
+
+  test(`the export panel has none either in the ${theme} theme`, async ({ workspace: page, backend }) => {
+    await page.emulateMedia({ colorScheme: theme, reducedMotion: "reduce" });
+    await run(page, "select 1::money as price, g as n from generate_series(1, 2000) g");
+    const panel = await exportPanel(page);
+    await check(page, "export as CSV");
+    await panel.getByRole("radio", { name: "INSERT" }).check();
+    await expect(panel).toContainText("“price”");
+    await page.keyboard.press("Enter");
+    await expect(panel.getByLabel("Schema")).toBeFocused();
+    await check(page, "export as a script without a table");
+    await panel.getByLabel("Schema").fill("public");
+    await panel.getByLabel("Table").fill("t");
+    await page.keyboard.press("Enter");
+    await expect(panel.getByRole("alert")).toBeVisible();
+    await check(page, "export that is refused");
+    await expire(backend);
+    await panel.getByRole("radio", { name: "Markdown" }).check();
+    await page.keyboard.press("Enter");
+    await expect(button(page, "Read again and export")).toBeVisible();
+    await check(page, "export of an expired result");
   });
 
   test(`importing a file has none either in the ${theme} theme`, async ({ workspace: page, backend }) => {

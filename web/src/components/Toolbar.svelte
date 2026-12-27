@@ -1,6 +1,7 @@
 <script lang="ts">
   import { report } from "../lib/app.svelte";
   import { explain, shortcutText } from "../lib/commands";
+  import { wayBack } from "../lib/focus.svelte";
   import { openMenu } from "../lib/menu.svelte";
   import { format, run, runAll } from "../lib/run.svelte";
   import { saved } from "../lib/saved.svelte";
@@ -8,6 +9,13 @@
   import Icon from "./Icon.svelte";
 
   let { tab }: { tab: Tab } = $props();
+
+  const { onfocus, back } = wayBack();
+
+  function stop() {
+    report(tab.cancel());
+    back();
+  }
 
   const empty = $derived(!tab.sql.trim());
   const busy = $derived(tab.running || tab.loading || tab.exporting);
@@ -20,7 +28,7 @@
   <button title="Run everything ({shortcutText('Ctrl+Shift+Enter')})" disabled={tab.running || empty} onclick={() => runAll(tab)}>
     <Icon name="forward" />Run all
   </button>
-  <button title="Stop (Esc)" disabled={!busy} onclick={() => report(tab.cancel())}><Icon name="stop" />Stop</button>
+  <button title="Stop (Esc)" disabled={!busy} {onfocus} onclick={stop}><Icon name="stop" />Stop</button>
   <span class="line"></span>
   <button class="quiet" title="Format ({shortcutText('Ctrl+Shift+F')})" disabled={empty} onclick={() => report(format(tab))}>
     <Icon name="format" />Format
