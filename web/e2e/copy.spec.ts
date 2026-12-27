@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import type { Page } from "@playwright/test";
-import { expect, login, test as base, type Backend } from "./fixtures";
+import { expect, PASSWORD, test as base, type Backend } from "./fixtures";
 import { button, cell, cells, editor, menuItem, run, status, treeItem } from "./helpers";
 
 // What is copied is complete, or nothing is.
@@ -331,7 +331,9 @@ test("the remark about a copy is dismissed alone, and is gone after the next log
   await command(page, "log out");
   await expect(page.getByLabel("Password")).toBeVisible();
   await expect(page.getByText("Copied without")).toHaveCount(0);
-  await login(page);
+  // The page stays the same one, or it would forget everything.
+  await page.getByLabel("Password").fill(PASSWORD);
+  await button(page, "Log in").click();
   await expect(button(page, "Refresh all schemas")).toBeVisible();
   await expect(remark).toHaveCount(1);
   await expect(remark).toHaveText("");
@@ -447,10 +449,10 @@ const CUT: Record<string, (whole: string) => string> = {
 
 for (const [what, address, format] of [
   ["a CSV text", "**/api/export", "copy as csv"],
-  ["the long values", "**/cells", "copy selected cells"],
+  ["long values", "**/cells", "copy selected cells"],
   ["a page of rows", /\/rows\?offset=500$/, "copy selected cells"],
 ] as const) {
-  test(`nothing is copied when ${what} comes without its end`, async ({ workspace: page }) => {
+  test(`nothing is copied when the end of ${what} is missing`, async ({ workspace: page }) => {
     await run(page, `select g as n, repeat('x', case when g = 1 then ${LONG} else 1 end) as body from generate_series(1, 1200) g`);
     await selectAll(page, 1200);
     for (const cut of Object.values(CUT)) {
@@ -476,7 +478,9 @@ test("a query that was stopped before its first row does not count as one withou
   await page.keyboard.press("Control+Enter");
   await expect(page.getByRole("columnheader", { name: /^late/ })).toBeVisible();
   await button(page, "Stop").click();
-  await expect(alert(page).or(page.getByText("The statement was cancelled.")).first()).toBeVisible();
+  // The message about the statement is there a moment before the end of the run.
+  await expect(page.getByText("The statement was cancelled.").first()).toBeVisible();
+  await expect(status(page)).not.toContainText("Running");
   await page.getByRole("tab", { name: /^Result/ }).click();
   await command(page, "copy as csv");
   await expect(alert(page)).toHaveText("Nothing was copied. The query was stopped before all of its rows were here.");
@@ -557,7 +561,7 @@ test("CSV and JSON are the text of the exported file", async ({ workspace: page 
     from generate_series(1, 300) g`);
   for (const format of ["CSV", "JSON"]) {
     const waiting = page.waitForEvent("download");
-    await button(page, `Export ${format}`).click();
+    await command(page, `export ${format}`);
     const file = (await readFile(await (await waiting).path(), "utf8")).replaceAll("\r\n", "\n");
     await selectAll(page, 300);
     await cells(page).first().click({ button: "right" });
