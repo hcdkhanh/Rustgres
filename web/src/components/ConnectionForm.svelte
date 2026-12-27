@@ -2,7 +2,9 @@
   import { tick } from "svelte";
   import { api, ApiFail, errorText, type Connection, type ConnectionFields } from "../lib/api";
   import { app, refreshConnections } from "../lib/app.svelte";
-
+  import { catalog } from "../lib/catalog.svelte";
+  import { load } from "../lib/load";
+  import { confirmedKey, keyQuestion, needsKey, sshBody, sshFields, sshProblems, type KeyQuestion, type SshProblems } from "../lib/ssh";
   import Brand from "./Brand.svelte";
 
   let { editing }: { editing: Connection | null } = $props();
@@ -22,16 +24,37 @@
   );
   let address = $state("");
   let addressError = $state("");
-  let errors = $state<Partial<Record<"host" | "port" | "database" | "user", string>>>({});
+  let errors = $state<Partial<Record<"host" | "port" | "database" | "user" | "password", string>>>({});
   let failure = $state<ApiFail | null>(null);
   let success = $state("");
   let busy = $state(false);
   let form: HTMLFormElement;
   let first = $state<HTMLInputElement>();
 
+  // svelte-ignore state_referenced_locally
+  const savedSsh = editing?.ssh;
+  /** Whether the database is reached through an SSH server. What was written about it stays when this is turned off. */
+  let tunnel = $state(!!savedSsh);
+  let ssh = $state(sshFields(savedSsh));
+  let sshErrors = $state<SshProblems>({});
+  /** The last key that was confirmed here. It counts only for the address that showed it. */
+  let confirmed = $state.raw<KeyQuestion | null>(null);
+  /** The question whether a key is the right one, with what goes on after a yes. */
+  let asked = $state.raw<{ key: KeyQuestion; error: ApiFail; again: () => void } | null>(null);
+  let switched = $state<HTMLInputElement>();
+  /** Counts up to download the fields once more. */
+  let downloads = $state(0);
+  const download = (_attempt: number) => load(() => import("./SshFields.svelte"));
+
+  const sent = () => ({ ...fields, ssh: tunnel ? sshBody(ssh, confirmed) : null });
+  /** A key that was confirmed here and not saved yet, or else the saved one. */
+  const known = $derived(confirmedKey(ssh, confirmed) ?? (needsKey(ssh, savedSsh, null) ? null : savedSsh!.approved));
+
   $effect(() => first?.focus());
 
-  const refusedLocally = $derived(failure?.pg?.kind === "refused" && LOCAL.includes(fields.host.trim()));
+  /** What Rustgres itself connects to. */
+  const near = $derived(tunnel ? ssh : fields);
+  const refusedLocally = $derived(failure?.pg?.kind === "refused" && LOCAL.includes(near.host.trim()));
 
   /** The server reads the address, which can take a while. Says whether it could be read. */
   let reading: Promise<boolean> | undefined;
@@ -81,7 +104,8 @@
     if (!(fields.port >= 1 && fields.port <= 65535)) errors.port = "Enter a port from 1 to 65535.";
     if (!fields.database.trim()) errors.database = "Enter the database.";
     if (!fields.user.trim()) errors.user = "Enter the user.";
-    if (Object.keys(errors).length === 0) return true;
+    sshErrors = tunnel ? sshProblems(ssh, savedSsh) : {};
+    if (Object.keys({ ...errors, ...sshErrors }).length === 0) return true;
     await focusProblem();
     return false;
   }
@@ -90,30 +114,64 @@
     failure = null;
     success = "";
     if (busy) return;
+    const pressed = document.activeElement as HTMLElement | null;
     busy = true;
     try {
       if ((await addressIsRead()) && (await isComplete())) await work();
     } catch (e) {
-      failure = e instanceof ApiFail ? e : new ApiFail(0, "unknown", errorText(e));
+      const error = e instanceof ApiFail ? e : new ApiFail(0, "unknown", errorText(e));
+      const key = keyQuestion(error);
+      // Without the fields there is no dialog either, and the message says enough.
+      if (key && form.querySelector("#ssh-host")) {
+        // The dialog gives the focus back to what has it now. A button that is disabled cannot have it.
+        busy = false;
+        await tick();
+        pressed?.focus();
+        asked = { key, error, again: () => void attempt(work) };
+        return;
+      }
+      failure = error;
+      await enterAgain(error);
     } finally {
       busy = false;
     }
   }
 
+  /** Marks the secrets that the server does not use for what was changed. */
+  async function enterAgain({ body }: ApiFail) {
+    const { enterAgain = [] } = (body ?? {}) as { enterAgain?: string[] };
+    if (enterAgain.includes("password")) errors.password = "Enter the password again.";
+    if (enterAgain.includes("ssh")) sshErrors.secret = "Enter it again.";
+    if (enterAgain.length) await focusProblem();
+  }
+
+  function answer(yes: boolean) {
+    const { key, error, again } = asked!;
+    asked = null;
+    if (!yes) return void (failure = error);
+    confirmed = key;
+    again();
+  }
+
   async function check() {
-    const body = { ...fields, id: editing?.id };
+    const body = { ...sent(), id: editing?.id };
     const { version } = await api<{ version: string }>("POST", "/connections/test", body);
-    success = `Connected to Postgres ${version}`;
+    const unsaved = editing && tunnel && confirmedKey(ssh, confirmed);
+    success = `Connected to Postgres ${version}${unsaved ? ". Save the connection to keep the new key." : ""}`;
   }
 
   const save = () =>
     attempt(async () => {
       if (editing) {
-        await api("PUT", `/connections/${editing.id}`, fields);
+        // Only a test can ask whether the key of an SSH server is the right one.
+        if (tunnel && needsKey(ssh, savedSsh, confirmed)) await check();
+        await api("PUT", `/connections/${editing.id}`, sent());
         await refreshConnections();
+        // What kept the schema tree from being read may be gone now.
+        if (catalog.error && editing.id === app.connectionId) void catalog.refresh();
       } else {
         await check();
-        const { id } = await api<Connection>("POST", "/connections", fields);
+        const { id } = await api<Connection>("POST", "/connections", sent());
         await refreshConnections(id);
       }
       app.form = null;
@@ -138,7 +196,9 @@
       aria-invalid={!!errors[key]}
       aria-describedby="{key}-error"
     />
-    <p id="{key}-error" class="error">{errors[key] ?? ""}</p>
+    <p id="{key}-error" class={errors[key] ? "error" : "muted"}>
+      {errors[key] ?? (key === "host" && tunnel ? "As seen from the SSH server. There, localhost means that server itself." : "")}
+    </p>
   </div>
 {/snippet}
 
@@ -199,10 +259,11 @@
         type="password"
         autocomplete="off"
         bind:value={() => fields.password ?? "", (value) => (fields.password = value)}
+        aria-invalid={!!errors.password}
         aria-describedby="password-help"
       />
-      <p id="password-help" class="muted">
-        {editing?.hasPassword && fields.password === null ? "Leave empty to keep the saved password." : ""}
+      <p id="password-help" class={errors.password ? "error" : "muted"}>
+        {errors.password ?? (editing?.hasPassword && fields.password === null ? "Leave empty to keep the saved password." : "")}
       </p>
     </div>
     <div class="field half">
@@ -248,6 +309,32 @@
       </div>
     {/if}
 
+    <div class="full">
+      <label class="choice">
+        <input type="checkbox" bind:this={switched} bind:checked={tunnel} aria-describedby="tunnel-help" />
+        Connect through SSH
+      </label>
+      <p id="tunnel-help" class="muted">For a database that only an SSH server can reach.</p>
+      {#if tunnel}
+        {#await download(downloads)}
+          <p class="muted">Loading…</p>
+        {:then { default: SshFields }}
+          <SshFields bind:ssh saved={savedSsh} problems={sshErrors} confirmed={known} asked={asked?.key ?? null} {answer} />
+        {:catch error}
+          <div class="message" role="alert">
+            <p class="error">{errorText(error)}</p>
+            <button
+              type="button"
+              onclick={() => {
+                downloads++;
+                switched?.focus();
+              }}>Try again</button
+            >
+          </div>
+        {/await}
+      {/if}
+    </div>
+
     <fieldset class="full">
       <legend>Colour</legend>
       {#each [null, ...COLORS] as color (color)}
@@ -283,14 +370,14 @@
         {#if failure.pg?.hint}<p>{failure.pg.hint}</p>{/if}
         {#if refusedLocally}
           <p>
-            Here, {fields.host.trim()} means the Rustgres container itself. To reach Postgres on your
+            Here, {near.host.trim()} means the Rustgres container itself. To reach {tunnel ? "an SSH server" : "Postgres"} on your
             computer, use {DOCKER_HOST}. On Linux, also start the container with
             <code>--add-host={DOCKER_HOST}:host-gateway</code>.
           </p>
           <button
             type="button"
             onclick={() => {
-              fields.host = DOCKER_HOST;
+              near.host = DOCKER_HOST;
               failure = null;
             }}>Use {DOCKER_HOST}</button
           >
