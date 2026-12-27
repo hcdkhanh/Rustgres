@@ -57,10 +57,10 @@
 
 ## Tasks
 
-- [ ] **1. Rules.** `lib/ssh.test.ts`, then `lib/ssh.ts` and the types in `lib/api.ts`.
-- [ ] **2. Fields.** Browser tests against the SSH server of `compose.test.yaml`, then `SshFields.svelte` and its place in `ConnectionForm.svelte`. The tests read the keys through `pg19tls`, which can see them.
-- [ ] **3. The question.** Unknown, changed, cancelled, and a key confirmed for another address.
-- [ ] **4. The way to the form** from tabs, the tree and imports.
-- [ ] **5. Access.** Keyboard alone, both themes, a small window, a failed download, axe.
-- [ ] **6. Documents.** `README.md`: how to connect, a key of its own that reaches one database only, no tunnel for `DATABASE_URL`. `SECURITY.md`, `ARCHITECTURE.md`, `ROADMAP.md`. CI starts `ssh` and `pg19tls` for the browser tests.
-- [ ] **7. Check.** Break each rule on purpose, full run, budgets.
+- [x] **1. Rules.** `lib/ssh.test.ts`, then `lib/ssh.ts` and the types in `lib/api.ts`.
+- [x] **2. Fields.** Browser tests against the SSH server of `compose.test.yaml`, then `SshFields.svelte` and its place in `ConnectionForm.svelte`. The tests read the keys through `pg19tls`, which can see them.
+- [x] **3. The question.** Unknown, changed, cancelled, and a key confirmed for another address.
+- [x] **4. The way to the form** from tabs, the tree and imports.
+- [x] **5. Access.** Keyboard alone, both themes, a small window, a failed download, axe.
+- [x] **6. Documents.** `README.md`: how to connect, a key of its own that reaches one database only, no tunnel for `DATABASE_URL`. `SECURITY.md`, `ARCHITECTURE.md`, `ROADMAP.md`. CI starts `ssh` and `pg19tls` for the browser tests.
+- [x] **7. Check.** Break each rule on purpose, full run, budgets.
