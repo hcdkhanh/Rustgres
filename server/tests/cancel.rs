@@ -35,7 +35,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, copy_bidirectional},
     net::{TcpListener, TcpStream, UnixListener, lookup_host},
-    sync::{Notify, mpsc, watch},
+    sync::{Notify, mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet, yield_now},
     time::{sleep, timeout},
 };
@@ -70,8 +70,9 @@ struct Between {
     /// How many of the next connections are held back until `let_go`.
     held: Arc<AtomicUsize>,
     go: Arc<Notify>,
-    /// Goes up when the connections that are open now have to stand still for ever.
+    /// Goes up when the connections that are open now have to stand still, until `thaw`.
     frozen: watch::Sender<usize>,
+    thawed: Arc<Notify>,
     /// Tells that something was sent on one of those.
     stuck: Arc<Notify>,
     /// What the silent ones asked for first.
@@ -93,10 +94,12 @@ impl Between {
             held: held.clone(),
             go: go.clone(),
             frozen: watch::Sender::new(0),
+            thawed: Arc::default(),
             stuck: Arc::default(),
             asked: asked.clone(),
         };
         let (freeze, stuck) = (between.frozen.clone(), between.stuck.clone());
+        let thawed = between.thawed.clone();
         tokio::spawn(async move {
             loop {
                 let (mut from, _) = listener.accept().await.unwrap();
@@ -113,20 +116,26 @@ impl Between {
                     continue;
                 }
                 let wait = held.try_update(Ordering::SeqCst, Ordering::SeqCst, less).is_ok();
-                let (host, go, stuck) = (host.clone(), go.clone(), stuck.clone());
+                let (host, go) = (host.clone(), go.clone());
+                let (stuck, thawed) = (stuck.clone(), thawed.clone());
                 let mut frozen = freeze.subscribe();
                 tokio::spawn(async move {
                     if wait {
                         go.notified().await;
                     }
                     let mut to = TcpStream::connect((host.as_str(), port)).await.unwrap();
-                    tokio::select! {
-                        _ = copy_bidirectional(&mut from, &mut to) => return,
-                        _ = frozen.changed() => {}
+                    loop {
+                        tokio::select! {
+                            _ = copy_bidirectional(&mut from, &mut to) => return,
+                            _ = frozen.changed() => {}
+                        }
+                        // Nothing means that it was closed.
+                        if !matches!(from.peek(&mut [0]).await, Ok(1)) {
+                            return;
+                        }
+                        stuck.notify_one();
+                        thawed.notified().await;
                     }
-                    let _ = from.readable().await;
-                    stuck.notify_one();
-                    pending().await
                 });
             }
         });
@@ -153,6 +162,10 @@ impl Between {
     /// Nothing arrives any more from the connections that are open now.
     fn freeze(&self) {
         self.frozen.send_modify(|times| *times += 1);
+    }
+
+    fn thaw(&self) {
+        self.thawed.notify_one();
     }
 
     fn let_go(&self) {
@@ -660,6 +673,116 @@ async fn a_statement_that_waits_for_an_unused_result_to_close_can_be_stopped() {
         assert_eq!(fail, not_run(FailKind::Rejected));
         assert!(!closing.is_finished());
         closing.abort();
+    })
+    .await;
+}
+
+/// What a stop has to end that comes while something is sent before the statement itself.
+#[derive(Clone, Copy, Debug)]
+enum Early {
+    Cancel,
+    Limit,
+    Leave,
+}
+
+/// Before a statement, the tab's open result is closed, and the statement is looked at. A request to
+/// stop that arrives when Postgres has nothing to do then has no effect.
+#[tokio::test]
+async fn a_stop_before_the_statement_itself_is_sent_is_enough() {
+    both(|db| async move {
+        let client = db.client().await;
+        let made = "create table kept(); create table written(a int);
+            create function writes() returns int language sql
+                as 'insert into written values (1) returning a'";
+        client.batch_execute(made).await.unwrap();
+        // What comes first, and the statement.
+        let scripts = [
+            ("select generate_series(1, 600)", "drop table kept"),
+            ("select 1", "drop table kept"),
+            ("select 1", "select writes()"),
+            ("begin", "drop table kept"),
+            ("begin", "select writes()"),
+            ("begin; select generate_series(1, 600)", "drop table kept"),
+            ("begin; select generate_series(1, 600)", "commit"),
+        ];
+        for (first, script) in scripts {
+            for early in [Early::Cancel, Early::Limit, Early::Leave] {
+                let what = format!("{first}, {script}, {early:?}");
+                let between = Between::new(db.clone(), SslMode::Disable).await;
+                let s = between.session().await;
+                run(&s, first).await.ok();
+                let tx = s.tx();
+                between.freeze();
+                let limit = matches!(early, Early::Limit).then_some(100);
+                if limit.is_some() {
+                    between.hold();
+                }
+                let events = start(&s, script, Options { timeout_ms: limit, ..Options::default() });
+                timeout(LATE, between.stuck.notified()).await.expect(&what);
+                let mut kept = Some(events);
+                match early {
+                    Early::Cancel => s.cancel().await.unwrap(),
+                    // It has been reached when the request comes.
+                    Early::Limit => {
+                        while between.held.load(Ordering::SeqCst) > 0 {
+                            sleep(Duration::from_millis(5)).await;
+                        }
+                        between.let_go();
+                    }
+                    Early::Leave => drop(kept.take()),
+                }
+                between.thaw();
+                if let Some(events) = kept {
+                    let (_, message) = timeout(LATE, failure(events)).await.expect(&what);
+                    let expected = match early {
+                        Early::Limit => "Stopped after 0.1 s, the time limit in Settings.",
+                        _ => "Cancelled before this statement ran.",
+                    };
+                    assert_eq!(message, expected, "{what}");
+                }
+                // The tab works, and a transaction is as it was.
+                let next = timeout(LATE, run(&s, "select to_regclass('kept')")).await;
+                assert_eq!(next.expect(&what).ok().rows(), [&json!(["kept"])], "{what}");
+                assert_eq!(s.tx(), tx, "{what}");
+                if tx == Tx::Open {
+                    run(&s, "commit").await.ok();
+                }
+                let written = client.query_one("select count(*) from written", &[]).await.unwrap();
+                assert_eq!(written.get::<_, i64>(0), 0, "{what}");
+            }
+        }
+    })
+    .await;
+}
+
+/// The same for a plan, which runs the statement when it is analyzed.
+#[tokio::test]
+async fn a_plan_that_is_stopped_early_is_not_made() {
+    both(|db| async move {
+        for first in ["select generate_series(1, 600)", "select 1", "begin"] {
+            for leaves in [false, true] {
+                let between = Between::new(db.clone(), SslMode::Disable).await;
+                let s = between.session().await;
+                run(&s, first).await.ok();
+                let tx = s.tx();
+                between.freeze();
+                let (browser, gone) = oneshot::channel::<()>();
+                let plan = tokio::spawn({
+                    let s = s.clone();
+                    async move { s.explain("select 1", true, async { drop(gone.await) }).await }
+                });
+                timeout(LATE, between.stuck.notified()).await.expect(first);
+                let browser = (!leaves).then_some(browser);
+                if browser.is_some() {
+                    s.cancel().await.unwrap();
+                }
+                between.thaw();
+                let fail = timeout(LATE, plan).await.expect(first).unwrap().unwrap_err();
+                assert_eq!(fail.message, "Cancelled before this statement ran.", "{first}");
+                run(&s, "select 1").await.ok();
+                assert_eq!(s.tx(), tx, "{first}");
+            }
+        }
     })
     .await;
 }

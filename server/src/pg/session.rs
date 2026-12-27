@@ -268,11 +268,7 @@ impl Session {
             () = self.requests.settled() => {}
             _ = stopped.wait_for(Option::is_some) => {}
         }
-        match *self.stopped.borrow() {
-            Some(Stopped::AfterMs(ms)) => return Err(PgFail::new(FailKind::Sql, too_long(ms))),
-            Some(_) => return Err(not_run()),
-            None => {}
-        }
+        self.not_stopped()?;
         // Then it is not stopped any more, and fails with the reason.
         if self.is_lost() {
             return Ok(());
@@ -290,6 +286,28 @@ impl Session {
             Some(Doubt::ForEver) if has_tx => Ok(()),
             Some(_) => Err(self.give_up(state).await),
         }
+    }
+
+    /// Fails when the work has been told to stop.
+    fn not_stopped(&self) -> Result<(), PgFail> {
+        match *self.stopped.borrow() {
+            Some(Stopped::AfterMs(ms)) => Err(PgFail::new(FailKind::Sql, too_long(ms))),
+            Some(_) => Err(not_run()),
+            None => Ok(()),
+        }
+    }
+
+    /// Belongs right before each statement of the user, after all that is sent before it. A request
+    /// to stop may have found Postgres with nothing to do, and then nothing else stops the work.
+    async fn still_wanted(&self) -> Result<(), PgFail> {
+        self.requests.settled().await;
+        self.not_stopped()
+    }
+
+    /// The same for a run, which nobody wants any more either when the browser has gone.
+    async fn still_wanted_by(&self, out: &Out) -> Result<(), Stop> {
+        self.still_wanted().await?;
+        if out.is_closed() { Err(Stop::Closed) } else { Ok(()) }
     }
 
     /// Closes a connection that could still get a request to stop, and returns what to say.
@@ -649,6 +667,7 @@ impl Session {
     ) -> Result<(), Stop> {
         let Statement { text, kind, .. } = statement;
         self.close_cursor(state).await?;
+        self.still_wanted_by(out).await?;
         let started = Instant::now();
         if !state.options.autocommit && self.tx() == Tx::Auto && opens_transaction(statement) {
             self.exec("BEGIN").await.map_err(|e| self.fail(e))?;
@@ -804,6 +823,15 @@ impl Session {
             }
         }
 
+        // Until here nothing of it has run.
+        if let Err(stop) = self.still_wanted_by(out).await {
+            if use_cursor && owns_tx {
+                self.roll_back().await;
+            } else if use_cursor {
+                self.clean_up(&format!("CLOSE {CURSOR}")).await.map_err(|e| self.fail(e))?;
+            }
+            return Err(stop);
+        }
         if !use_cursor {
             let result = self.direct(state, index, text, &columns, out).await;
             forward_notices(state, out).await?;
@@ -1269,6 +1297,7 @@ impl Session {
         loop {
             // In this order, because a cancel looks at `postgres_done` after it has said so.
             self.postgres_done.store(false, Ordering::SeqCst);
+            let client = self.client().await;
             if self.is_cancelled() {
                 return Ok(false);
             }
@@ -1276,8 +1305,7 @@ impl Session {
                 return Err(Stop::Closed);
             }
             let before = *rows;
-            let stream =
-                self.client().await.simple_query_raw(&fetch).await.map_err(|e| self.fail(e))?;
+            let stream = client.simple_query_raw(&fetch).await.map_err(|e| self.fail(e))?;
             let mut stream = pin!(stream);
             let mut wanted = true;
             while let Some(message) = stream.next().await {
@@ -1394,12 +1422,20 @@ impl Session {
         let prefix = if analyze { "EXPLAIN (ANALYZE, BUFFERS) " } else { "EXPLAIN " };
         // This protocol refuses text that holds several statements.
         let query = format!("{prefix}{}", statement.text);
+        let wanted = tokio::select! {
+            biased;
+            () = &mut gone => Err(not_run()),
+            wanted = self.still_wanted() => wanted,
+        };
         let work = async { self.client().await.query_typed(&query, &[]).await };
         let gone = async {
             gone.await;
             Stopped::ByUser
         };
-        let result = self.stop_when(gone, work).await;
+        let result = match wanted {
+            Ok(()) => Ok(self.stop_when(gone, work).await),
+            Err(fail) => Err(fail),
+        };
         if owns_tx {
             self.roll_back().await;
         } else {
@@ -1407,7 +1443,7 @@ impl Session {
                 self.set_tx(Tx::Failed);
             }
         }
-        let rows = result.map_err(|e| {
+        let rows = result?.map_err(|e| {
             let position = char_position(&e).map(|p| p.saturating_sub(prefix.len() as u32));
             let mut fail = self.fail(e);
             fail.position = position.map(|p| sql::utf16_offset(statement, p));
