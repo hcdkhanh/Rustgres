@@ -12,7 +12,10 @@ export const cellText = (cell: Cell): string =>
 export function displayText(cell: Cell, typeName: string, how: Pick<Preferences, "nullText" | "booleans" | "groupDigits">): string {
   if (cell === null) return how.nullText;
   const text = cellText(cell);
-  if (how.booleans === "words" && typeName === "bool") return text === "t" ? "true" : "false";
+  if (how.booleans === "words" && typeName === "bool") {
+    // Postgres sends only these two. Anything else was typed, such as "yes" or "o", and may be wrong.
+    return text === "t" ? "true" : text === "f" ? "false" : text;
+  }
   if (how.groupDigits && typeName !== "oid" && isNumeric(typeName)) {
     // Only plain numbers. Exponents, NaN and money stay as they are.
     const [, whole, rest] = /^(-?\d+)(\.\d+)?$/.exec(text) ?? [];
