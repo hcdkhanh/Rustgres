@@ -155,19 +155,20 @@ The new `kind` lets step 4 lead from a tab to the form without reading the messa
 | Idle tab | Closed at once. Its next statement opens a new session through the new tunnel | Closed |
 | Open transaction | Closed at once, so it is rolled back. The next statement fails once: "The connection's settings were changed, so this tab's connection was closed." | Rolled back |
 | Running statement or export | Goes on to its end over the old tunnel. Then its tab closes | Stopped |
-| Import | Undone. A part that is being read ends first, and the next one says why. If the settings are the same again by then, it goes on | Undone |
+| Import | Undone. A part that is being read ends first, and the next one says why. If the settings are the same again by then, it goes on. If it was undone before that, the next request still learns why | Undone |
 | Request that still connects | Runs with the earlier settings. Then its tab closes | Fails with 404, and nothing is run. An import that begins fails with 410 |
 | Schema tree | Closed after its last request. The next one connects anew | Closed |
 | Old tunnel | Closes with its last user, so soon after the change | Closed at once |
 
 - This holds for every change to how Rustgres connects, with or without a tunnel: the default schema and the read-only switch too. A new name or colour closes nothing.
 - A page that stays open does not keep a session with earlier settings. What an old result still had to load is gone, and the page says that the result is closed.
-- An export that was ordered counts as running until its download has begun or is 30 seconds late.
+- An export that was ordered counts as running until its download has begun or is 30 seconds late. One that has ended counts until the page was told how, for 5 seconds at most.
 - What was still being opened during the change is not seen by it. So everybody who opens something looks at the settings once more afterwards.
 - The form says under its fields what a change does to open tabs.
 - If the connection to Postgres was already lost in a transaction, the tab says so once, as without a change. A tab that moves to another connection does not mention what was lost on the earlier one.
 - A request that connects so slowly that a later one has given the tab another session fails, and nothing is run.
-- Known, and left as it is: a request that has read the settings, but not yet asked for its session when a change and a later request overtake it, still replaces the later session. A statement that has its session when the connection is deleted, but has not begun, runs to its end. The page does neither by itself, and both take a moment between two steps without waiting.
+- Every request for a tab's session takes a number before it reads the settings, so the order is that in which they came. An earlier one never replaces the session that a later one got or used, also when it first reads a table's description for seconds. Closing a tab takes a number too, so a request from before does not open it again.
+- A session that was ended because its tab was closed or its connection deleted refuses everything that has not begun, such as a statement that waits for the results of other tabs. It looks for that under the lock with which work begins. The answer says which of the two it was, "so nothing was run". This also holds for sessions that a tab has left behind while something still ran.
 - Deleting removes the stored connection first, then closes. At the end it ends the tunnel itself, so that a request that was already on its way can neither keep it nor open it again.
 
 ## Before step 4

@@ -43,6 +43,10 @@ the connection may have been changed since its settings were read. If it was
 deleted, everything of it closes and the request fails. Results are closed each by
 itself, because a server that does not answer must not hold up the others.
 
+A request takes its turn from the registry before it reads the settings, so that
+an earlier one cannot end the session of a later one. A session that has ended
+knows why, and refuses whatever has not begun on it.
+
 **SSH tunnels.** When `ConnConfig` has a `SharedTunnel`, `connect` opens a channel
 through that SSH server and gives it to the library as its connection. The
 sessions, imports and catalog of a saved connection share one SSH connection.
