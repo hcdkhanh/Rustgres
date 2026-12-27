@@ -71,8 +71,10 @@
 {/snippet}
 
 <div class="notices">
-  <!-- It is always there, because screen readers say only what changes in it. -->
-  <div role="status" aria-label="Remark">{@render message("remark")}</div>
+  {#if app.loggedIn && !app.form}
+    <!-- It is there without a remark too, because screen readers say only what changes in it. -->
+    <div role="status" aria-label="Remark">{@render message("remark")}</div>
+  {/if}
   {@render message("notice", "alert")}
 </div>
 
