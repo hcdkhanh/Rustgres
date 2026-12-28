@@ -336,8 +336,8 @@ async fn waiting_for_a_late_request_can_end_early() {
         let mut events = start(&s, "create table b()", Options::default());
         assert!(matches!(events.recv().await, Some(Event::Statement { .. })));
         drop(events);
-        let events = start(&s, "create table c()", Options::default());
-        sleep(Duration::from_millis(300)).await;
+        let mut events = start(&s, "create table c()", Options::default());
+        assert!(matches!(events.recv().await, Some(Event::Statement { .. })));
         // This press waits for the first request, not for one more.
         let second = tokio::spawn({
             let s = s.clone();
@@ -385,6 +385,7 @@ async fn an_open_transaction_is_kept_until_the_request_is_confirmed() {
         assert_eq!(s.tx(), Tx::Open);
 
         between.let_go();
+        between.through.notified().await;
         sleep(Duration::from_secs(1)).await;
         // The result is still open too.
         assert_eq!(collect(|out| s.rows(result, 500, out)).await.ok().rows().len(), 100);
