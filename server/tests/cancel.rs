@@ -401,7 +401,7 @@ async fn a_rollback_in_doubt_closes_the_connection() {
     both(|db| async move {
         let between = Between::new(db.clone(), SslMode::Disable).await;
         let registry = Registry::new(Limits::default());
-        let s = registry.get_or_open("t", &between.db.config).await.unwrap();
+        let s = registry.get_or_open("t", "shop", &between.db.config).await.unwrap();
         run(&s, "begin; create table undone()").await.ok();
         between.stop_late(&s, ENDS).await.1.await.unwrap().unwrap_err();
         let out = run(&s, "rollback").await.ok();
@@ -413,7 +413,7 @@ async fn a_rollback_in_doubt_closes_the_connection() {
         assert!(s.is_lost());
 
         // The user knows, so the next statement just runs.
-        let s = registry.get_or_open("t", &between.db.config).await.unwrap();
+        let s = registry.get_or_open("t", "shop", &between.db.config).await.unwrap();
         let out = run(&s, "select to_regclass('undone')").await.ok();
         assert_eq!(out.rows(), [&json!([null])]);
     })
@@ -424,7 +424,7 @@ async fn a_rollback_in_doubt_closes_the_connection() {
 async fn doubt_after(db: TestDb, script: &'static str, too: &str) {
     let between = Between::new(db, SslMode::Disable).await;
     let registry = Registry::new(Limits::default());
-    let s = registry.get_or_open("t", &between.db.config).await.unwrap();
+    let s = registry.get_or_open("t", "shop", &between.db.config).await.unwrap();
     let (_, stopped) = between.stop_late(&s, script).await;
     stopped.await.unwrap().unwrap_err();
 
@@ -436,7 +436,7 @@ async fn doubt_after(db: TestDb, script: &'static str, too: &str) {
     );
     assert_eq!((&error["kind"], &error["message"]), (&json!("connection"), &json!(message)));
     assert!(s.is_lost());
-    let s = registry.get_or_open("t", &between.db.config).await.unwrap();
+    let s = registry.get_or_open("t", "shop", &between.db.config).await.unwrap();
     let out = run(&s, "select to_regclass('never')").await.ok();
     assert_eq!(out.rows(), [&json!([null])]);
 }
@@ -459,7 +459,7 @@ async fn closing_a_tab_does_not_wait_for_a_late_request() {
         for (before, runs_on) in [("select 1", false), ("begin", false), ("select 1", true)] {
             let between = Between::new(db.clone(), SslMode::Disable).await;
             let registry = Registry::new(Limits::default());
-            let s = registry.get_or_open("t", &between.db.config).await.unwrap();
+            let s = registry.get_or_open("t", "shop", &between.db.config).await.unwrap();
             run(&s, before).await.ok();
             let _events = if runs_on {
                 let script = "do 'begin perform pg_sleep(4); end'";
