@@ -210,9 +210,10 @@ async fn a_tunnel_ends_after_what_ran_through_it_was_stopped() {
         let server = Odd { later, ..Odd::default() }.start().await;
         let (app, id) = connected(through(&db, &server)).await;
         let mut writes = pin!(run(&app, &id, "t", "insert into t select 1 from pg_sleep(60)"));
+        let started = sleeping(1);
         tokio::select! {
             _ = &mut writes => panic!("it ended too soon"),
-            () = until(&client, &sleeping(1)) => {}
+            () = until(&client, &started) => {}
         }
         let delete = async {
             let started = Instant::now();
