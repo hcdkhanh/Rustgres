@@ -130,7 +130,8 @@ what Postgres said, as received.
   covers the workspace.
 - `lib/grid/` holds what the grid knows and does, without any markup.
   `Grid.svelte` draws only the visible cells.
-- `lib/focus.svelte.ts` gives the focus back to the grid when rows are read again.
+- `lib/focus.svelte.ts` keeps the keyboard where the user was: when rows are read
+  again, when a tab goes away, and when a button disables itself (`resting`).
 - `lib/export.ts` saves a result as a file. `prepare` has the server check an
   export and returns what starts the download, so that whoever stops or closes the
   panel meanwhile gets no file. The page then asks again and again how the export
