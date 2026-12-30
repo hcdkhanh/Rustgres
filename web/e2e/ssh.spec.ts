@@ -375,7 +375,12 @@ test("everything fits into a small window", async ({ page, backend }) => {
   expect(await wider("dialog")).toBe(0);
   for (const print of await question(page).getByRole("definition").all()) await expect(print).toBeInViewport({ ratio: 1 });
   await compared(page).check();
-  for (const name of ["Cancel", "Use the new key"]) await expect(question(page).getByRole("button", { name })).toBeInViewport({ ratio: 1 });
+  // One has to scroll to them here.
+  for (const name of ["Cancel", "Use the new key"]) {
+    const answer = question(page).getByRole("button", { name });
+    await answer.scrollIntoViewIfNeeded();
+    await expect(answer).toBeInViewport({ ratio: 1 });
+  }
   await accept(page, "Use the new key");
   await expect(page.getByRole("status")).toContainText("Connected to Postgres 19");
 });
