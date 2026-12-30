@@ -1,9 +1,10 @@
 import type { Page } from "@playwright/test";
-import { expect, login, test } from "./fixtures";
+import { expect, login, server, test } from "./fixtures";
 import { button, editor } from "./helpers";
 import { gate } from "./importing";
 import {
-  accept, compared, connectThrough, fillDatabase, fillServer, made, no, privateKey, question, save, sshHost, sshPort, sshUser, tunnel,
+  accept, compared, connectThrough, dbPassword, fillDatabase, fillServer, HOST, made, no, privateKey, question, save, sshHost, sshPort,
+  sshUser, tunnel, USER,
 } from "./tunnel";
 
 const KEY = "ed25519-openssh.plain";
@@ -256,6 +257,27 @@ test("a saved connection can be renamed although the fields are missing", async 
   await name(page).fill("far away");
   await save(page).click();
   await expect(page.getByRole("combobox", { name: "Connection" })).toContainText("far away");
+});
+
+test("another window has replaced the SSH server, and the key is asked about", async ({ page, backend }) => {
+  const [key, hostA, hostB] = await made(backend, KEY, HOST_A, HOST_B);
+  const id = await connectThrough(backend, { privateKey: key, approvedKey: hostA });
+  await login(page);
+  await edit(page);
+  await expect(sshHost(page)).toBeVisible();
+  const read = async () => (await (await backend.api.get("/api/connections")).json())[0];
+  const ssh = { host: HOST, port: 26, user: USER, login: "key", privateKey: key, approvedKey: hostB };
+  expect((await backend.api.put(`/api/connections/${id}`, { data: { ...(await read()), password: server.password, ssh } })).ok()).toBe(true);
+  await save(page).click();
+  await expect(page.getByRole("alert")).toContainText("again");
+  await dbPassword(page).fill(server.password);
+  await privateKey(page).fill(key!);
+  await save(page).click();
+  await expect(question(page)).toContainText(`${HOST}:22`);
+  expect((await read()).ssh.port).toBe(26);
+  await accept(page);
+  await expect(editor(page)).toBeVisible();
+  expect((await read()).ssh.port).toBe(22);
 });
 
 test("a test waits for the file with the key", async ({ page, backend }) => {

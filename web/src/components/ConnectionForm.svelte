@@ -201,7 +201,14 @@
         const change = () => call("PUT", `/connections/${editing.id}`, content);
         // Only a test can ask whether the key of an SSH server is the right one.
         if (tunnel && needsKey(ssh, savedSsh, confirmed)) await check(content);
-        await change();
+        try {
+          await change();
+        } catch (e) {
+          // Another window has saved another server since this form was opened.
+          if (!(e instanceof ApiFail && e.code === "test_first")) throw e;
+          await check(content);
+          await change();
+        }
         await refreshConnections();
         // What kept the schema tree from being read may be gone now.
         if (catalog.error && editing.id === app.connectionId) void catalog.refresh();
