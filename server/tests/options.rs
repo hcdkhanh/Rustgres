@@ -114,7 +114,7 @@ async fn cancel_while_waiting(s: &Arc<Session>, script: &'static str, read: usiz
     while let Some(line) = next().await {
         values.push(parse(line));
     }
-    Output(values)
+    Output::new(values)
 }
 
 #[tokio::test]

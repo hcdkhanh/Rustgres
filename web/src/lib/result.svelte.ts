@@ -1,4 +1,4 @@
-import { api, ApiFail, errorText, readEvents, request, type Cell, type Column, type End } from "./api";
+import { api, ApiFail, errorText, readEvents, request, type Cell, type Column, type End, type Styles } from "./api";
 import { app } from "./app.svelte";
 import { PAGE, PageCache } from "./grid/pages";
 import { newId } from "./ids";
@@ -39,6 +39,8 @@ export interface Place {
 export class Result {
   readonly key = newId();
   columns = $state.raw<Column[]>([]);
+  /** How dates and intervals are written, when that is not the usual way. */
+  styles: Styles | undefined;
   /** The rows the run sent. Later pages come from `pages`. */
   rows = $state.raw<Cell[][]>([]);
   resultId = $state<number>();
@@ -50,6 +52,8 @@ export class Result {
   expired = $state(false);
   /** Whether Postgres still holds the result. */
   private open = $state(false);
+  /** Why the query ended before all of its rows were here, as a sentence. */
+  broken = $state<string>();
   /** How many rows are known to exist. */
   known = $state(0);
   /** Changes when rows arrive. */
@@ -94,9 +98,15 @@ export class Result {
     return this.resultId !== undefined && this.end === "more";
   }
 
+  /** Whether Postgres holds all rows, so that the server can read every one of them. */
+  get onServer() {
+    return this.resultId !== undefined && !this.expired && this.open;
+  }
+
   /** Whether shortened values can be read in full. While the run goes on, the server makes this wait. */
   get canOpenCells() {
-    return this.resultId !== undefined && !this.expired && (this.open || this.end === undefined);
+    const arriving = this.resultId !== undefined && !this.end && !this.broken;
+    return this.onServer || arriving;
   }
 
   row(index: number): Cell[] | undefined {

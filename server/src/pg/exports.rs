@@ -7,10 +7,7 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
-use tokio::{
-    sync::watch,
-    time::{Instant, sleep_until},
-};
+use tokio::{sync::watch, time::Instant};
 
 /// How long a download has to begin.
 pub const BEGIN_WITHIN: Duration = Duration::from_secs(30);
@@ -83,8 +80,8 @@ pub enum NotBegun {
 
 struct Export {
     key: String,
-    /// Taken when the download begins. The page of 0.2 asks for the end before there is an order.
-    waiting: Option<(Option<Order>, Ending)>,
+    /// Taken when the download begins.
+    waiting: Option<(Order, Ending)>,
     /// When it is too late to begin.
     until: Instant,
     end: End,
@@ -141,11 +138,7 @@ impl Exports {
         let mut bytes = [0; 16];
         getrandom::fill(&mut bytes)?;
         let key = format!("e{:032x}", u128::from_be_bytes(bytes));
-        self.insert(&mut self.lock(), &key, Some(order));
-        Ok(key)
-    }
-
-    fn insert(&self, kept: &mut Kept, key: &str, order: Option<Order>) {
+        let mut kept = self.lock();
         let ended = kept.exports.iter().filter(|export| !export.is_open()).count();
         let mut too_many = ended.saturating_sub(ENDS);
         kept.exports.retain(|export| {
@@ -157,7 +150,8 @@ impl Exports {
         let end = ending.subscribe();
         let until = Instant::now() + self.begin_within;
         let waiting = Some((order, ending));
-        kept.exports.push_back(Export { key: key.to_owned(), waiting, until, end, told: false });
+        kept.exports.push_back(Export { key: key.clone(), waiting, until, end, told: false });
+        Ok(key)
     }
 
     /// Whether one goes on, can still begin, or has just ended and nobody knows how.
@@ -174,11 +168,7 @@ impl Exports {
             export.give_up(&self.late());
         }
         match export.waiting.take() {
-            Some((Some(order), ending)) => Ok(Download { order, ending, stops }),
-            Some(unknown) => {
-                export.waiting = Some(unknown);
-                Err(NotBegun::Unknown)
-            }
+            Some((order, ending)) => Ok(Download { order, ending, stops }),
             None => {
                 let error = export.end.borrow().as_ref().and_then(|(end, _)| end.error.clone());
                 Err(error.map_or(NotBegun::Taken, NotBegun::Ended))
@@ -186,45 +176,17 @@ impl Exports {
         }
     }
 
-    /// The page of 0.2 chooses the key, and sends it with the download.
-    pub fn begin_unprepared(&self, key: &str, order: Order) -> Result<Download, NotBegun> {
+    /// How an export ended, or nothing while it goes on. When its download did not begin in time,
+    /// that ends it.
+    pub fn end(&self, key: &str) -> Result<Option<Exported>, NotBegun> {
         let mut kept = self.lock();
-        match kept.get(key) {
-            Some(export) => {
-                if let Some((waiting, _)) = &mut export.waiting {
-                    *waiting = Some(order);
-                }
-            }
-            None => self.insert(&mut kept, key, Some(order)),
-        }
-        drop(kept);
-        self.begin(key)
-    }
-
-    /// Waits until an export has ended. When its download does not begin in time, that ends it.
-    pub async fn end(&self, key: &str) -> Result<Exported, NotBegun> {
-        let (end, until) = {
-            let mut kept = self.lock();
-            // The page of 0.2 may ask before its download has begun. Its keys look different.
-            if kept.get(key).is_none() && !(key.len() == 33 && key.starts_with('e')) {
-                self.insert(&mut kept, key, None);
-            }
-            let export = kept.get(key).ok_or(NotBegun::Unknown)?;
-            (export.end.clone(), export.until)
-        };
-        let in_time = tokio::select! {
-            biased;
-            _ = ended(end.clone()) => true,
-            () = sleep_until(until) => false,
-        };
-        if let Some(export) = self.lock().get(key).filter(|_| !in_time) {
+        let export = kept.get(key).ok_or(NotBegun::Unknown)?;
+        if Instant::now() >= export.until {
             export.give_up(&self.late());
         }
-        let exported = ended(end).await;
-        if let Some(export) = self.lock().get(key) {
-            export.told = true;
-        }
-        Ok(exported)
+        let ended = export.end.borrow().as_ref().map(|(exported, _)| exported.clone());
+        export.told |= ended.is_some();
+        Ok(ended)
     }
 
     /// Ends the exports whose downloads have not begun, and counts one more stop.
@@ -304,7 +266,7 @@ mod tests {
 
             let key = exports.add(order()).unwrap();
             how(&exports, &key, whole.clone());
-            exports.end(&key).await.unwrap();
+            assert!(exports.end(&key).unwrap().is_some());
             assert!(!exports.any_open());
         }
     }

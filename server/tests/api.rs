@@ -133,6 +133,7 @@ async fn results_are_paged_counted_and_cancelled() {
         assert_eq!((r.status.as_u16(), &r.json()["error"]["pg"]["kind"]), (422, &json!("expired")));
         let r = app.get("/api/tabs/none/results/0/rows?offset=500").await.ok().lines();
         assert_eq!(r.one("failed")["error"]["kind"], "expired");
+        assert_eq!(r.one("tx")["state"], "auto");
 
         let (out, _) = tokio::join!(run(&app, "t", &id, "select pg_sleep(30)"), async {
             tokio::time::sleep(Duration::from_millis(300)).await;

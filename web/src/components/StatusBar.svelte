@@ -1,10 +1,18 @@
 <script lang="ts">
   import { currentConnection, report } from "../lib/app.svelte";
+  import { wayBack } from "../lib/focus.svelte";
   import { preferences } from "../lib/preferences.svelte";
   import { cursor } from "../lib/run.svelte";
   import type { Tab } from "../lib/tab.svelte";
 
   let { tab }: { tab: Tab } = $props();
+
+  const { onfocus, back } = wayBack();
+
+  function stop() {
+    report(tab.cancel());
+    back();
+  }
 
   const connection = $derived(currentConnection());
   const result = $derived(tab.pane === "result" ? tab.shown : undefined);
@@ -31,7 +39,7 @@
     <span role="status" aria-label="Tab status" class={{ warning: tab.tx !== "auto" }}>
       {parts.filter(Boolean).join(" · ")}
     </span>
-    {#if state}<button onclick={() => report(tab.cancel())}>Stop <kbd>Esc</kbd></button>{/if}
+    {#if state}<button {onfocus} onclick={stop}>Stop <kbd>Esc</kbd></button>{/if}
   {/if}
   <span class="space"></span>
   {#if connection}

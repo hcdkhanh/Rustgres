@@ -158,6 +158,39 @@ async fn a_refused_refinement_leaves_the_result_open() {
     .await;
 }
 
+/// Without an order or a filter the query is only read again, and the message must not speak of them.
+#[tokio::test]
+async fn a_refusal_says_what_was_asked_for() {
+    both(|db| async move {
+        let s = db.session().await;
+        let setup = "create table t(a int);
+            create function f(n int) returns int language plpgsql as 'begin return n; end'";
+        run(&s, setup).await.ok();
+        let refused = async |sql: &str, how: Value| {
+            let out = refine(&s, sql, how).await;
+            out.one("failed")["error"]["message"].as_str().unwrap().to_owned()
+        };
+        for (sql, why) in [
+            ("select f(1)", "calls a function that may change data"),
+            ("table t for update", "locks the rows it returns"),
+        ] {
+            let again = format!("This query {why}, so it is not run again");
+            assert_eq!(refused(sql, json!({})).await, format!("{again}."));
+            assert_eq!(refused(sql, sort()).await, format!("{again} to sort or filter it."));
+        }
+        let write = "insert into t values (1) returning a";
+        assert_eq!(
+            refused(write, json!({})).await,
+            "Only the rows of a single query can be read again, because another statement could \
+             change data."
+        );
+        let single = "Only the result of a single query can be sorted or filtered.";
+        assert_eq!(refused(write, sort()).await, single);
+        assert_eq!(run(&s, "select count(*) from t").await.ok().rows()[0], &json!(["0"]));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn rows_are_locked_by_the_user_only() {
     both(|db| async move {

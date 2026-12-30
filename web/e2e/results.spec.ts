@@ -138,6 +138,89 @@ test("Escape in a dialog does not stop the statement behind it", async ({ worksp
   await expect(cell(page, "finished")).toBeVisible();
 });
 
+test("rows that have arrived are shown while the next one takes long", async ({ workspace: page, backend }) => {
+  await backend.sql(`create function slow(n int) returns text stable language plpgsql as $$
+    begin if n > 10 then raise notice 'this takes long'; perform pg_sleep(30); end if; return n; end $$`);
+  await editor(page).fill("select slow(g) as a from generate_series(1, 11) g");
+  await page.keyboard.press("Control+Enter");
+  await expect(cell(page, "10")).toBeVisible();
+  await expect(status(page)).toContainText("Running");
+  await button(page, "Stop").first().click();
+  await expect(status(page)).toContainText("Cancelled");
+  await page.getByRole("tab", { name: "Result", exact: true }).click();
+  await expect(cell(page, "10")).toBeVisible();
+});
+
+/** Keeps back what the page wants to do 50 ms later. Returns a function that does it. */
+async function holdLate(page: Page) {
+  await page.evaluate(() => {
+    const { setTimeout: start, clearTimeout: stop } = window;
+    const late = new Map<number, () => void>();
+    let id = 0;
+    const hold = (work: () => void, delay?: number) => {
+      if (delay !== 50) return start(work, delay);
+      late.set(--id, work);
+      return id;
+    };
+    const drop = (id?: number) => (late.delete(id!) ? undefined : stop(id));
+    Object.assign(window, { setTimeout: hold, clearTimeout: drop, doLate: () => late.forEach((work) => work()) });
+  });
+  return async () => {
+    await page.evaluate(() => (window as unknown as { doLate(): void }).doLate());
+    await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => setTimeout(done))));
+  };
+}
+
+test("rows that arrived before the connection broke are shown", async ({ workspace: page }) => {
+  await holdLate(page);
+  await page.route("**/run", async (route) => {
+    const response = await route.fetch();
+    const lines = (await response.text()).split("\n");
+    await route.fulfill({ response, body: lines.slice(0, lines.indexOf('["10"]') + 1).join("\n") });
+  });
+  await editor(page).fill("select g as a from generate_series(1, 20) g");
+  const reply = page.waitForResponse("**/run");
+  await page.keyboard.press("Control+Shift+Enter");
+  await (await reply).finished();
+  await expect(button(page, "Run all")).toBeEnabled();
+  // Whether there is a message about it is not what this test is about.
+  await page.getByRole("tab", { name: "Result", exact: true }).click();
+  await expect(cell(page, "10")).toBeVisible();
+  await expect(cell(page, "11")).toHaveCount(0);
+});
+
+test("rows that arrived before an error are shown", async ({ workspace: page }) => {
+  await holdLate(page);
+  await editor(page).fill("select 1000 / (11 - g) as a from generate_series(1, 20) g");
+  await page.keyboard.press("Control+Enter");
+  await expect(page.getByRole("alert")).toContainText("division by zero");
+  await page.getByRole("tab", { name: "Result", exact: true }).click();
+  await expect(cell(page, "1000")).toBeVisible();
+});
+
+test("a result that is complete is not drawn once more", async ({ workspace: page }) => {
+  const doLate = await holdLate(page);
+  // The answer does not end, though all of the result is there.
+  await page.evaluate(() => {
+    const { fetch } = window;
+    window.fetch = async (input, init) => {
+      const reply = await fetch(input, init);
+      if (!String(input).endsWith("/run")) return reply;
+      const text = new TextEncoder().encode(await reply.text());
+      return new Response(new ReadableStream({ start: (stream) => stream.enqueue(text) }), reply);
+    };
+  });
+  await editor(page).fill("select g as a from generate_series(1, 5000) g");
+  await page.keyboard.press("Control+Enter");
+  await expect(cell(page, "1")).toBeVisible();
+  await expect(async () => {
+    await page.getByRole("grid").evaluate((grid) => (grid.scrollTop = grid.scrollHeight));
+    await expect(cell(page, "2000")).toBeVisible({ timeout: 500 });
+  }).toPass();
+  await doLate();
+  await expect(cell(page, "2000")).toBeVisible();
+});
+
 test("the way to the end can be asked for before the first row is there", async ({ workspace: page }) => {
   await editor(page).fill("select g as a, g * 2 as b from generate_series(1, 3) g where pg_sleep(0.5) is not null");
   await page.keyboard.press("Control+Enter");

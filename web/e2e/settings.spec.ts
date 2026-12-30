@@ -1,5 +1,5 @@
 import { expect, login, test } from "./fixtures";
-import { button, cell, cells, editor, justBeforeClosed, run, saved, setting, status } from "./helpers";
+import { button, cell, cells, editor, justBeforeClosed, run, saved, setting, status, treeItem } from "./helpers";
 
 test("editor choices take effect at once and after a reload", async ({ workspace: page }) => {
   await editor(page).fill("select 1");
@@ -101,6 +101,20 @@ test("results are shown as chosen, and copied as they are", async ({ workspace: 
   await cell(page, "1,234,567").click();
   await page.keyboard.press("Control+c");
   await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("1234567");
+});
+
+test("a boolean that is typed is shown as it was typed", async ({ workspace: page, backend }) => {
+  await backend.sql("create table t(id int primary key, ok bool); insert into t values (1, false), (2, false), (3, true)");
+  await setting(page, "Results", (dialog) => dialog.getByLabel("Show booleans as").selectOption("words"));
+  await button(page, "Refresh all schemas").click();
+  await treeItem(page, "t").click();
+  await expect(cells(page)).toHaveText(["1", "false", "2", "false", "3", "true"]);
+  await cells(page).nth(1).click();
+  for (const typed of ["true", "yes", "maybe"]) {
+    await page.keyboard.type(typed);
+    await page.keyboard.press("Enter");
+  }
+  await expect(cells(page)).toHaveText(["1", "true", "2", "yes", "3", "maybe"]);
 });
 
 test("theme and density are chosen in Settings", async ({ workspace: page }) => {

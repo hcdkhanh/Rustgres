@@ -248,7 +248,11 @@ mod tests {
 
     #[test]
     fn every_secret_of_every_connection_needs_the_key() {
-        let text = || Some(Secret::from("x"));
+        let text = || {
+            let mut bytes = [0; 8];
+            getrandom::fill(&mut bytes).unwrap();
+            Some(Secret::from(u64::from_be_bytes(bytes).to_string()))
+        };
         let kinds = [
             (SshLogin::Password, Secrets { password: text(), ..Secrets::default() }),
             (SshLogin::Password, Secrets { ssh_password: text(), ..Secrets::default() }),

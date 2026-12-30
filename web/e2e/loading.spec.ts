@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, login, test, type Backend } from "./fixtures";
-import { button, cell, cells, editor, menuItem, run, setting, treeItem } from "./helpers";
+import { button, cell, cells, command, editor, menuItem, run, setting, treeItem } from "./helpers";
 
 /** Everything the page needs for its first screen is there by now, so this only stops what is loaded later. */
 const LATER = "**/assets/*";
@@ -9,12 +9,6 @@ const query2 = (page: Page) => page.getByRole("tab", { name: "query2" });
 /** Parts whose styles came along. Without them a part would still open, but look broken. */
 const styled = (page: Page, part: string) =>
   page.evaluate((part) => [...document.styleSheets].some((sheet) => sheet.href?.includes(`/${part}-`) && sheet.cssRules.length), part);
-
-async function command(page: Page, name: string) {
-  await page.keyboard.press("Control+k");
-  await page.keyboard.type(name);
-  await page.keyboard.press("Enter");
-}
 
 test("Settings that cannot be loaded say so, and open once Rustgres is back", async ({ workspace: page }) => {
   await page.route(LATER, (route) => route.abort());
@@ -38,6 +32,26 @@ test("Settings that cannot be loaded say so, and open once Rustgres is back", as
   await page.keyboard.press("Escape");
   await expect(settings(page)).toHaveCount(0);
   await setting(page, "Editor", (dialog) => dialog.getByLabel("Font size").fill("18"));
+});
+
+test("the export panel is loaded when it is opened, and says so when that fails", async ({ workspace: page }) => {
+  await run(page, "select 1 as a");
+  await expect(cell(page, "1")).toBeVisible();
+  expect(await styled(page, "ExportPanel")).toBe(false);
+  await page.route(LATER, (route) => route.abort());
+  await button(page, "Export…").click();
+  await expect(page.getByRole("alert")).toContainText("could not be loaded");
+  // Exports that need no panel go on, and so do the shortcuts.
+  const file = page.waitForEvent("download");
+  await command(page, "Export CSV");
+  expect((await file).suggestedFilename()).toBe("query1.csv");
+  await page.keyboard.press("Alt+n");
+  await expect(query2(page)).toBeVisible();
+  await page.keyboard.press("Alt+w");
+  await page.unroute(LATER);
+  await command(page, "Export…");
+  await expect(page.getByRole("dialog", { name: "Export query1" })).toBeVisible();
+  expect(await styled(page, "ExportPanel")).toBe(true);
 });
 
 /** Keeps later parts back until the returned function is called. */
@@ -189,11 +203,11 @@ late("a table can be changed as soon as its grid is there, and not before", asyn
   await openTable(page, backend, "orders", ORDERS);
   const NEED = ["Add row", "Delete row", "Set NULL", "Copy cell", "Copy row", "Next page"];
   for (const name of NEED) await expect(button(page, name), name).toBeDisabled();
-  for (const name of ["Refresh results", "Export CSV", "Export JSON"]) await expect(button(page, name), name).toBeEnabled();
+  for (const name of ["Refresh results", "Export…"]) await expect(button(page, name), name).toBeEnabled();
   await expect(page.getByRole("textbox", { name: "Filter rows" })).toBeEnabled();
-  expect(await offered(page, ["Add row", "Delete row", "Set NULL", "Copy selected rows", "Export CSV", "Export JSON", "Reload rows"])).toEqual({
+  expect(await offered(page, ["Add row", "Delete row", "Set NULL", "Copy selected rows", "Export…", "Export CSV", "Export JSON", "Reload rows"])).toEqual({
     "Add row": false, "Delete row": false, "Set NULL": false, "Copy selected rows": false,
-    "Export CSV": true, "Export JSON": true, "Reload rows": true,
+    "Export…": true, "Export CSV": true, "Export JSON": true, "Reload rows": true,
   });
   // Leaving the tab changes nothing about that.
   await page.getByRole("tab", { name: "query1" }).click();
@@ -242,14 +256,18 @@ late("rows can be exported although the grid could not be loaded", async ({ work
   await run(page, "select 'here' as a");
   await expect(page.getByRole("alert")).toContainText("could not be loaded");
   await expect(button(page, "Copy cell")).toBeDisabled();
-  for (const start of [() => button(page, "Export CSV").click(), () => command(page, "Export CSV")]) {
+  const inPanel = async () => {
+    await button(page, "Export…").click();
+    await button(page, "Export").click();
+  };
+  for (const start of [inPanel, () => command(page, "Export CSV")]) {
     const file = page.waitForEvent("download");
     await start();
     expect((await file).suggestedFilename()).toBe("query1.csv");
   }
   // Nothing is left to export when the rows are put away.
   await page.keyboard.press("Alt+j");
-  expect(await offered(page, ["Export CSV"])).toEqual({ "Export CSV": false });
+  expect(await offered(page, ["Export…", "Export CSV"])).toEqual({ "Export…": false, "Export CSV": false });
 });
 
 late("a table that is opened to be edited gets the focus when its grid is there", async ({ workspace: page, backend, download }) => {
