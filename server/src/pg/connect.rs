@@ -32,7 +32,7 @@ use tokio_postgres::{
 };
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Notices beyond this many unread ones are dropped, so a noisy loop cannot use up memory.
 const NOTICE_LIMIT: usize = 1000;
 /// Enough for a TLS handshake. More would only wait a moment.

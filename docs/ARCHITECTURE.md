@@ -65,6 +65,9 @@ login. The channels keep the SSH connection open, so it closes with the last one
 - `Tunnels` finds the tunnel of a saved connection by its id. `resolve` in
   `http/connections.rs` asks it while the stored connection is locked. So when a
   connection is deleted, no request can open a tunnel for it that nobody ends.
+- A deleted connection gives its tunnels to nobody new. They end when everything
+  that ran through them has been stopped, or after 10 seconds, because the requests
+  to stop go through them too. The answer to the user does not wait for that.
 - Testing a connection uses a tunnel of its own and saves nothing. Only a test can
   ask the user about the server's key, with a 409. Everybody else gets a failure
   of the kind `sshKey`.

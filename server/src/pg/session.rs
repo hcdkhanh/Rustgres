@@ -1535,24 +1535,26 @@ impl Session {
         committed.map_err(|e| error(last)(self.fail(e)))
     }
 
-    /// Refuses everything that has not begun, stops what has, and closes the connection. Postgres
-    /// rolls back an open transaction.
+    /// Refuses everything that has not begun, stops what has, and closes the connection when that
+    /// has ended. Postgres rolls back an open transaction.
     pub fn end(self: Arc<Self>, why: &'static str) -> impl Future<Output = ()> + Send {
         // Not only when somebody waits for the rest.
         let _ = self.ended.set(why);
         async move {
+            let stop = async {
+                let _ = self.cancel().await;
+                // Work that still runs has been told to stop.
+                pending::<()>().await;
+            };
             tokio::select! {
                 biased;
-                _ = self.cancel() => {}
+                () = stop => {}
                 _ = self.state.lock() => {}
             }
             // Commits what a query may have changed in ways that were not foreseen.
             self.close_idle_cursor(Duration::ZERO).await;
-            // Whoever still waits for an answer to a request to stop would keep it open. Work that
-            // still runs has been told to stop, and ends it by itself.
-            if !self.is_busy() {
-                self.line.close(PgFail::new(FailKind::Connection, why)).await;
-            }
+            // Whoever still waits for an answer to a request to stop would keep it open.
+            self.line.close(PgFail::new(FailKind::Connection, why)).await;
         }
     }
 
