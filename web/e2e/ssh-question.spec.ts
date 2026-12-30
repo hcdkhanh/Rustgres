@@ -3,7 +3,7 @@ import { expect, login, test } from "./fixtures";
 import { button, editor } from "./helpers";
 import { gate } from "./importing";
 import {
-  connectThrough, fillDatabase, fillServer, made, no, privateKey, question, save, sshHost, sshPort, sshUser, tunnel,
+  accept, compared, connectThrough, fillDatabase, fillServer, made, no, privateKey, question, save, sshHost, sshPort, sshUser, tunnel,
 } from "./tunnel";
 
 const KEY = "ed25519-openssh.plain";
@@ -32,6 +32,119 @@ async function withChangedKey(page: Page, backend: Parameters<typeof made>[0]) {
   await edit(page);
   await expect(sshHost(page)).toBeVisible();
 }
+
+test("keys that were meant for the form accept no key", async ({ page, backend }) => {
+  await withChangedKey(page, backend);
+  for (const press of ["Space", "Enter"]) {
+    const { open, sent } = await holdTests(page);
+    await button(page, "Test").click();
+    await name(page).click();
+    await page.keyboard.type("my");
+    open();
+    await expect(no(page)).toBeFocused();
+    // As somebody who does not look, now or after a pause.
+    for (const wait of [0, 1500]) {
+      await page.waitForTimeout(wait);
+      await page.keyboard.press("Tab");
+      await expect(button(page, "Use the new key")).toBeFocused();
+      await page.keyboard.press(press);
+      await expect(question(page)).toBeVisible();
+      await page.keyboard.press("Tab");
+      await page.keyboard.press("Enter");
+      await expect(question(page)).toBeVisible();
+      await no(page).focus();
+    }
+    // The box is no field of the form behind it, which Enter would save.
+    await compared(page).focus();
+    await page.keyboard.press("Enter");
+    await expect(question(page)).toBeVisible();
+    await expect(compared(page)).not.toBeChecked();
+    await page.keyboard.press("Escape");
+    await expect(page.getByRole("alert")).toContainText("has changed. No login was sent.");
+    expect(sent.length).toBe(1);
+    await page.unroute("**/connections/test");
+  }
+});
+
+test("a key can be accepted once somebody says that it was compared", async ({ page, backend }) => {
+  await withChangedKey(page, backend);
+  await button(page, "Test").click();
+  const yes = button(page, "Use the new key");
+  await expect(yes).toBeDisabled();
+  await expect(yes).toHaveAccessibleDescription("First tick the box.");
+  await expect(question(page).getByText("First tick the box.")).toBeVisible();
+  // Neither does a click, wherever it was meant for.
+  await yes.click({ force: true });
+  await yes.dblclick({ force: true });
+  await expect(question(page)).toBeVisible();
+  await compared(page).check();
+  await expect(yes).toBeEnabled();
+  await expect(yes).toHaveAccessibleDescription("");
+  await compared(page).uncheck();
+  await expect(yes).toBeDisabled();
+  await accept(page, "Use the new key");
+  await expect(status(page)).toContainText("Connected to Postgres 19");
+});
+
+test("a second question in the same place starts afresh", async ({ page, backend }) => {
+  const [key] = await made(backend, KEY);
+  await login(page);
+  await fillDatabase(page, backend);
+  await fillServer(page);
+  await privateKey(page).fill(key!);
+  // Another server answers at the address each time.
+  let port = 26;
+  await page.route("**/connections/test", async (route) => {
+    const body = route.request().postDataJSON();
+    const reply = await route.fetch({ postData: JSON.stringify({ ...body, ssh: { ...body.ssh, port, approvedKey: null } }) });
+    port = 22;
+    await route.fulfill({ response: reply, body: (await reply.text()).replace(/"port":\d+/, '"port":22') });
+  });
+  await button(page, "Test").click();
+  await compared(page).check();
+  const box = (await button(page, "Trust this key").boundingBox())!;
+  const place = [box.x + box.width / 2, box.y + box.height / 2] as const;
+  await page.mouse.click(...place);
+  await expect(button(page, "Trust this key")).toBeDisabled();
+  await page.mouse.dblclick(...place);
+  await expect(question(page)).toBeVisible();
+  await expect(compared(page)).not.toBeChecked();
+});
+
+for (const [width, height] of [[1280, 800], [360, 400], [640, 360], [320, 256]] as const) {
+  test(`a question in ${width}x${height} begins at its top, and the fingerprints have to be seen`, async ({ page, backend }) => {
+    await withChangedKey(page, backend);
+    await page.setViewportSize({ width, height });
+    await button(page, "Test").click();
+    await expect(no(page)).toBeFocused();
+    expect(await question(page).evaluate((dialog) => dialog.scrollTop)).toBe(0);
+    await expect(question(page).getByRole("heading")).toBeInViewport({ ratio: 1 });
+    const prints = question(page).getByRole("definition");
+    const yes = button(page, "Use the new key");
+    // Going to the box with the keyboard skips the fingerprints where they do not fit.
+    const fits = await prints.last().evaluate((e) => e.getBoundingClientRect().bottom <= innerHeight);
+    if (!fits) {
+      await question(page).evaluate((dialog) => (dialog.scrollTop = dialog.scrollHeight));
+      await compared(page).check();
+      await expect(yes).toHaveAccessibleDescription("First look at the fingerprints above.");
+      await yes.click({ force: true });
+      await expect(question(page)).toBeVisible();
+      for (const print of await prints.all()) {
+        await print.evaluate((e) => e.scrollIntoView({ block: "center" }));
+        await expect(print).toBeInViewport({ ratio: 0.9 });
+      }
+    } else await compared(page).check();
+    await expect(yes).toHaveAccessibleDescription("");
+    await yes.click();
+    await expect(status(page)).toContainText("Connected to Postgres 19");
+  });
+}
+
+test("a screen reader gets the fingerprints with the question", async ({ page, backend }) => {
+  await withChangedKey(page, backend);
+  await button(page, "Test").click();
+  await expect(question(page)).toHaveAccessibleDescription(/No login was sent.*Confirmed before.*SHA256:\S+.*Shown now.*SHA256:\S+/);
+});
 
 test("the fields of the SSH server do not change while a test runs", async ({ page, backend }) => {
   const [key, hostA] = await made(backend, KEY, HOST_A);

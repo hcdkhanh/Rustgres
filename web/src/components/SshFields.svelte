@@ -1,7 +1,11 @@
+<script lang="ts" module>
+  // Downloaded together with the fields.
+  export { default as KeyDialog } from "./KeyDialog.svelte";
+</script>
+
 <script lang="ts">
   import type { SavedSsh, ServerKey } from "../lib/api";
-  import { keepsSecret, type KeyQuestion, type SshFields, type SshProblems } from "../lib/ssh";
-  import KeyDialog from "./KeyDialog.svelte";
+  import { keepsSecret, type SshFields, type SshProblems } from "../lib/ssh";
 
   interface Props {
     ssh: SshFields;
@@ -14,11 +18,8 @@
     busy: boolean;
     /** Told about a file that is being read. */
     reading: (work: Promise<void>) => void;
-    /** The key that somebody has to confirm, or not. */
-    asked: KeyQuestion | null;
-    answer: (yes: boolean) => void;
   }
-  let { ssh = $bindable(), saved, problems, confirmed, busy, reading, asked, answer }: Props = $props();
+  let { ssh = $bindable(), saved, problems, confirmed, busy, reading }: Props = $props();
 
   /** Private keys are much smaller. */
   const LARGEST = 64 * 1024;
@@ -144,8 +145,6 @@
     <p class="full">Confirmed key of the server: <code>{confirmed.kind} {confirmed.fingerprint}</code></p>
   {/if}
 </div>
-
-{#if asked}<KeyDialog question={asked} {answer} />{/if}
 
 <style>
   .ssh { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-top: 8px; padding: 12px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); }

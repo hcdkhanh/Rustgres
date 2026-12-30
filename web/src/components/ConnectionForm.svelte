@@ -366,7 +366,7 @@
         {#await part}
           <p class="muted">Loading…</p>
         {:then { default: SshFields }}
-          <SshFields bind:ssh saved={savedSsh} problems={sshErrors} confirmed={known} {busy} reading={(work) => (file = work)} asked={asked?.key ?? null} {answer} />
+          <SshFields bind:ssh saved={savedSsh} problems={sshErrors} confirmed={known} {busy} reading={(work) => (file = work)} />
         {:catch error}
           <div class="message" role="alert">
             <p class="error">{errorText(error)}</p>
@@ -441,6 +441,10 @@
       <span role="status">{work || success}</span>
     </div>
   </form>
+  <!-- Not in the form, where Enter and every button would save the connection. -->
+  {#if part && asked}
+    {#await part then { KeyDialog }}<KeyDialog question={asked.key} {answer} />{/await}
+  {/if}
 </main>
 
 <style>
