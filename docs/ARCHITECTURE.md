@@ -64,9 +64,10 @@ login. The channels keep the SSH connection open, so it closes with the last one
 
 **Running a query.** `Session::run` splits the script and runs one statement at
 a time. A plain query becomes a scrollable server cursor inside a transaction,
-so only the rows on screen are worked out. Everything else runs directly. A
-query that may change data runs in full. Rows travel as NDJSON, defined in
-`pg/event.rs`, and long values are shortened until someone opens them.
+so only the rows on screen are worked out. Going back works them out again,
+unless the plan shows a volatile function, whose rows are kept. Everything else
+runs directly. A query that may change data runs in full. Rows travel as NDJSON,
+defined in `pg/event.rs`, and long values are shortened until someone opens them.
 
 **Transactions.** `Session` tracks whether one is open, failed or absent. Work
 that starts a transaction of its own must always end it, also when the browser
