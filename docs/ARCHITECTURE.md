@@ -63,6 +63,9 @@ login. The channels keep the SSH connection open, so it closes with the last one
 - The fields for an SSH server are downloaded when they are wanted. The rules
   behind them are in `lib/ssh.ts`. A key that was confirmed in the form is kept
   with the host and port that showed it, and sent only for those.
+- `KeyDialog.svelte` asks about a key. It stands outside of the form on the page, where
+  Enter would save the connection. A key can be accepted only by a box and a button,
+  because the question can come while somebody types.
 
 **Running a query.** `Session::run` splits the script and runs one statement at
 a time. A plain query becomes a scrollable server cursor inside a transaction,
