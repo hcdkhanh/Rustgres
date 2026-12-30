@@ -131,7 +131,7 @@ button {
   transition: background-color var(--quick), border-color var(--quick), color var(--quick);
 }
 button:hover:not(:disabled, [aria-disabled="true"]) { background: var(--raised); }
-button:is(:disabled, [aria-disabled="true"]) { opacity: 0.5; cursor: default; }
+button:disabled, button[aria-disabled="true"] { opacity: 0.5; cursor: default; }
 button.primary { border-color: transparent; background: var(--accent); color: var(--on-accent); }
 button.primary:hover:not(:disabled, [aria-disabled="true"]) { background: var(--accent-hover); }
 button.danger { border-color: transparent; background: var(--danger); color: var(--on-danger); }
