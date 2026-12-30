@@ -101,18 +101,17 @@
         autocomplete="off"
         autocapitalize="off"
         spellcheck="false"
-        aria-invalid={!!problems.secret}
-        aria-describedby="ssh-key-help"
+        aria-invalid={!!(problems.secret || file?.problem)}
+        aria-describedby="ssh-key-help ssh-key-file"
       ></textarea>
       <p id="ssh-key-help">
         {#if problems.secret}<span class="error">{problems.secret}</span>{/if}
-        {#if file?.problem}<span class="error">{file.problem}</span>{/if}
         {keeps ? "Leave it empty to keep the saved key." : "Paste the whole file. It is stored encrypted and never shown again."}
       </p>
       <div class="file">
         <input bind:this={input} type="file" hidden onchange={() => reading(read())} />
         <button type="button" aria-disabled={busy} onclick={() => input!.click()}>Read from a file…</button>
-        <span aria-live="polite">{file && !file.problem ? `Read from ${file.name}.` : ""}</span>
+        <span id="ssh-key-file" class={{ error: file?.problem }} aria-live="polite">{file ? (file.problem ?? `Read from ${file.name}.`) : ""}</span>
       </div>
     </div>
     <div class="full">
@@ -155,7 +154,7 @@
   label { display: block; margin-bottom: 4px; font-weight: 500; }
   p { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
   .error { color: var(--danger-text); }
-  /* A private key is covered like a password. */
+  /* Covered for those who look at the screen only. A screen reader still reads the key as text. */
   textarea { -webkit-text-security: disc; font-family: var(--mono); font-size: 12px; resize: vertical; }
   fieldset { display: flex; flex-wrap: wrap; align-content: start; gap: 0 16px; margin: 0; padding: 0; border: 0; }
   legend { margin-bottom: 4px; padding: 0; font-weight: 500; }

@@ -146,6 +146,26 @@ test("a screen reader gets the fingerprints with the question", async ({ page, b
   await expect(question(page)).toHaveAccessibleDescription(/No login was sent.*Confirmed before.*SHA256:\S+.*Shown now.*SHA256:\S+/);
 });
 
+test("a file that is no key is announced, and its field is marked", async ({ page, backend }) => {
+  void backend;
+  await login(page);
+  await tunnel(page).check();
+  await expect(privateKey(page)).toHaveAttribute("aria-invalid", "false");
+  const file = page.locator("input[type=file]");
+  await file.setInputFiles({ name: "backup.tar", mimeType: "", buffer: Buffer.alloc(64 * 1024 + 1, "x") });
+  const problem = page.locator("[aria-live=polite]").filter({ hasText: "backup.tar is too large for a private key." });
+  await expect(problem).toBeVisible();
+  await expect(privateKey(page)).toHaveAttribute("aria-invalid", "true");
+  await expect(privateKey(page)).toHaveAccessibleDescription(/backup\.tar is too large/);
+  await file.setInputFiles({ name: "id", mimeType: "", buffer: Buffer.from("not a key") });
+  await expect(privateKey(page)).toHaveAttribute("aria-invalid", "false");
+  // It was removed after it was chosen.
+  await page.evaluate(() => (File.prototype.text = () => Promise.reject(new Error("gone"))));
+  await file.setInputFiles({ name: "id2", mimeType: "", buffer: Buffer.from("x") });
+  await expect(page.locator("[aria-live=polite]").filter({ hasText: "id2 could not be read." })).toBeVisible();
+  await expect(privateKey(page)).toHaveAttribute("aria-invalid", "true");
+});
+
 test("the fields of the SSH server do not change while a test runs", async ({ page, backend }) => {
   const [key, hostA] = await made(backend, KEY, HOST_A);
   await connectThrough(backend, { privateKey: key, approvedKey: hostA });
