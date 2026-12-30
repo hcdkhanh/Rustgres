@@ -10,11 +10,15 @@
     problems: SshProblems;
     /** The confirmed key of this server, if there is one. */
     confirmed: ServerKey | null;
+    /** Whether something goes on, and nothing may change. */
+    busy: boolean;
+    /** Told about a file that is being read. */
+    reading: (work: Promise<void>) => void;
     /** The key that somebody has to confirm, or not. */
     asked: KeyQuestion | null;
     answer: (yes: boolean) => void;
   }
-  let { ssh = $bindable(), saved, problems, confirmed, asked, answer }: Props = $props();
+  let { ssh = $bindable(), saved, problems, confirmed, busy, reading, asked, answer }: Props = $props();
 
   /** Private keys are much smaller. */
   const LARGEST = 64 * 1024;
@@ -50,6 +54,7 @@
     <input
       id="ssh-{key}"
       bind:value={ssh[key]}
+      readonly={busy}
       autocomplete="off"
       autocapitalize="off"
       spellcheck="false"
@@ -70,6 +75,7 @@
       min="1"
       max="65535"
       bind:value={ssh.port}
+      readonly={busy}
       aria-invalid={!!problems.port}
       aria-describedby="ssh-port-help"
     />
@@ -78,8 +84,8 @@
   {@render text("SSH user", "user", "")}
   <fieldset>
     <legend>Log in with</legend>
-    <label class="choice"><input type="radio" name="ssh-login" value="key" bind:group={ssh.login} />Private key</label>
-    <label class="choice"><input type="radio" name="ssh-login" value="password" bind:group={ssh.login} />Password</label>
+    <label class="choice"><input type="radio" name="ssh-login" value="key" bind:group={ssh.login} aria-disabled={busy} />Private key</label>
+    <label class="choice"><input type="radio" name="ssh-login" value="password" bind:group={ssh.login} aria-disabled={busy} />Password</label>
   </fieldset>
 
   {#if ssh.login === "key"}
@@ -89,6 +95,7 @@
         id="ssh-key"
         rows="4"
         bind:value={ssh.privateKey}
+        readonly={busy}
         oninput={() => (file = undefined)}
         autocomplete="off"
         autocapitalize="off"
@@ -102,14 +109,14 @@
         {keeps ? "Leave it empty to keep the saved key." : "Paste the whole file. It is stored encrypted and never shown again."}
       </p>
       <div class="file">
-        <input bind:this={input} type="file" hidden onchange={read} />
-        <button type="button" onclick={() => input!.click()}>Read from a file…</button>
+        <input bind:this={input} type="file" hidden onchange={() => reading(read())} />
+        <button type="button" aria-disabled={busy} onclick={() => input!.click()}>Read from a file…</button>
         <span aria-live="polite">{file && !file.problem ? `Read from ${file.name}.` : ""}</span>
       </div>
     </div>
     <div class="full">
       <label for="ssh-passphrase">Passphrase</label>
-      <input id="ssh-passphrase" type="password" autocomplete="off" bind:value={ssh.passphrase} aria-describedby="ssh-passphrase-help" />
+      <input id="ssh-passphrase" type="password" autocomplete="off" readonly={busy} bind:value={ssh.passphrase} aria-describedby="ssh-passphrase-help" />
       <p id="ssh-passphrase-help">
         {keepsPassphrase ? "Leave it empty to keep the saved one." : "Only for a key that is encrypted."}
       </p>
@@ -122,6 +129,7 @@
         type="password"
         autocomplete="off"
         bind:value={ssh.password}
+        readonly={busy}
         aria-invalid={!!problems.secret}
         aria-describedby="ssh-password-help"
       />

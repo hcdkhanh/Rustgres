@@ -1,0 +1,144 @@
+import type { Page } from "@playwright/test";
+import { expect, login, test } from "./fixtures";
+import { button, editor } from "./helpers";
+import { gate } from "./importing";
+import {
+  connectThrough, fillDatabase, fillServer, made, no, privateKey, question, save, sshHost, sshPort, sshUser, tunnel,
+} from "./tunnel";
+
+const KEY = "ed25519-openssh.plain";
+const [HOST_A, HOST_B] = ["host-a-ed25519.pub", "host-b-ed25519.pub"];
+const edit = (page: Page) => page.getByRole("banner").getByRole("button", { name: "Edit connection" }).click();
+const name = (page: Page) => page.getByLabel("Name", { exact: true });
+const status = (page: Page) => page.getByRole("status");
+
+/** Holds the answer to a test back until `open`, and counts the tests. */
+async function holdTests(page: Page) {
+  const { open, opened } = gate();
+  const sent: { ssh: { approvedKey: string | null } }[] = [];
+  await page.route("**/connections/test", async (route) => {
+    sent.push(route.request().postDataJSON());
+    if (sent.length === 1) await opened;
+    await route.continue();
+  });
+  return { open, sent };
+}
+
+/** The form of a saved connection whose server has another key than the confirmed one. */
+async function withChangedKey(page: Page, backend: Parameters<typeof made>[0]) {
+  const [key, hostB] = await made(backend, KEY, HOST_B);
+  await connectThrough(backend, { privateKey: key, approvedKey: hostB });
+  await login(page);
+  await edit(page);
+  await expect(sshHost(page)).toBeVisible();
+}
+
+test("the fields of the SSH server do not change while a test runs", async ({ page, backend }) => {
+  const [key, hostA] = await made(backend, KEY, HOST_A);
+  await connectThrough(backend, { privateKey: key, approvedKey: hostA });
+  await login(page);
+  await edit(page);
+  await expect(sshHost(page)).toBeVisible();
+  const { open } = await holdTests(page);
+  await button(page, "Test").focus();
+  await page.keyboard.press("Enter");
+  await expect(status(page)).toHaveText("Connecting…");
+  await expect(button(page, "Test")).toBeFocused();
+  for (const field of [sshHost(page), sshPort(page), sshUser(page), privateKey(page), page.getByLabel("Passphrase")]) {
+    const before = await field.inputValue();
+    await field.click();
+    await expect(field).toBeFocused();
+    await page.keyboard.type("1");
+    await page.keyboard.press("ArrowUp");
+    await expect(field).toHaveValue(before);
+  }
+  await page.getByRole("radio", { name: "Password" }).click({ force: true });
+  await expect(page.getByRole("radio", { name: "Private key" })).toBeChecked();
+  await page.getByRole("radio", { name: "Private key" }).focus();
+  await page.keyboard.press("ArrowDown");
+  await expect(page.getByRole("radio", { name: "Private key" })).toBeChecked();
+  await tunnel(page).click({ force: true });
+  await expect(tunnel(page)).toBeChecked();
+  let choosing = false;
+  page.on("filechooser", () => (choosing = true));
+  await button(page, "Read from a file…").click({ force: true });
+  await page.waitForTimeout(200);
+  expect(choosing).toBe(false);
+  open();
+  await expect(status(page)).toContainText("Connected to Postgres 19");
+  await sshUser(page).fill("eva");
+  await expect(sshUser(page)).toHaveValue("eva");
+});
+
+test("the focus stays where somebody has moved it", async ({ page, backend }) => {
+  await withChangedKey(page, backend);
+  const { open } = await holdTests(page);
+  await button(page, "Test").focus();
+  await page.keyboard.press("Enter");
+  await name(page).click();
+  open();
+  await expect(no(page)).toBeFocused();
+  await no(page).click();
+  await expect(name(page)).toBeFocused();
+});
+
+test("Test and Save say that the fields of the SSH server are missing", async ({ page, backend }) => {
+  await login(page);
+  await fillDatabase(page, backend);
+  const missing = "Nothing was sent, because the fields of the SSH server are not loaded yet.";
+  const { open, opened } = gate();
+  await page.route("**/assets/*", async (route) => {
+    await opened;
+    await route.abort();
+  });
+  await tunnel(page).check();
+  await expect(page.getByText("Loading…")).toBeVisible();
+  for (const label of ["Test", "Save and connect"]) {
+    await button(page, label).click();
+    await expect(page.getByRole("alert")).toHaveText(missing);
+    await expect(status(page)).toHaveText("");
+  }
+  open();
+  await expect(page.getByRole("alert").filter({ hasText: "could not be loaded" })).toBeVisible();
+  for (const label of ["Test", "Save and connect"]) {
+    await button(page, label).click();
+    await expect(page.getByRole("alert").filter({ hasText: missing })).toBeVisible();
+  }
+  await page.unroute("**/assets/*");
+  await button(page, "Try again").click();
+  await expect(sshHost(page)).toBeVisible();
+  await button(page, "Test").click();
+  await expect(sshHost(page)).toBeFocused();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("a saved connection can be renamed although the fields are missing", async ({ page, backend }) => {
+  const [key, hostA] = await made(backend, KEY, HOST_A);
+  await connectThrough(backend, { privateKey: key, approvedKey: hostA });
+  await login(page);
+  await expect(editor(page)).toBeVisible();
+  await page.route("**/assets/*", (route) => route.abort());
+  await edit(page);
+  await expect(page.getByRole("alert")).toContainText("could not be loaded");
+  await name(page).fill("far away");
+  await save(page).click();
+  await expect(page.getByRole("combobox", { name: "Connection" })).toContainText("far away");
+});
+
+test("a test waits for the file with the key", async ({ page, backend }) => {
+  const [key] = await made(backend, KEY);
+  await login(page);
+  await fillDatabase(page, backend);
+  await fillServer(page);
+  await page.evaluate(() => {
+    const { text } = Blob.prototype;
+    File.prototype.text = async function () {
+      await new Promise((done) => setTimeout(done, 1000));
+      return text.call(this);
+    };
+  });
+  await page.locator("input[type=file]").setInputFiles({ name: "id", mimeType: "", buffer: Buffer.from(key!) });
+  await button(page, "Test").click();
+  await expect(status(page)).toHaveText("Connecting…");
+  await expect(question(page)).toBeVisible();
+});

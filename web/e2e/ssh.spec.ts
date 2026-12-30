@@ -136,26 +136,24 @@ test("a key confirmed for one address does not count for the next one", async ({
   await expect(page.getByRole("status")).toContainText("Connected to Postgres 19");
   await expect(page.getByText(fingerprint(hostA!))).toBeVisible();
   const sent: (string | null)[] = [];
-  const { open, opened } = gate();
   await page.route("**/connections/test", async (route) => {
     sent.push(route.request().postDataJSON().ssh.approvedKey);
-    if (sent.length === 1) await opened;
     await route.continue();
   });
   await sshPort(page).fill("26");
   await expect(page.getByText(fingerprint(hostA!))).toHaveCount(0);
-  // The address changes again while the server is still being asked for its key.
   await button(page, "Test").click();
-  await expect(page.getByRole("status")).toHaveText("Connecting…");
-  await sshPort(page).fill("25");
-  open();
   await expect(question(page)).toContainText(`${HOST}:26`);
   await expect(question(page)).toContainText(fingerprint(hostB!));
   await button(page, "Trust this key").click();
-  await expect(question(page)).toContainText(`${HOST}:25`);
+  await expect(page.getByRole("status")).toContainText("Connected to Postgres 19");
+  // Back at the first one, only the last answer counts, and it was about another address.
+  await sshPort(page).fill("22");
+  await expect(page.getByText(fingerprint(hostB!))).toHaveCount(0);
+  await button(page, "Test").click();
   await expect(question(page)).toContainText(fingerprint(hostA!));
   await no(page).click();
-  expect(sent).toEqual([null, null]);
+  expect(sent.map((key) => !!key)).toEqual([false, true, false]);
 });
 
 test("a changed key stops everything, and only the form can replace it", async ({ page, backend }) => {
