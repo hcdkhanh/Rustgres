@@ -229,7 +229,7 @@ On a Mac, use `Cmd` instead of `Ctrl`. The full list is under **Settings**,
 | `RUSTGRES_PASSWORD` | none, required | The password to log in with |
 | `RUSTGRES_PASSWORD_FILE` | | A file that holds the password, instead of the variable above |
 | `DATABASE_URL` | | A connection that is always in the list. In a password, write `@` as `%40`, `/` as `%2F` and `?` as `%3F` |
-| `RUSTGRES_KEY` | generated in `/data` | 64 hexadecimal characters that encrypt saved database passwords. Create one with `openssl rand -hex 32` |
+| `RUSTGRES_KEY` | generated in `/data` | 64 hexadecimal characters that encrypt saved passwords and keys. Create one with `openssl rand -hex 32` |
 | `RUSTGRES_SECURE_COOKIE` | `false` | Set to `true` behind HTTPS |
 | `RUSTGRES_PORT` | `8432` | The port inside the container |
 | `RUSTGRES_DATA_DIR` | `/data` | Where data is stored |
@@ -254,7 +254,7 @@ docker run --rm -v rustgres:/data -v "$PWD":/backup alpine tar xzf /backup/rustg
 With Compose, the volume is named `rustgres_rustgres`, and the commands to stop
 and start are `docker compose stop` and `docker compose start`.
 
-**Before you upgrade from 0.1, make a backup.** The new version changes the
+**Before you upgrade from 0.1 or 0.2, make a backup.** The new version changes the
 stored data when it first starts, and the old version refuses to open it
 afterwards. Your connections, tabs, history and settings are kept.
 
@@ -301,7 +301,13 @@ other sites.
   committed at once, as in `psql`. Rustgres goes by the function's volatility.
   Postgres treats functions as `VOLATILE` unless they are declared otherwise, so
   declare read-only ones `STABLE` to see the first rows of a large result
-  sooner. Functions called only through operators or casts are not noticed.
+  sooner. Functions called only through operators or casts are not noticed here.
+- **Going back in a result works out its rows again**, and so does an export.
+  The rows are kept instead when the query calls a `VOLATILE` function, also
+  through an operator or a cast that you wrote. A function that is declared
+  `STABLE` or `IMMUTABLE` by mistake, although it calls `random()` for example,
+  shows other values then. So does a `VOLATILE` cast that Postgres adds by
+  itself in a few places, such as a `UNION`.
 - **Closing the browser ends its sessions** after 10 minutes, and rolls back
   open transactions. The text of your tabs is kept.
 - **Editing needs a primary key**, and is off while a tab has a transaction that
