@@ -362,3 +362,53 @@ test("leaving the palette or Settings with Escape keeps what the form holds", as
   await page.keyboard.press("Escape");
   await expect(editor(page)).toBeVisible();
 });
+
+for (const theme of ["light", "dark"] as const) {
+  test(`buttons that rest look the same as disabled ones in the ${theme} theme, and a save leads to the tab`, async ({ page, backend }) => {
+    await page.emulateMedia({ colorScheme: theme });
+    await login(page);
+    await fill(page, backend.database);
+    const { open, opened } = gate();
+    let tests = 0;
+    await page.route("**/connections/test", async (route) => {
+      tests++;
+      await opened;
+      await route.continue();
+    });
+    const save = button(page, "Save and connect");
+    /** How it looks under the mouse, once every transition is over. */
+    const look = async (name: string) => {
+      await button(page, name).hover({ force: true });
+      return button(page, name).evaluate(async (e) => {
+        await Promise.all(e.getAnimations().map((animation) => animation.finished));
+        const { opacity, cursor, backgroundColor, filter } = getComputedStyle(e);
+        return { opacity, cursor, backgroundColor, filter };
+      });
+    };
+    const usable = { Test: await look("Test"), "Save and connect": await look("Save and connect") };
+    await page.mouse.move(0, 0);
+    await save.focus();
+    await page.keyboard.down("Enter");
+    await expect(page.getByRole("status")).toHaveText("Connecting…");
+    for (const name of ["Test", "Save and connect"] as const) {
+      const resting = await look(name);
+      expect(resting).toMatchObject({ opacity: "0.5", cursor: "default" });
+      expect(resting.backgroundColor).not.toBe(usable[name].backgroundColor);
+      // Exactly what `disabled` would give it.
+      await button(page, name).evaluate((e: HTMLButtonElement) => (e.disabled = true));
+      expect(await look(name)).toEqual(resting);
+      await button(page, name).evaluate((e: HTMLButtonElement) => (e.disabled = false));
+      await button(page, name).click({ force: true });
+    }
+    await save.focus();
+    // The key is still held down when the form goes away.
+    await page.keyboard.down("Enter");
+    open();
+    await expect(page.getByRole("combobox", { name: "Connection" })).toContainText(backend.database);
+    await page.keyboard.down("Enter");
+    await page.keyboard.up("Enter");
+    expect(tests).toBe(1);
+    // Nothing had the focus once the form was gone, so the tab got it, and from there the editor.
+    await expect.poll(() => page.evaluate(() => document.activeElement !== document.body)).toBe(true);
+  });
+}
