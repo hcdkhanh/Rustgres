@@ -1624,17 +1624,21 @@ impl Session {
     }
 
     /// Closes the open result when it has not been used for `limit`. Leaves it open when that would
-    /// have to wait for a request to stop, or could be stopped by one.
+    /// have to wait for a request to stop. When one could still stop that, the connection is closed,
+    /// or the result would keep its locks. The next statement would do that anyway.
     pub async fn close_idle_cursor(&self, limit: Duration) {
         let Ok(mut state) = self.state.try_lock() else { return };
         self.tidying.store(true, Ordering::SeqCst);
         // In this order, because a cancel counts its request before it looks at this.
         self.postgres_done.store(true, Ordering::SeqCst);
-        if self.requests.are_under_way() || self.requests.doubt().is_some() {
+        let is_unused = |cursor: &Cursor| cursor.last_used.elapsed() >= limit;
+        if self.requests.are_under_way() || !state.cursor.as_ref().is_some_and(is_unused) {
             return;
         }
-        if state.cursor.as_ref().is_some_and(|cursor| cursor.last_used.elapsed() >= limit) {
+        if self.requests.doubt().is_none() {
             let _ = self.close_cursor(&mut state).await;
+        } else if self.tx() == Tx::Auto {
+            self.give_up(&mut state).await;
         }
     }
 

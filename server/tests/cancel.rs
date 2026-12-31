@@ -420,6 +420,37 @@ async fn a_rollback_in_doubt_closes_the_connection() {
     .await;
 }
 
+/// Its transaction would keep the locks for as long as the tab is open.
+#[tokio::test]
+async fn an_unused_result_in_doubt_keeps_no_locks() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute("create table t(a int); set lock_timeout = '5s'").await.unwrap();
+        let between = Between::new(db.clone(), SslMode::Disable).await;
+        let s = between.session().await;
+        let script = "select g from generate_series(1, 600) g left join t on true, pg_sleep(1)";
+        let (_, stopped) = between.stop_late(&s, script).await;
+        // It cannot be closed yet, and may still turn out to be in order.
+        s.close_idle_cursor(Duration::ZERO).await;
+        assert!(!s.is_lost());
+        stopped.await.unwrap().unwrap_err();
+        s.close_idle_cursor(Duration::from_secs(300)).await;
+        assert!(!s.is_lost());
+        s.close_idle_cursor(Duration::ZERO).await;
+        client.batch_execute("drop table t").await.unwrap();
+
+        // What the user has begun is not given up.
+        let s = between.session().await;
+        run(&s, "begin; create table kept()").await.ok();
+        let (_, stopped) =
+            between.stop_late(&s, "select g from generate_series(1, 600) g, pg_sleep(1)").await;
+        stopped.await.unwrap().unwrap_err();
+        s.close_idle_cursor(Duration::ZERO).await;
+        assert_eq!((s.is_lost(), s.tx()), (false, Tx::Open));
+    })
+    .await;
+}
+
 /// Doubt after this script, without a transaction. `too` is what is said of its result.
 async fn doubt_after(db: TestDb, script: &'static str, too: &str) {
     let between = Between::new(db, SslMode::Disable).await;
