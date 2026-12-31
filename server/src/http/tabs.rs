@@ -14,7 +14,7 @@ use crate::{
         exports::{Download, Exported, NotBegun, Order, ended},
         refine::Refinement,
         registry::Turn,
-        session::{Options, Session, expired},
+        session::{Options, RowCells, Session, expired},
     },
     sql,
     store::{EditorTab, HistoryStatus, NewHistory, SaveTab, Store},
@@ -453,6 +453,22 @@ pub async fn export_file(
     send_file(session, download).await
 }
 
+#[derive(Deserialize)]
+pub struct CellsAt {
+    cells: Vec<RowCells>,
+}
+
+/// Several values in full, for a copy.
+pub async fn cells(
+    State(app): State<AppState>,
+    Path((id, result)): Path<(String, u64)>,
+    Json(at): Json<CellsAt>,
+) -> Result<Json<Value>> {
+    let session = session(&app, &id)?;
+    let values = to_the_end(async move { session.cells(result, &at.cells).await }).await??;
+    Ok(Json(json!({ "values": values })))
+}
+
 fn not_begun(why: NotBegun) -> ApiError {
     match why {
         NotBegun::Unknown => ApiError::not_found("The export"),
@@ -520,26 +536,47 @@ pub struct ExportRows {
     table: Option<Target>,
     #[serde(default)]
     harmless_formulas: bool,
+    /// Whether it is for the clipboard: an `INSERT` has no transaction around it, and the text
+    /// comes as JSON. When that breaks off, the browser notices, whatever is in between.
+    #[serde(default)]
+    clipboard: bool,
     /// These two are as they came with the result.
     columns: Vec<ColumnInfo>,
     #[serde(default)]
     styles: Styles,
-    rows: Vec<Vec<Cell>>,
+    rows: Vec<Vec<Given>>,
+}
+
+/// A cell of the browser.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Given {
+    /// Of a new row, in which the user has left it open.
+    Missing {
+        default: bool,
+    },
+    Cell(Cell),
 }
 
 pub async fn export_rows(Json(body): Json<ExportRows>) -> Result<Response> {
-    let ExportRows { format, name, table, harmless_formulas, columns, styles, rows } = body;
+    let ExportRows { format, name, table, harmless_formulas, clipboard, columns, styles, rows } =
+        body;
     let choices = Choices { format, table, harmless_formulas };
     let mut encoder = Encoder::new(&choices, &columns, &styles)
         .map_err(|message| PgFail::new(FailKind::Rejected, message))?;
+    if clipboard {
+        encoder = encoder.bare();
+    }
     let mut file = encoder.head();
     for row in &rows {
         if row.len() != columns.len() {
             return Err(ApiError::invalid("A row does not have one value for each column."));
         }
-        let text = |cell: &'_ Cell| match cell {
-            Cell::Null => None,
-            Cell::Text(text) | Cell::Shortened { short: text, .. } => Some(text.clone()),
+        let text = |given: &'_ Given| match given {
+            Given::Missing { .. } | Given::Cell(Cell::Null) => None,
+            Given::Cell(Cell::Text(text) | Cell::Shortened { short: text, .. }) => {
+                Some(text.clone())
+            }
         };
         let values: Vec<Option<String>> = row.iter().map(text).collect();
         let values: Vec<Option<&str>> = values.iter().map(Option::as_deref).collect();
@@ -547,9 +584,14 @@ pub async fn export_rows(Json(body): Json<ExportRows>) -> Result<Response> {
             // Programs that read a script take it for the end of the line.
             return Err(ApiError::invalid("A value holds a zero character."));
         }
-        file.extend(encoder.row(&values));
+        let lacks = |column: usize| matches!(row[column], Given::Missing { default: true });
+        file.extend(encoder.row_with(&values, lacks));
     }
     file.extend(encoder.tail());
+    if clipboard {
+        let text = String::from_utf8(file).map_err(|e| ApiError::internal(e.to_string()))?;
+        return Ok(Json(json!({ "text": text })).into_response());
+    }
     Ok((attachment(format, &name), file).into_response())
 }
 
