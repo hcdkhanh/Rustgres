@@ -7,7 +7,7 @@ use super::{
     edit::ApplyFail,
     event::{
         Cell, ColumnInfo, Depends, End, Event, FailKind, Fill, LONG_VALUES, PgFail, Styles, Tx,
-        TypeParts, char_position, unexplained,
+        TypeParts, char_position, holds_dates, unexplained,
     },
     export::Encoder,
     exports::{BEGIN_WITHIN, Download, Exported, Exports, NotBegun, Order},
@@ -40,6 +40,9 @@ const PAGE_STEPS: [u64; 3] = [10, 90, 400];
 const EXPORT_BATCH: u64 = 2000;
 const EXPORT_PART: usize = 64 * 1024;
 const DIRECT_LIMIT: u64 = 10_000;
+/// The most values and bytes that are read in full at once. The browser holds both.
+const FULL_VALUES: usize = 500;
+const FULL_BYTES: usize = 10 * 1024 * 1024;
 /// How long a statement gets to stop before it is asked again.
 const CANCEL_AGAIN: Duration = Duration::from_secs(1);
 const CURSOR: &str = "rustgres_c";
@@ -117,6 +120,13 @@ impl Default for Options {
     fn default() -> Self {
         Options { row_limit: None, timeout_ms: None, autocommit: true, reconnect: true }
     }
+}
+
+/// Values of one row that are wanted in full. Rows and columns count from 0.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RowCells {
+    pub row: u64,
+    pub columns: Vec<usize>,
 }
 
 /// Why Rustgres told Postgres to stop a statement.
@@ -850,8 +860,9 @@ impl Session {
             .iter()
             .map(|c| ColumnInfo::new(c.name(), c.type_(), parts))
             .collect();
-        for (column, fill) in columns.iter_mut().zip(&state.fills) {
+        for ((column, fill), of) in columns.iter_mut().zip(&state.fills).zip(prepared.columns()) {
             column.fill = *fill;
+            column.dates = holds_dates(of.type_(), parts);
         }
         let floats: Vec<bool> =
             prepared.columns().iter().map(|c| Depends::Floats.is_in(c.type_(), parts)).collect();
@@ -1466,8 +1477,69 @@ impl Session {
             SimpleQueryMessage::Row(row) if column < row.len() => Some(row.try_get(column)),
             _ => None,
         });
-        let value = found.ok_or_else(|| rejected("The result has no such cell."))??;
+        let value = found.ok_or_else(no_cell)??;
         Ok(value.map(str::to_owned))
+    }
+
+    /// The full values of several cells, in the order asked. Each row is read once.
+    pub async fn cells(
+        &self,
+        result_id: u64,
+        wanted: &[RowCells],
+    ) -> Result<Vec<Vec<Option<String>>>, PgFail> {
+        let count: usize = wanted.iter().map(|at| at.columns.len()).sum();
+        if count > FULL_VALUES || wanted.len() > FULL_VALUES {
+            let message = format!("At most {FULL_VALUES} long values can be read at a time.");
+            return Err(rejected(&message));
+        }
+        // Postgres takes no larger number here.
+        if wanted.iter().any(|at| at.row >= i32::MAX as u64) {
+            return Err(no_cell());
+        }
+        let state = &mut *self.start_reading().await?;
+        self.use_cursor(state, result_id)?;
+        let fetch = |at: &RowCells| format!("FETCH ABSOLUTE {} FROM {CURSOR}", at.row + 1);
+        let fetches: Vec<String> = wanted.iter().map(fetch).collect();
+        let (values, bytes) = match self.read_cells(&fetches.join("; "), wanted).await {
+            Ok(read) => read,
+            Err(e) => return Err(self.failed_page(state, self.fail(e)).await),
+        };
+        state.touch();
+        if bytes > FULL_BYTES {
+            let message = "These values have more than 10 MB together. Export the result instead.";
+            return Err(rejected(message));
+        }
+        if values.len() < wanted.len() {
+            return Err(no_cell());
+        }
+        Ok(values)
+    }
+
+    /// Reads a row with each `FETCH`, and returns the wanted values and how many bytes they have.
+    /// Leaves out a row that does not exist, or lacks a wanted column. Keeps no more than
+    /// [`FULL_BYTES`].
+    async fn read_cells(
+        &self,
+        fetches: &str,
+        wanted: &[RowCells],
+    ) -> Result<(Vec<Vec<Option<String>>>, usize), tokio_postgres::Error> {
+        let mut stream = pin!(self.client().await.simple_query_raw(fetches).await?);
+        let mut rows = Vec::with_capacity(wanted.len());
+        let mut bytes = 0;
+        // It is read to its end in any case, or the tab's next statement would have to wait for it.
+        while let Some(message) = stream.next().await {
+            let SimpleQueryMessage::Row(row) = message? else { continue };
+            let columns = &wanted[rows.len()].columns;
+            if columns.iter().any(|column| *column >= row.len()) {
+                continue;
+            }
+            let mut values = Vec::with_capacity(columns.len());
+            for column in columns {
+                values.push(keep(row.try_get(*column)?, &mut bytes));
+            }
+            rows.push(values);
+        }
+        Ok((rows, bytes))
     }
 
     /// Returns the plan of one statement. Analyzing runs it, and then undoes what it did.
@@ -1770,6 +1842,16 @@ fn rejected(message: &str) -> PgFail {
     PgFail::new(FailKind::Rejected, message)
 }
 
+fn no_cell() -> PgFail {
+    rejected("The result has no such cell.")
+}
+
+/// Counts a value, and keeps it only while all together have no more than [`FULL_BYTES`].
+fn keep(value: Option<&str>, bytes: &mut usize) -> Option<String> {
+    *bytes += value.map_or(0, str::len);
+    value.filter(|_| *bytes <= FULL_BYTES).map(str::to_owned)
+}
+
 /// Why a query is not run once more, be it to refine its result or only to read the rows again.
 fn not_again(why: &str, how: &Refinement) -> PgFail {
     let purpose = if how.is_empty() { "" } else { " to sort or filter it" };
@@ -1822,4 +1904,22 @@ async fn forward_notices(state: &mut State, out: &Out) -> Result<(), Stop> {
         send(out, notice).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn values_past_the_limit_are_counted_but_not_kept() {
+        let half = "x".repeat(FULL_BYTES / 2);
+        let mut bytes = 0;
+        for _ in 0..2 {
+            assert_eq!(keep(Some(&half), &mut bytes).as_ref(), Some(&half));
+        }
+        assert_eq!(keep(None, &mut bytes), None);
+        assert_eq!(keep(Some("y"), &mut bytes), None);
+        assert_eq!(keep(Some(&half), &mut bytes), None);
+        assert_eq!(bytes, FULL_BYTES / 2 * 3 + 1);
+    }
 }

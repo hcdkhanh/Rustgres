@@ -39,6 +39,8 @@ export const app = $state({
   notice: null as string | null,
   /** What went wrong with exported files. Other messages do not replace it. */
   fileNotice: null as string | null,
+  /** A message about something that went well, but not quite as one may expect. */
+  remark: null as string | null,
   question: null as Question | null,
   palette: null as null | "commands" | "history" | "tables",
 });
@@ -109,6 +111,8 @@ export async function enter() {
   }
   await Promise.all(whenEntering.map((load) => load()));
   setConnections(connections);
+  // It is about a copy from before the login.
+  app.remark = null;
   app.loggedIn = true;
   for (const work of whenEntered) work();
 }

@@ -73,6 +73,7 @@ export class GridState {
     focus: () => this.view.focus(),
     copy: () => report(copy(this)),
     copyRow: () => report(copy(this, { rows: true })),
+    copyAs: (as) => report(copy(this, { as })),
     view: () => report(this.viewValue()),
     sort: (descending) => sortBy(this.of, this.selection.cursor.column, descending),
     addRow: () => this.editing.addRow(),

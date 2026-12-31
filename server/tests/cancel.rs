@@ -18,7 +18,7 @@ use rustgres::{
         exports::Order,
         import::ImportFail,
         registry::{Limits, Registry},
-        session::{Options, Parts, Session},
+        session::{Options, Parts, RowCells, Session},
     },
     store::SslMode,
 };
@@ -423,6 +423,8 @@ async fn an_open_transaction_is_kept_until_the_request_is_confirmed() {
         }
         let page = collect(|out| s.rows(result, 500, out)).await;
         assert_eq!(page.one("failed")["error"]["message"], REFUSED);
+        let cells = [RowCells { row: 0, columns: vec![0] }];
+        assert_eq!(s.cells(result, &cells).await.unwrap_err().message, REFUSED);
         assert_eq!(s.tx(), Tx::Open);
 
         between.let_go();

@@ -2,12 +2,15 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { CatalogObject } from "./catalog.svelte";
 import { prepare } from "./export";
 import { Cells } from "./grid/cells.svelte";
+import { copy } from "./grid/copy";
+import type { GridState } from "./grid/state.svelte";
 import { Result } from "./result.svelte";
 import { Tab } from "./tab.svelte";
 
 // What a page has, and these modules look for when they are loaded.
 vi.hoisted(() => Object.assign(globalThis, { addEventListener() {}, localStorage: { getItem: () => null, setItem() {} } }));
 vi.mock("./layout.svelte", () => ({ layout: { results: true }, setLayout() {} }));
+vi.mock("./grid/clipboard", () => ({ copyLater: async (text: Promise<string>) => !!(await text) }));
 vi.mock("./history.svelte", () => ({ history: { changed() {} } }));
 vi.mock("./app.svelte", () => ({ app: { notice: null, fileNotice: null, exportPanel: null, connectionId: null }, ask: vi.fn(), report: vi.fn() }));
 
@@ -29,10 +32,11 @@ beforeEach(() => {
   tab.shown = result;
   vi.stubGlobal("fetch", (url: string, { signal }: { signal?: AbortSignal } = {}) => {
     const what = new URL(url, "http://localhost").pathname.split("/").at(-1)!;
+    if (signal?.aborted) return Promise.reject(signal.reason);
     sent.push(what);
     return new Promise((resolve, reject) => {
       signal?.addEventListener("abort", () => reject(signal.reason));
-      const text = { cancel: "", explain: '{"plan":""}', count: '{"count":1}', cell: '{"value":""}', exports: '{"key":"k"}', apply: "" }[what];
+      const text = { cancel: "", explain: '{"plan":""}', count: '{"count":1}', cell: '{"value":""}', cells: '{"values":[["long"]]}', exports: '{"key":"k"}', apply: "" }[what];
       answer[what] = async () => {
         resolve(new Response(text ?? '{"type":"tx","state":"auto"}\n'));
         await vi.advanceTimersByTimeAsync(50);
@@ -46,7 +50,14 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+/** Loading can be stopped as soon as it is shown. */
+const SHOWN = 400;
 const later = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+function copyCell() {
+  const range = { top: 0, bottom: 0, left: 0, right: 0 };
+  return copy({ of: { tab, result }, cells: new Cells({ tab, result }), selection: { range } } as unknown as GridState);
+}
 
 /** Everything that Postgres does for a tab. */
 const works: Record<string, () => Promise<unknown>> = {
@@ -57,6 +68,7 @@ const works: Record<string, () => Promise<unknown>> = {
   rows: () => result.pages.fetch(500, 501),
   count: () => result.count(tab),
   cell: () => new Cells({ tab, result }).full(0, 0),
+  cells: () => copyCell(),
   exports: () => prepare(tab, result, { format: "csv" }),
   apply: () => tab.table!.apply(),
 };
@@ -64,6 +76,7 @@ const works: Record<string, () => Promise<unknown>> = {
 for (const [name, begin] of Object.entries(works)) {
   test(`a stop whose answer is late does not reach what comes next: ${name}`, async () => {
     const first = result.count(tab);
+    await later(SHOWN);
     const stop = tab.cancel();
     await later(50);
     await answer.count!();
@@ -131,6 +144,7 @@ test("what waits for the answer to a stop can be stopped too", async () => {
 
 test("what begins while a stop goes on waits for its end", async () => {
   const first = result.count(tab);
+  await later(SHOWN);
   const stop = tab.cancel();
   await later(50);
   const next = result.pages.fetch(500, 501);
@@ -145,6 +159,36 @@ test("what begins while a stop goes on waits for its end", async () => {
   expect(sent).toEqual(["count", "cancel", "cancel", "rows"]);
   await answer.rows!();
   await next;
+});
+
+test("a stop ends the copy that waits, and not the next one", async () => {
+  const first = result.count(tab);
+  await later(SHOWN);
+  const stopped = expect(copyCell()).rejects.toThrow("Nothing was copied, because it was stopped.");
+  const stop = tab.cancel();
+  await later(50);
+  const next = copyCell();
+  await answer.count!();
+  await answer.cancel!();
+  await Promise.all([first, stop, stopped]);
+  await later(50);
+  expect(sent).toEqual(["count", "cancel", "cells"]);
+  await answer.cells!();
+  await next;
+});
+
+test("what still waits for the answer to a stop is not sent when the tab is closed", async () => {
+  const first = tab.run("select 1");
+  const stop = tab.cancel();
+  await later(50);
+  await answer.run!();
+  await first;
+  const next = tab.run("delete from t");
+  tab.leave();
+  await answer.cancel!();
+  await Promise.all([stop, next]);
+  await later(1000);
+  expect(sent).toEqual(["run", "cancel"]);
 });
 
 test("a stop that nobody answers does not keep the tab waiting for ever", async () => {

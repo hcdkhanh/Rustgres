@@ -72,7 +72,7 @@ export class Tab {
   /** What goes on that a stop can reach, but for an export. */
   private works = new Set<object>();
   /** How many stops wait for the end of what they are for. */
-  private stops = $state(0);
+  private stopsShown = $state(0);
   /** Set while a request to stop can be on its way. */
   private stop: Promise<void> | undefined;
   /** Whether the user has closed it. */
@@ -82,6 +82,8 @@ export class Tab {
   /** Whether more of a result is taking a while to load. */
   loading = $state(false);
   private loads = 0;
+  /** Each ends something that waits only in the browser. */
+  private readonly stops = new Set<(why: string) => void>();
   results = $state<Result[]>([]);
   shown = $state<Result>();
   pane = $state<Pane>("result");
@@ -166,12 +168,13 @@ export class Tab {
 
   /** Whether something goes on here that the user can stop. */
   get canStop() {
-    return this.running || this.exporting || this.loading || !!this.importing?.busy;
+    // What ends in the browser harms nothing, so it can be stopped before it is shown.
+    return this.running || this.exporting || this.loading || this.stops.size > 0 || !!this.importing?.busy;
   }
 
   /** Whether the user has stopped what goes on, which can take the server a while. */
   get stopping() {
-    return this.stops > 0;
+    return this.stopsShown > 0;
   }
 
   /** Whether the server may not have the tab as it is here. */
@@ -445,14 +448,19 @@ export class Tab {
    * Postgres does for this tab when it arrives. Belongs before everything that is sent there.
    */
   async settled() {
-    if (this.stop) await this.stop;
+    if (!this.stop) return;
+    await this.stop;
+    // The server would open a new connection for it, and do what nobody can see.
+    if (this.closed) throw new Error("The tab was closed.");
   }
 
   /** Stops what goes on now, and nothing that begins later. */
   async cancel() {
     if (this.importing?.busy) return this.importing.cancel();
+    // Stopping rows on their way closes their result, so that is only for what the user can see.
+    const works = this.running || this.loading ? [...this.works] : [];
     const { exporting } = this;
-    const works = [...this.works];
+    this.stopWaiting("it was stopped");
     if (!exporting && !works.length) return;
     this.stopExport?.();
     const goesOn = () => works.some((work) => this.works.has(work));
@@ -482,23 +490,39 @@ export class Tab {
 
   /** Shows a stop until its end. After an error, the server still tries to stop what goes on. */
   private async showStop(goesOn: () => boolean) {
-    this.stops++;
+    this.stopsShown++;
     while (goesOn()) await soon();
-    this.stops--;
+    this.stopsShown--;
   }
 
-  /** Counts `work` as loading, which can be cancelled. */
-  async waitFor<T>(work: () => Promise<T>): Promise<T> {
+  /** Ends the work that can be stopped in the browser, and tells it why. */
+  private stopWaiting(why: string) {
+    for (const stop of this.stops) stop(why);
+  }
+
+  /** Ends what waits for this tab, which is closed. What still arrives for its results does not matter. */
+  leave() {
+    this.closed = true;
+    this.stopExport?.();
+    this.stopWaiting("the tab was closed");
+    for (const result of this.results) result.pages.clear();
+  }
+
+  /** Counts `work` as loading, which can be cancelled: by `stop`, or else by stopping the server. */
+  async waitFor<T>(work: () => Promise<T>, stop?: (why: string) => void): Promise<T> {
     const loading = {};
-    this.works.add(loading);
+    if (stop) this.stops.add(stop);
+    else this.works.add(loading);
     this.loads++;
     const timer = setTimeout(() => (this.loading = true), SHOW_LOADING);
     try {
-      await this.settled();
+      // What ends in the browser waits by itself, right before it asks the server for something.
+      if (!stop) await this.settled();
       return await work();
     } finally {
       clearTimeout(timer);
-      this.works.delete(loading);
+      if (stop) this.stops.delete(stop);
+      else this.works.delete(loading);
       if (!--this.loads) this.loading = false;
     }
   }

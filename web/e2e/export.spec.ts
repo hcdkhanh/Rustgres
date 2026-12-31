@@ -369,7 +369,8 @@ test("a tab and a page that still export are not closed without a question", asy
   await expect(status(page)).toContainText("Exporting");
   await page.keyboard.press("Alt+w");
   await button(page, "Close tab").click();
-  await expect(page.getByRole("alert")).toContainText("query1.csv");
+  await expect(page.getByRole("alert")).toContainText("query1.csv may be incomplete");
+  await expect(page.getByRole("alert")).toContainText("Its tab was closed.");
 });
 
 /** Begins to run without waiting for the end. */
