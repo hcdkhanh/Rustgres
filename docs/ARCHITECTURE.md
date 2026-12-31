@@ -56,7 +56,8 @@ the next statement. With an open transaction it is refused until Postgres has
 answered or the user rolls back, but after two minutes nobody waits for that
 answer any more. Without a transaction the tab gets a new connection. In the
 page, a stop is only for what goes on when the user asks for it: `Tab.settled`
-holds back what begins later until the server has answered.
+holds back what begins later until the server has answered. What is stopped while
+it waits there ends at once and is never sent.
 
 **SSH tunnels.** When `ConnConfig` has a `SharedTunnel`, `connect` opens a channel
 through that SSH server and gives it to the library as its connection. The

@@ -125,23 +125,47 @@ test("a stop ends with the run that it was for", async () => {
   expect(tab.stopping).toBe(false);
 });
 
-test("what waits for the answer to a stop can be stopped too", async () => {
+for (const [name, begin] of Object.entries(works)) {
+  test(`what is stopped before it was sent ends at once, and is never sent: ${name}`, async () => {
+    const first = result.count(tab);
+    await later(SHOWN);
+    const stop = tab.cancel();
+    await later(50);
+    await answer.count!();
+    await first;
+    const ended = vi.fn();
+    const next = begin().then(ended, ended);
+    await later(50);
+    expect(ended).not.toHaveBeenCalled();
+    expect(tab.canStop).toBe(true);
+    const again = tab.cancel();
+    await later(50);
+    // Also without the answer to the first stop.
+    expect(ended).toHaveBeenCalled();
+    const said = [ended.mock.calls[0]![0]?.message, tab.failure?.text, result.problem, tab.table!.failed?.message];
+    expect(said).toContain(name === "cells" ? "Nothing was copied, because it was stopped." : "Cancelled before this statement ran.");
+    expect([tab.running, tab.stopping, tab.canStop]).toEqual([false, false, false]);
+    await answer.cancel!();
+    await Promise.all([stop, next, again]);
+    await later(1000);
+    expect(sent).toEqual(["count", "cancel"]);
+    // The result is as it was.
+    expect(result.expired).toBe(false);
+  });
+}
+
+test.each(["run", "refine"])("a %s that is stopped before it was sent counts as cancelled", async (name) => {
   const first = tab.run("select 1");
   const stop = tab.cancel();
   await later(50);
   await answer.run!();
   await first;
-  const next = tab.run("select 2");
-  const again = tab.cancel();
+  void works[name]!();
+  void tab.cancel();
+  await later(50);
+  expect([tab.running, tab.cancelled]).toEqual([false, true]);
   await answer.cancel!();
   await stop;
-  await later(50);
-  // In any order, because it is asked again until it is heard.
-  expect(sent.slice(0, 4).sort()).toEqual(["cancel", "cancel", "run", "run"]);
-  expect([tab.running, tab.stopping]).toEqual([true, true]);
-  await answer.run!();
-  await answer.cancel!();
-  await Promise.all([next, again]);
 });
 
 test("what begins while a stop goes on waits for its end", async () => {

@@ -148,6 +148,40 @@ test("a stop whose answer is late does not reach the next run", async ({ workspa
   expect(await backend.sql("select a from kept order by a")).toEqual([["1"], ["2"]]);
 });
 
+test("a run that is stopped before it was sent does nothing", async ({ workspace: page, backend }) => {
+  await backend.sql("create table go(a int); create table kept(a int); insert into kept values (1)");
+  const asked: string[] = [];
+  page.on("request", (request) => {
+    const what = request.url().split("/").at(-1)!;
+    if (["run", "cancel"].includes(what)) asked.push(what);
+  });
+  let answer = () => {};
+  const late = new Promise<void>((go) => (answer = go));
+  await page.route("**/cancel", async (route) => {
+    await late;
+    await route.continue();
+  });
+  await runAll(page, "do $$ begin while not exists (select from go) loop perform pg_sleep(0.05); end loop; end $$");
+  await expect(status(page)).toContainText("Running");
+  await page.keyboard.press("Escape");
+  await expect(status(page)).toContainText("Stopping");
+  await backend.sql("insert into go values (1)");
+  await expect(status(page)).not.toContainText(/Running|Stopping/);
+  await runAll(page, "insert into kept values (2)");
+  await expect(status(page)).toContainText("Running");
+  await page.keyboard.press("Escape");
+  // It ends at once, although the first stop has no answer yet.
+  await expect(page.getByText("Cancelled before this statement ran.").first()).toBeVisible();
+  await expect(status(page)).toContainText("Cancelled");
+  expect(asked).toEqual(["run", "cancel"]);
+  const answered = page.waitForResponse("**/cancel");
+  answer();
+  await answered;
+  await runAll(page, "select count(*) from kept");
+  await expect(page.getByRole("gridcell", { name: "1", exact: true })).toBeVisible();
+  expect(asked).toEqual(["run", "cancel", "run"]);
+});
+
 test("an open transaction can be committed or rolled back", async ({ workspace: page, backend }) => {
   await backend.sql("create table t(a int)");
   await runAll(page, "begin; insert into t values (1)");

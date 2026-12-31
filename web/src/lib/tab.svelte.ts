@@ -75,6 +75,8 @@ export class Tab {
   private stopsShown = $state(0);
   /** Set while a request to stop can be on its way. */
   private stop: Promise<void> | undefined;
+  /** Each ends something that waits for that, before anything of it is sent. */
+  private readonly unsent = new Set<() => void>();
   /** Whether the user has closed it. */
   closed = false;
   /** Set while the server checks an export whose download would follow. */
@@ -169,7 +171,7 @@ export class Tab {
   /** Whether something goes on here that the user can stop. */
   get canStop() {
     // What ends in the browser harms nothing, so it can be stopped before it is shown.
-    return this.running || this.exporting || this.loading || this.stops.size > 0 || !!this.importing?.busy;
+    return this.running || this.exporting || this.loading || this.stops.size + this.unsent.size > 0 || !!this.importing?.busy;
   }
 
   /** Whether the user has stopped what goes on, which can take the server a while. */
@@ -282,7 +284,7 @@ export class Tab {
       this.pane = "messages";
     };
     try {
-      await this.settled();
+      await this.settled("cancelled");
       const reply = await request("POST", `/tabs/${this.id}/${action}`, { connectionId: this.connectionId, ...body });
       for await (const event of readEvents(reply)) {
         if (Array.isArray(event)) {
@@ -339,7 +341,9 @@ export class Tab {
       const unknown: PgFail = {
         kind: "rejected", message: errorText(e), detail: null, hint: null, sqlstate: null, position: null,
       };
-      fail((e instanceof ApiFail && e.pg) || unknown);
+      const error = (e instanceof ApiFail && e.pg) || unknown;
+      fail(error);
+      this.cancelled = error.kind === "cancelled";
     } finally {
       if (late) draw();
       end();
@@ -380,7 +384,7 @@ export class Tab {
     fresh.refinement = how;
     fresh.widths = [...old.widths];
     try {
-      await this.settled();
+      await this.settled("cancelled");
       const body = { connectionId: this.connectionId, statement: old.sql, ...how, options: runOptions() };
       const reply = await request("POST", `/tabs/${this.id}/refine`, body);
       for await (const event of readEvents(reply)) {
@@ -400,7 +404,9 @@ export class Tab {
         this.ms = fresh.ms;
       }
     } catch (e) {
-      old.problem = e instanceof ApiFail && e.pg ? this.explained(e.pg) : errorText(e);
+      const error = e instanceof ApiFail ? e.pg : null;
+      old.problem = error ? this.explained(error) : errorText(e);
+      this.cancelled = error?.kind === "cancelled";
     } finally {
       end();
     }
@@ -416,7 +422,7 @@ export class Tab {
     this.errorAt = null;
     this.messages = [];
     try {
-      await this.settled();
+      await this.settled("cancelled");
       const body = { connectionId: this.connectionId, statement, analyze, options: runOptions() };
       const { plan } = await api<{ plan: string }>("POST", `/tabs/${this.id}/explain`, body);
       this.plan = { text: plan, analyzed: analyze, sql: statement };
@@ -445,11 +451,24 @@ export class Tab {
 
   /**
    * Waits until no request to stop is on its way. It was meant for what went on before, but stops whatever
-   * Postgres does for this tab when it arrives. Belongs before everything that is sent there.
+   * Postgres does for this tab when it arrives. Belongs before everything that is sent there. Fails when the user
+   * stops what waits. Then nothing of it has happened, so what only reads a result is `rejected`, as on the server.
    */
-  async settled() {
-    if (!this.stop) return;
-    await this.stop;
+  async settled(kind: "cancelled" | "rejected" = "rejected") {
+    if (this.stop) {
+      let giveUp = () => {};
+      const stopped = new Promise<never>((_, reject) => {
+        const message = "Cancelled before this statement ran.";
+        const pg: PgFail = { kind, message, detail: null, hint: null, sqlstate: null, position: null };
+        giveUp = () => reject(new ApiFail(0, "postgres", message, pg));
+      });
+      this.unsent.add(giveUp);
+      try {
+        await Promise.race([this.stop, stopped]);
+      } finally {
+        this.unsent.delete(giveUp);
+      }
+    }
     // The server would open a new connection for it, and do what nobody can see.
     if (this.closed) throw new Error("The tab was closed.");
   }
@@ -461,6 +480,7 @@ export class Tab {
     const works = this.running || this.loading ? [...this.works] : [];
     const { exporting } = this;
     this.stopWaiting("it was stopped");
+    for (const giveUp of this.unsent) giveUp();
     if (!exporting && !works.length) return;
     this.stopExport?.();
     const goesOn = () => works.some((work) => this.works.has(work));
