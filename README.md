@@ -290,6 +290,13 @@ and start are `docker compose stop` and `docker compose start`.
 stored data when it first starts, and the old version refuses to open it
 afterwards. Your connections, tabs, history and settings are kept.
 
+The history of 0.1 stored passwords in statements such as `ALTER ROLE … PASSWORD
+'…'` as they were. 0.2 took them out, but in larger files some of the old text
+stayed where it is no longer shown. The first start therefore writes the whole
+file anew, once. It needs free space for two more copies of the file, and takes a
+few seconds when that has hundreds of megabytes. If it fails, the log says so,
+and the next start tries again. Backups from before still hold those passwords.
+
 If you mount a folder instead of a volume, user 10001 must be able to write to
 it: `sudo chown 10001:10001 <folder>`.
 
@@ -305,7 +312,9 @@ it: `sudo chown 10001:10001 <folder>`.
 - **The generated key is stored beside what it protects.** Saved passwords,
   private keys and passphrases are encrypted, but anyone who copies the whole
   volume can decrypt them, unless you supply `RUSTGRES_KEY` from somewhere else.
-  If you lose the key, you have to enter them again.
+  If the key is missing, Rustgres starts with a new one and says so in its log.
+  Put the old one back before you save anything secret, or enter all of it again
+  if the key is lost.
 - **The passphrase of a private key is stored beside it.** It does not protect the
   key inside Rustgres. A key that can only
   [reach one database](#connecting-to-your-databases) does less harm when it is
