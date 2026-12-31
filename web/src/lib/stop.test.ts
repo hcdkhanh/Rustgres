@@ -337,6 +337,23 @@ test("a stop also ends a reload that waits", async () => {
   expect(loads().at(-1)).toEqual([null, "a"]);
 });
 
+test("a reload can be stopped as long as it waits, also when nothing runs any more", async () => {
+  const table = tab.table!;
+  const first = table.load();
+  await later(50);
+  const next = table.reload({ filter: "one" });
+  await later(50);
+  await answer.table!();
+  // The first load has ended, and only the answer to its stop is missing.
+  expect([tab.running, tab.canStop]).toEqual([false, true]);
+  await tab.cancel();
+  expect(tab.canStop).toBe(false);
+  await answer.cancel!();
+  await Promise.all([first, next]);
+  await later(1000);
+  expect(loads()).toEqual([[null, null]]);
+});
+
 test("a stop of what loads after applying does not bring the applied changes back", async () => {
   const table = tab.table!;
   table.add();

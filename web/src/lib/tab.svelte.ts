@@ -171,7 +171,7 @@ export class Tab {
   /** Whether something goes on here that the user can stop. */
   get canStop() {
     // What ends in the browser harms nothing, so it can be stopped before it is shown.
-    return this.running || this.exporting || this.loading || this.stops.size + this.unsent.size > 0 || !!this.importing?.busy;
+    return this.running || this.exporting || this.loading || this.stops.size + this.unsent.size > 0 || !!this.table?.waits || !!this.importing?.busy;
   }
 
   /** Whether the user has stopped what goes on, which can take the server a while. */

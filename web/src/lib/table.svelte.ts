@@ -41,7 +41,7 @@ export class Table {
   filter = $state("");
   sort = $state.raw<{ column: string; descending: boolean } | null>(null);
   /** What the last reload asked for that still waits, with the changes of those before it. */
-  private wanted: View | undefined;
+  private wanted = $state.raw<View>();
   /** The column that these rows should have been sorted by, but that the table no longer has. */
   lostSort = $state<string>();
 
@@ -98,6 +98,11 @@ export class Table {
   /** Loads again, after asking about changes that would be lost. */
   async reload(view: View = {}) {
     if (await this.mayDiscard("Loading the rows again")) await this.replace(view);
+  }
+
+  /** Whether a reload waits until something else has stopped. */
+  get waits() {
+    return !!this.wanted;
   }
 
   /** A reload that waits loads nothing any more. */
