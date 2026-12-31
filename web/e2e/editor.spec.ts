@@ -1,6 +1,6 @@
 import type { Page } from "@playwright/test";
 import { expect, login, test } from "./fixtures";
-import { textSaved } from "./helpers";
+import { sleeping, textSaved } from "./helpers";
 
 const editor = (page: Page) => page.getByRole("textbox", { name: "SQL" });
 /** Says how long a run took once it has ended. What it did to the transaction is known a little earlier. */
@@ -78,8 +78,9 @@ for (const [name, keys] of [["running", "Control+Shift+Enter"], ["explaining", "
   });
 }
 
-test("Escape cancels a running query", async ({ workspace: page }) => {
+test("Escape cancels a running query", async ({ workspace: page, backend }) => {
   await runAll(page, "select pg_sleep(30)");
+  await sleeping(backend);
   await page.keyboard.press("Escape");
   await expect(page.getByRole("alert")).toContainText("statement was cancelled");
 
@@ -93,7 +94,7 @@ test("Escape cancels a running query", async ({ workspace: page }) => {
   await expect(page.getByRole("alert")).toContainText("statement was cancelled");
 });
 
-test("a stop that takes a while shows, also after it has failed once", async ({ workspace: page }) => {
+test("a stop that takes a while shows, also after it has failed once", async ({ workspace: page, backend }) => {
   let answer = () => {};
   const asked = new Promise<void>((resolve) => {
     void page.route("**/cancel", async (route) => {
@@ -104,6 +105,7 @@ test("a stop that takes a while shows, also after it has failed once", async ({ 
     });
   });
   await runAll(page, "select pg_sleep(30)");
+  await sleeping(backend);
   await expect(status(page)).toContainText("Running");
   await page.keyboard.press("Escape");
   await asked;
