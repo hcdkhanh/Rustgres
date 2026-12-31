@@ -15,7 +15,7 @@ use rustgres::{
         edit::ApplyFail,
         event::{Event, FailKind, PgFail, Tx},
         export::{Choices, Format},
-        exports::Order,
+        exports::{Order, Part},
         import::ImportFail,
         registry::{Limits, Registry},
         session::{Options, Parts, RowCells, Session},
@@ -425,6 +425,10 @@ async fn an_open_transaction_is_kept_until_the_request_is_confirmed() {
         assert_eq!(page.one("failed")["error"]["message"], REFUSED);
         let cells = [RowCells { row: 0, columns: vec![0] }];
         assert_eq!(s.cells(result, &cells).await.unwrap_err().message, REFUSED);
+        let choices = Choices { format: Format::Csv, table: None, harmless_formulas: false };
+        let part = Some(Part { first: 1, rows: 1, columns: vec![0] });
+        let order = Order { result_id: result, name: "t".into(), choices, part };
+        assert_eq!(s.prepare_export(order).await.unwrap_err().message, REFUSED);
         assert_eq!(s.tx(), Tx::Open);
 
         between.let_go();
@@ -557,7 +561,7 @@ async fn a_stop_that_hits_the_look_at_the_settings_is_told_as_one() {
         let script = "begin; select 1.5::float8 from generate_series(1, 600)";
         let result_id = run(&s, script).await.ok().one("columns")["resultId"].as_u64().unwrap();
         let choices = Choices { format: Format::Csv, table: None, harmless_formulas: false };
-        let order = Order { result_id, name: "t".into(), choices };
+        let order = Order { result_id, name: "t".into(), choices, part: None };
         let failed = s.prepare_export(order).await.unwrap_err();
         assert_eq!((failed.sqlstate.as_deref(), s.tx()), (Some("57014"), Tx::Failed));
     })
@@ -1132,7 +1136,9 @@ async fn the_stop_of_an_export_does_not_reach_the_next_statement() {
             let out = run(&s, "select g from generate_series(1, 10000) g").await.ok();
             let result_id = out.one("columns")["resultId"].as_u64().unwrap();
             let choices = Choices { format: Format::Csv, table: None, harmless_formulas: false };
-            let order = Order { result_id, name: "t".into(), choices };
+            let some = Part { first: 1000, rows: 8000, columns: vec![0] };
+            let part = (round % 2 == 0).then_some(some);
+            let order = Order { result_id, name: "t".into(), choices, part };
             let key = s.prepare_export(order).await.unwrap();
             let download = s.begin_export(&key).unwrap();
             let (out, mut parts): (Parts, _) = mpsc::channel(4);
@@ -1151,6 +1157,33 @@ async fn the_stop_of_an_export_does_not_reach_the_next_statement() {
             }
         }
         assert!(stopped > 10, "only {stopped} were stopped between two statements");
+    })
+    .await;
+}
+
+/// The way to the first row of a part can take long. The first request gets no answer.
+#[tokio::test]
+async fn an_export_is_stopped_on_the_way_to_its_part() {
+    both(|db| async move {
+        let between = Between::new(db.clone(), SslMode::Disable).await;
+        let s = between.session().await;
+        let slow =
+            "select g, case when g > 550 then pg_sleep(60) end from generate_series(1, 600) g";
+        let result_id = run(&s, slow).await.ok().one("columns")["resultId"].as_u64().unwrap();
+        let choices = Choices { format: Format::Csv, table: None, harmless_formulas: false };
+        let part = Some(Part { first: 580, rows: 10, columns: vec![0] });
+        let order = Order { result_id, name: "t".into(), choices, part };
+        let key = s.prepare_export(order).await.unwrap();
+        let download = s.begin_export(&key).unwrap();
+        let (exporting, (out, mut parts)) = (s.clone(), mpsc::channel(4));
+        let export = tokio::spawn(async move { exporting.export(download, out).await });
+        until(&db.client().await, &sleeping(1)).await;
+        between.be_silent(1);
+        let _ = timeout(LATE, s.cancel()).await.expect("the request must end");
+        timeout(LATE, export).await.expect("it must be stopped").unwrap();
+        assert!(parts.recv().await.is_none());
+        let ended = s.export_end(&key).unwrap().unwrap();
+        assert_eq!((ended.rows, ended.error.as_deref()), (0, Some("The statement was cancelled.")));
     })
     .await;
 }

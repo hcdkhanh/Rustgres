@@ -55,8 +55,8 @@ const SHOWN = 400;
 const later = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 
 function copyCell() {
-  const range = { top: 0, bottom: 0, left: 0, right: 0 };
-  return copy({ of: { tab, result }, cells: new Cells({ tab, result }), selection: { range } } as unknown as GridState);
+  const selection = { range: { top: 0, bottom: 0, left: 0, right: 0 }, places: () => [0] };
+  return copy({ of: { tab, result }, cells: new Cells({ tab, result }), selection } as unknown as GridState);
 }
 
 /** Everything that Postgres does for a tab. */
@@ -70,6 +70,7 @@ const works: Record<string, () => Promise<unknown>> = {
   cell: () => new Cells({ tab, result }).full(0, 0),
   cells: () => copyCell(),
   exports: () => prepare(tab, result, { format: "csv" }),
+  "exports of a part": () => prepare(tab, result, { format: "csv" }, { part: { first: 0, rows: 1, added: 0, columns: [0] } }),
   apply: () => tab.table!.apply(),
 };
 
@@ -87,8 +88,9 @@ for (const [name, begin] of Object.entries(works)) {
     await answer.cancel!();
     await stop;
     await later(1000);
-    expect(sent).toEqual(["count", "cancel", name]);
-    await answer[name]!();
+    const what = name.split(" ")[0]!;
+    expect(sent).toEqual(["count", "cancel", what]);
+    await answer[what]!();
     if (name === "apply") await answer.table!();
     await next;
   });
