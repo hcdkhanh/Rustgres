@@ -393,7 +393,7 @@ impl Session {
             return self.end_unrun(None, fail, &out).await;
         }
         self.work(state, &statements, options, &out).await;
-        let _ = out.send(Event::Tx { state: self.tx() }).await;
+        self.tell_tx(&out).await;
     }
 
     /// Runs one query as it is. Text that holds several statements is refused, not split.
@@ -409,7 +409,7 @@ impl Session {
         self.work(state, &[statement], Options::default(), &out).await;
         state.hidden = 0;
         state.fills.clear();
-        let _ = out.send(Event::Tx { state: self.tx() }).await;
+        self.tell_tx(&out).await;
     }
 
     /// Runs one query again, sorted and filtered. Refuses anything that may change data.
@@ -437,7 +437,7 @@ impl Session {
                 let _ = out.send(Event::Failed { index: 0, error, ms: 0 }).await;
             }
         }
-        let _ = out.send(Event::Tx { state: self.tx() }).await;
+        self.tell_tx(&out).await;
     }
 
     /// Runs a query so that its failure leaves the user's transaction as it was.
@@ -608,13 +608,17 @@ impl Session {
 
     /// Ends a run of which nothing was sent to Postgres.
     async fn end_unrun(&self, statement: Option<&Statement>, error: PgFail, out: &Out) {
-        let ended = self.ended.get().is_some();
-        if let Some(statement) = statement.filter(|_| !ended) {
+        if let Some(statement) = statement.filter(|_| self.ended.get().is_none()) {
             let _ = out.send(announced(0, statement)).await;
         }
         let _ = out.send(Event::Failed { index: 0, error, ms: 0 }).await;
-        // The transaction of a session that has ended ends with it.
-        let state = if ended { Tx::Auto } else { self.tx() };
+        self.tell_tx(out).await;
+    }
+
+    /// Tells what became of the transaction, as the last event.
+    async fn tell_tx(&self, out: &Out) {
+        // That of a session that has ended ends with it.
+        let state = if self.ended.get().is_some() { Tx::Auto } else { self.tx() };
         let _ = out.send(Event::Tx { state }).await;
     }
 
@@ -1243,7 +1247,7 @@ impl Session {
             }
         };
         let _ = out.send(event).await;
-        let _ = out.send(Event::Tx { state: self.tx() }).await;
+        self.tell_tx(&out).await;
     }
 
     /// Counts all rows of an open result, which makes Postgres run the query to its end.
@@ -1569,10 +1573,12 @@ impl Session {
         // Not only when somebody waits for the rest.
         let _ = self.ended.set(why);
         async move {
+            // Not all work repeats a request by itself that Postgres did not get.
             let stop = async {
-                let _ = self.cancel().await;
-                // Work that still runs has been told to stop.
-                pending::<()>().await;
+                loop {
+                    let _ = self.cancel().await;
+                    tokio::time::sleep(CANCEL_AGAIN).await;
+                }
             };
             tokio::select! {
                 biased;

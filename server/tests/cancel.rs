@@ -451,6 +451,54 @@ async fn an_unused_result_in_doubt_keeps_no_locks() {
     .await;
 }
 
+/// The first request gets no answer. Counting does not ask again by itself.
+#[tokio::test]
+async fn the_end_of_a_session_asks_again_to_stop() {
+    both(|db| async move {
+        let between = Between::new(db.clone(), SslMode::Disable).await;
+        let s = between.session().await;
+        let slow =
+            "select g, case when g > 550 then pg_sleep(1) end from generate_series(1, 600) g";
+        let id = run(&s, slow).await.ok().one("columns")["resultId"].as_u64().unwrap();
+        let counting = s.clone();
+        let count = tokio::spawn(async move { counting.count(id).await });
+        until(&db.client().await, &sleeping(1)).await;
+        between.be_silent(1);
+        timeout(LATE, s.end("ENDED")).await.expect("it must end");
+        assert_eq!(count.await.unwrap().unwrap_err().kind, FailKind::Cancelled);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_session_that_has_ended_has_no_transaction() {
+    both(|db| async move {
+        let client = db.client().await;
+        let slow =
+            "select g, case when g > 550 then pg_sleep(60) end from generate_series(1, 600) g";
+        let refinement = || serde_json::from_str(r#"{"sort":[],"filters":[]}"#).unwrap();
+        for what in ["run", "browse", "refine", "rows"] {
+            let s = db.session().await;
+            let begun = run(&s, &format!("begin; {slow}")).await.ok();
+            let id = begun.all("columns")[0]["resultId"].as_u64().unwrap();
+            let work = collect(async |out| match what {
+                "run" => s.run("select pg_sleep(60)", Options::default(), out).await,
+                "browse" => s.browse("select pg_sleep(60)".into(), 0, Vec::new(), out).await,
+                "refine" => {
+                    s.refine("select pg_sleep(60)", refinement(), Options::default(), out).await;
+                }
+                _ => s.rows(id, 500, out).await,
+            });
+            let (out, ()) = tokio::join!(work, async {
+                until(&client, &sleeping(1)).await;
+                s.clone().end("ENDED").await;
+            });
+            assert_eq!(out.one("tx")["state"], "auto", "{what}");
+        }
+    })
+    .await;
+}
+
 /// Doubt after this script, without a transaction. `too` is what is said of its result.
 async fn doubt_after(db: TestDb, script: &'static str, too: &str) {
     let between = Between::new(db, SslMode::Disable).await;
