@@ -134,14 +134,15 @@ text alone if it cannot read it. **Explain** shows the plan. Before a `DROP`, a
 Click a heading to sort, or use **Filter**. Both run the query again in
 Postgres, so they cover all rows and not only the ones you see. They work for a
 single plain query, and Rustgres says why when it cannot do it. Copy cells or
-rows, and move by page or scroll.
+rows for a spreadsheet, as CSV or as JSON, always with their whole values. Those of
+a table can also be copied as `INSERT` statements. Move by page or scroll.
 
 **Export…** saves the whole result as CSV, TSV, JSON, JSONL, Markdown, or a script
 with `INSERT` or `COPY`, and says beforehand what the file will not have. In the
-palette, "Export CSV" and "Export JSON" do it at once. When Postgres has closed the result, it can read the
-rows again. A script is refused when another Postgres could misread its values,
-and the message says how to change the query. When a download breaks off,
-Rustgres says so, also if your browser kept a part of the file.
+palette, "Export CSV" and "Export JSON" do it at once. When Postgres has closed the
+result, it can read the rows again. A script is refused when another Postgres could
+misread its values, and the message says how to change the query. When a download
+breaks off, Rustgres says so, also if your browser kept a part of the file.
 
 ### Edit rows
 
