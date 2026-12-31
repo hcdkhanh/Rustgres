@@ -10,11 +10,16 @@ use super::{
 use std::{
     pin::pin,
     sync::{Arc, Mutex, PoisonError},
+    time::Duration,
 };
 use tokio::{
     sync::watch,
     time::{Instant, timeout_at},
 };
+
+/// How long Postgres has to confirm a request before nobody waits for that any more. Something
+/// between could have swallowed it.
+const CONFIRM_WITHIN: Duration = Duration::from_secs(120);
 
 /// A server that is frozen finds all of them when it goes on.
 const MOST_UNCONFIRMED: usize = 5;
@@ -25,7 +30,8 @@ struct Count {
     under_way: usize,
     /// Those that were sent, but Postgres did not confirm them within that time.
     unconfirmed: usize,
-    /// Whether one was sent that nobody will ever confirm, because its connection broke off.
+    /// Whether one was sent that nobody will ever confirm, because its connection broke off or
+    /// `CONFIRM_WITHIN` is over.
     lost: bool,
 }
 
@@ -139,7 +145,8 @@ async fn follow(
     if count.borrow().unconfirmed >= MOST_UNCONFIRMED {
         return end(Err(late));
     }
-    let until = Instant::now() + CONNECT_TIMEOUT;
+    let began = Instant::now();
+    let until = began + CONNECT_TIMEOUT;
     let mut sent = match timeout_at(until, send).await {
         Ok(Ok(sent)) => sent,
         // Nothing was sent, so nothing can arrive.
@@ -157,13 +164,13 @@ async fn follow(
     }
     count.send_modify(|count| count.unconfirmed += 1);
     end(Err(late));
-    let ended = tokio::select! {
-        ended = sent => ended,
-        () = closed => Ok(()),
+    let is_confirmed = tokio::select! {
+        ended = timeout_at(began + CONFIRM_WITHIN, sent) => matches!(ended, Ok(Ok(()))),
+        () = closed => true,
     };
     count.send_modify(|count| {
         count.unconfirmed -= 1;
-        count.lost |= ended.is_err();
+        count.lost |= !is_confirmed;
     });
 }
 
@@ -174,7 +181,6 @@ mod tests {
     use std::{
         future::{pending, ready},
         io,
-        time::Duration,
     };
     use tokio::time::sleep;
 
@@ -224,6 +230,9 @@ mod tests {
         assert_eq!(doubts(1, 2, broken(), &[2, 4]).await, [under_way, (false, for_ever)]);
         let late = doubts(1, 60, broken(), &[11, 62]).await;
         assert_eq!(late, [(false, for_now), (false, for_ever)]);
+        // Nobody will ever say what became of it.
+        let silent = doubts(1, 600, Ok(()), &[119, 121, 602]).await;
+        assert_eq!(silent, [(false, for_now), (false, for_ever), (false, for_ever)]);
     }
 
     /// Then nothing is left to stop, and nobody waits any longer for the server of the request.

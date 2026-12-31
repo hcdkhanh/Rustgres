@@ -118,7 +118,9 @@ impl Canceller {
     /// without an error: Postgres closes the connection of a request after it has sent the signal
     /// to the process that works for ours. A signal that finds it between two statements is
     /// forgotten before it reads the next one. PgBouncer in session mode passes the request on and
-    /// closes ours after Postgres has closed its own, so nothing comes later there either.
+    /// closes ours after Postgres has closed its own, so nothing comes later there either. Something
+    /// between that closes ours earlier than that looks the same from here, and then the request can
+    /// still stop what comes next.
     ///
     /// After an error, or when the caller does not wait, a request that was sent can still arrive.
     /// `Requests` keeps the statements of a session back for that long.

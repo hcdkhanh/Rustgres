@@ -53,7 +53,10 @@ nothing else of that tab goes to Postgres: `Requests` in `pg/requests.rs` counts
 the requests, and `Session::client` waits for them. If Postgres does not close it
 within 10 seconds, the session is in doubt, and `Session::ready` decides about
 the next statement. With an open transaction it is refused until Postgres has
-answered or the user rolls back. Without one the tab gets a new connection.
+answered or the user rolls back, but after two minutes nobody waits for that
+answer any more. Without a transaction the tab gets a new connection. In the
+page, a stop is only for what goes on when the user asks for it: `Tab.settled`
+holds back what begins later until the server has answered.
 
 **SSH tunnels.** When `ConnConfig` has a `SharedTunnel`, `connect` opens a channel
 through that SSH server and gives it to the library as its connection. The
