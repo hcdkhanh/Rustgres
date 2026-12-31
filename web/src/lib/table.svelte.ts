@@ -100,12 +100,17 @@ export class Table {
     if (await this.mayDiscard("Loading the rows again")) await this.replace(view);
   }
 
+  /** A reload that waits loads nothing any more. */
+  stopWaiting() {
+    this.wanted = undefined;
+  }
+
   /** Stops what runs, and loads again. Of several that wait, only the last one loads, with the changes of all. */
   private async replace(view: View = {}) {
     const mine = (this.wanted = { ...this.wanted, ...view });
     try {
       // A slow load must not keep the user from changing the filter. Another one can begin meanwhile.
-      do await this.tab().cancel();
+      do await this.tab().end();
       while (mine === this.wanted && this.tab().running);
       if (mine !== this.wanted) return;
     } finally {
@@ -325,6 +330,8 @@ export class Table {
     } finally {
       this.applying = false;
     }
+    // They are saved, also when no rows are loaded after that. Applied again, new rows would be there twice.
+    this.discard();
     // A reload that waits has the last word, and what else goes on, such as an export, need not end.
     await (this.tab().running ? this.replace() : this.load());
   }

@@ -479,8 +479,14 @@ export class Tab {
     if (this.closed) throw new Error("The tab was closed.");
   }
 
-  /** Stops what goes on now, and nothing that begins later. */
+  /** Stops for the user what goes on now, and what only waits, but nothing that is asked for later. */
   async cancel() {
+    this.table?.stopWaiting();
+    await this.end();
+  }
+
+  /** Stops what goes on now, and nothing that begins later. */
+  async end() {
     if (this.importing?.busy) return this.importing.cancel();
     // Stopping rows on their way closes their result, so that is only for what the user can see.
     const works = this.running || this.loading ? [...this.works] : [];

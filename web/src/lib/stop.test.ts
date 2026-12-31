@@ -317,6 +317,58 @@ test("a load that cannot begin says so, and changes nothing", async () => {
   await first;
 });
 
+test("a stop also ends a reload that waits", async () => {
+  const table = tab.table!;
+  const first = table.load();
+  await later(50);
+  const next = table.reload({ filter: "one" });
+  await later(50);
+  const stopped = tab.cancel();
+  await answer.table!();
+  for (let i = 0; i < 3; i++) await answer.cancel!();
+  await Promise.all([first, next, stopped]);
+  await later(1000);
+  expect([loads(), table.filter]).toEqual([[[null, null]], ""]);
+  // What is asked for after that has nothing of it.
+  const sorted = table.nextSort("a");
+  await later(50);
+  await answer.table!();
+  await sorted;
+  expect(loads().at(-1)).toEqual([null, "a"]);
+});
+
+test("a stop of what loads after applying does not bring the applied changes back", async () => {
+  const table = tab.table!;
+  table.add();
+  const applied = table.apply();
+  await later(50);
+  void tab.browse({ schema: "public", table: "t", filter: null, sort: null });
+  await answer.apply!();
+  expect(table.count).toBe(0);
+  const stopped = tab.cancel();
+  await answer.table!();
+  for (let i = 0; i < 3; i++) await answer.cancel!();
+  await Promise.all([applied, stopped]);
+  await later(1000);
+  expect([table.count, loads().length]).toEqual([0, 1]);
+});
+
+test("applied changes are gone also when the rows cannot be loaded again", async () => {
+  const table = tab.table!;
+  table.add();
+  const applied = table.apply();
+  await later(50);
+  void tab.browse({ schema: "public", table: "t", filter: null, sort: null });
+  await later(50);
+  const reached = fetch;
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) =>
+    url.endsWith("/cancel") ? Promise.reject(new TypeError("Failed to fetch")) : reached(url, init));
+  const failed = expect(applied).rejects.toThrow();
+  await answer.apply!();
+  await failed;
+  expect([table.count, loads().length]).toEqual([0, 1]);
+});
+
 test("a reload that waits when its tab is closed loads nothing", async () => {
   const first = tab.table!.load();
   await later(50);
