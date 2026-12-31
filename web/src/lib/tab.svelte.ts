@@ -244,7 +244,13 @@ export class Tab {
 
   /** Loads a table's rows. */
   async browse(table: { schema: string; table: string; filter: string | null; sort: Table["sort"] }) {
-    if (!this.running) await this.execute("table", table, null);
+    this.mustBeFree();
+    await this.execute("table", table, null);
+  }
+
+  /** Fails when something else runs, whose rows could be taken for those of a table. */
+  mustBeFree() {
+    if (this.running) throw new Error("The rows were not loaded, because something else still runs in this tab.");
   }
 
   /** Marks where a statement is wrong, unless the text there was changed since it was sent. */

@@ -17,6 +17,8 @@ vi.mock("./app.svelte", () => ({ app: { notice: null, fileNotice: null, exportPa
 /** What was asked of the server, and how to answer the latest of each. */
 let sent: string[];
 let answer: Record<string, () => Promise<void>>;
+/** Of the requests for the rows of the table. */
+let bodies: { filter: string | null; sort: { column: string } | null }[];
 let tab: Tab;
 let result: Result;
 
@@ -24,16 +26,18 @@ beforeEach(() => {
   vi.useFakeTimers();
   sent = [];
   answer = {};
+  bodies = [];
   tab = new Tab({ id: "t", connectionId: "c", title: "t", sql: "", revision: 0, object: { oid: 1, kind: "table", schema: "public", name: "t" } as CatalogObject });
   result = new Result("select 1", tab);
   Object.assign(result, { resultId: 7, columns: [{ name: "a", typeName: "text" }] });
   result.finish(Array.from({ length: 500 }, () => [{ short: "a", bytes: 9_999 }]), "more", 500, 1, true);
   tab.results = [result];
   tab.shown = result;
-  vi.stubGlobal("fetch", (url: string, { signal }: { signal?: AbortSignal } = {}) => {
+  vi.stubGlobal("fetch", (url: string, { signal, body }: { signal?: AbortSignal; body?: string } = {}) => {
     const what = new URL(url, "http://localhost").pathname.split("/").at(-1)!;
     if (signal?.aborted) return Promise.reject(signal.reason);
     sent.push(what);
+    if (what === "table") bodies.push(JSON.parse(body!));
     return new Promise((resolve, reject) => {
       signal?.addEventListener("abort", () => reject(signal.reason));
       const text = { cancel: "", explain: '{"plan":""}', count: '{"count":1}', cell: '{"value":""}', cells: '{"values":[["long"]]}', exports: '{"key":"k"}', apply: "" }[what];
@@ -215,6 +219,115 @@ test("what still waits for the answer to a stop is not sent when the tab is clos
   await Promise.all([stop, next]);
   await later(1000);
   expect(sent).toEqual(["run", "cancel"]);
+});
+
+/** What was asked for with each load of the rows. */
+const loads = () => bodies.map(({ filter, sort }) => [filter, sort?.column ?? null]);
+
+test("of several reloads at once the last one loads, with the changes of all", async () => {
+  const table = tab.table!;
+  void table.load();
+  await later(50);
+  const all: Promise<void>[] = [];
+  const clicks = [() => table.reload({ filter: "one" }), () => table.nextSort("a"), () => table.nextSort("a"), () => table.reload({ filter: "two" })];
+  for (const click of clicks) {
+    all.push(click());
+    await later(10);
+  }
+  // The rows that are on their way are not those of a new filter.
+  expect([table.filter, table.sort]).toEqual(["", null]);
+  await answer.table!();
+  for (let i = 0; i < 5; i++) await answer.cancel!();
+  await later(500);
+  expect(loads()).toEqual([[null, null], ["two", "a"]]);
+  expect([table.filter, table.sort]).toEqual(["two", { column: "a", descending: true }]);
+  await answer.table!();
+  await Promise.all(all);
+  expect(tab.running).toBe(false);
+});
+
+test("a reload stops the load of an earlier one that has begun", async () => {
+  const table = tab.table!;
+  const first = table.reload({ filter: "one" });
+  await later(50);
+  const last = table.reload({ filter: "two" });
+  await later(50);
+  await answer.table!();
+  await answer.cancel!();
+  await later(500);
+  expect(loads()).toEqual([["one", null], ["two", null]]);
+  await answer.table!();
+  await Promise.all([first, last]);
+  expect(table.filter).toBe("two");
+});
+
+test("applied changes do not bring back the rows of an older filter", async () => {
+  const table = tab.table!;
+  const applied = table.apply();
+  await later(50);
+  const reloaded = table.reload({ filter: "one" });
+  await later(50);
+  await answer.apply!();
+  // The load of the reload has begun. The one after the changes takes its place.
+  await answer.table!();
+  await answer.cancel!();
+  await later(500);
+  expect(loads()).toEqual([["one", null], ["one", null]]);
+  await answer.table!();
+  await Promise.all([applied, reloaded]);
+  expect(table.filter).toBe("one");
+});
+
+test("a reload also stops what begins while it waits", async () => {
+  const table = tab.table!;
+  const applied = table.apply();
+  const counted = result.count(tab);
+  await later(SHOWN);
+  const reloaded = table.reload({ filter: "one" });
+  await later(50);
+  await answer.count!();
+  // Nothing runs any more, so the changes load the rows as they were.
+  await answer.apply!();
+  await answer.cancel!();
+  await answer.table!();
+  await answer.cancel!();
+  await later(500);
+  expect(loads()).toEqual([[null, null], ["one", null]]);
+  await answer.table!();
+  await Promise.all([applied, counted, reloaded]);
+  expect([table.filter, tab.failure]).toEqual(["one", null]);
+});
+
+test("applied changes do not stop an export", async () => {
+  tab.exporting = true;
+  const applied = tab.table!.apply();
+  await later(50);
+  await answer.apply!();
+  await answer.table!();
+  await applied;
+  expect(sent).toEqual(["apply", "table"]);
+});
+
+test("a load that cannot begin says so, and changes nothing", async () => {
+  const table = tab.table!;
+  const first = table.load();
+  await expect(table.load({ filter: "one" })).rejects.toThrow("The rows were not loaded, because something else still runs in this tab.");
+  expect([table.filter, loads()]).toEqual(["", [[null, null]]]);
+  await answer.table!();
+  await first;
+});
+
+test("a reload that waits when its tab is closed loads nothing", async () => {
+  const first = tab.table!.load();
+  await later(50);
+  const next = tab.table!.reload({ filter: "one" });
+  await later(50);
+  await answer.table!();
+  tab.leave();
+  await answer.cancel!();
+  await Promise.all([first, next]);
+  await later(1000);
+  expect(loads()).toEqual([[null, null]]);
 });
 
 test("a stop that nobody answers does not keep the tab waiting for ever", async () => {

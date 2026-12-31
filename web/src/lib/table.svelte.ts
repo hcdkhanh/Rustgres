@@ -17,6 +17,9 @@ interface Changes {
   readonly staged: ReadonlyMap<string, Exclude<Change, { type: "insert" }>>;
 }
 
+/** Which rows are shown, and in which order. */
+type View = Partial<Pick<Table, "filter" | "sort">>;
+
 export type RowState = "added" | "changed" | "removed" | undefined;
 
 /** Kinds of objects that have rows. */
@@ -37,6 +40,8 @@ export class Table {
   /** The filter in use, which may differ from the text being typed. */
   filter = $state("");
   sort = $state.raw<{ column: string; descending: boolean } | null>(null);
+  /** What the last reload asked for that still waits, with the changes of those before it. */
+  private wanted: View | undefined;
   /** The column that these rows should have been sorted by, but that the table no longer has. */
   lostSort = $state<string>();
 
@@ -66,7 +71,10 @@ export class Table {
     return `${this.count} ${this.count === 1 ? "change" : "changes"}`;
   }
 
-  async load() {
+  async load(view: View = {}) {
+    // The filter and the sort on screen are always those of the rows.
+    this.tab().mustBeFree();
+    Object.assign(this, view);
     this.discard();
     this.outdated = undefined;
     this.lostSort = undefined;
@@ -88,12 +96,22 @@ export class Table {
   }
 
   /** Loads again, after asking about changes that would be lost. */
-  async reload(change: { filter?: string; sort?: Table["sort"] } = {}) {
-    if (!(await this.mayDiscard("Loading the rows again"))) return;
-    // A slow load must not keep the user from changing the filter.
-    await this.tab().cancel();
-    Object.assign(this, change);
-    await this.load();
+  async reload(view: View = {}) {
+    if (await this.mayDiscard("Loading the rows again")) await this.replace(view);
+  }
+
+  /** Stops what runs, and loads again. Of several that wait, only the last one loads, with the changes of all. */
+  private async replace(view: View = {}) {
+    const mine = (this.wanted = { ...this.wanted, ...view });
+    try {
+      // A slow load must not keep the user from changing the filter. Another one can begin meanwhile.
+      do await this.tab().cancel();
+      while (mine === this.wanted && this.tab().running);
+      if (mine !== this.wanted) return;
+    } finally {
+      if (mine === this.wanted) this.wanted = undefined;
+    }
+    await this.load(mine);
   }
 
   async mayDiscard(action: string): Promise<boolean> {
@@ -114,7 +132,8 @@ export class Table {
 
   /** Sorts by a column: ascending, then descending, then not at all. */
   nextSort(column: string) {
-    const now = this.sort?.column === column ? this.sort : null;
+    const { sort: before } = { sort: this.sort, ...this.wanted };
+    const now = before?.column === column ? before : null;
     const sort = !now ? { column, descending: false } : now.descending ? null : { column, descending: true };
     return this.reload({ sort });
   }
@@ -306,6 +325,7 @@ export class Table {
     } finally {
       this.applying = false;
     }
-    await this.load();
+    // A reload that waits has the last word, and what else goes on, such as an export, need not end.
+    await (this.tab().running ? this.replace() : this.load());
   }
 }
