@@ -507,8 +507,12 @@ impl Session {
     }
 
     async fn checked(&self, text: &str, how: &Refinement) -> Result<String, PgFail> {
-        let (prepared, plan) =
-            tokio::join!(async { self.client().await.prepare(text).await }, self.plan(text, true));
+        // In this order, as in `query`.
+        let (prepared, plan) = tokio::join!(
+            biased;
+            async { self.client().await.prepare(text).await },
+            self.plan(text, true)
+        );
         let prepared = prepared.map_err(|e| self.fail(e))?;
         let plan = plan.map_err(|e| self.fail(e))?;
         if self.side_effects(&plan).await.map_err(|e| self.fail(e))? == Some(true) {
@@ -824,8 +828,10 @@ impl Session {
             }
         }
 
-        // The requests are sent at once, so that they cost one round trip.
+        // The requests are sent at once, so that they cost one round trip, and in this order. When a
+        // stop hits one of them, those after it only say that the transaction has failed.
         let (rounded, prepared, plan, unnamed) = tokio::join!(
+            biased;
             self.rounds_floats(),
             async { self.client().await.prepare(text).await },
             self.plan(text, use_cursor),
