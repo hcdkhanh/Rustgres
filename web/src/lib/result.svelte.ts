@@ -81,7 +81,7 @@ export class Result {
     readonly sql: string,
     tab: Tab,
   ) {
-    this.pages = new PageCache((offset) => tab.waitFor(this.load(tab, offset)));
+    this.pages = new PageCache((offset) => tab.waitFor(() => this.load(tab, offset)));
     this.pages.onChange = () => this.version++;
     this.pages.onError = (e) => {
       if (!(e instanceof ApiFail && e.code === "expired")) app.notice = errorText(e);
@@ -162,7 +162,7 @@ export class Result {
     if (!this.canPage) return;
     try {
       const path = `/tabs/${tab.id}/results/${this.resultId}/count`;
-      const { count } = await tab.waitFor(api<{ count: number }>("GET", path));
+      const { count } = await tab.waitFor(() => api<{ count: number }>("GET", path));
       this.total = this.known = count;
     } catch (e) {
       if (e instanceof ApiFail && e.pg && e.pg.kind !== "rejected") this.expired = true;

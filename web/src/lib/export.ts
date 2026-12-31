@@ -90,6 +90,7 @@ export async function prepare(tab: Tab, result: Result, choice: Choice, signal?:
   const file = fileOf(tab, choice.format);
   if (result.onServer) {
     try {
+      await tab.settled();
       const path = `/tabs/${tab.id}/results/${result.resultId}/exports`;
       const { key } = await api<{ key: string }>("POST", path, { ...choice, name }, { signal });
       return () => download(tab, key, file);

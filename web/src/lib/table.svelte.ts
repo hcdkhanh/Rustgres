@@ -266,6 +266,7 @@ export class Table {
     this.applying = true;
     const list = this.list();
     try {
+      await this.tab().settled();
       await api("POST", `/tabs/${this.tab().id}/edits/apply`, { ...this.body(), sql: this.review });
     } catch (e) {
       const index = (e instanceof ApiFail && (e.body as { index?: number } | undefined)?.index) ?? -1;

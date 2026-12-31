@@ -118,6 +118,34 @@ test("a stop that takes a while shows, also after it has failed once", async ({ 
   await expect(status(page)).toContainText("Running");
 });
 
+test("a stop whose answer is late does not reach the next run", async ({ workspace: page, backend }) => {
+  await backend.sql("create table go(a int); create table kept(a int)");
+  await runAll(page, "begin; insert into kept values (1)");
+  await expect(status(page)).toContainText(" ms · Transaction open");
+  let answer = () => {};
+  const late = new Promise<void>((go) => (answer = go));
+  const asked = page.waitForRequest("**/cancel");
+  await page.route("**/cancel", async (route) => {
+    await late;
+    await route.continue();
+  });
+  await runAll(page, "do $$ begin while not exists (select from go) loop perform pg_sleep(0.05); end loop; end $$");
+  await expect(status(page)).toContainText("Running");
+  await page.keyboard.press("Escape");
+  await asked;
+  await expect(status(page)).toContainText("Stopping");
+  // The first run ends by itself.
+  await backend.sql("insert into go values (1)");
+  await expect(status(page)).not.toContainText(/Running|Stopping/);
+  await runAll(page, "insert into kept select 2 from pg_sleep(1)");
+  await expect(status(page)).toContainText("Running");
+  answer();
+  await expect(status(page)).toContainText(" ms · Transaction open");
+  await runAll(page, "commit");
+  await expect(status(page)).toContainText(" ms · Auto-commit");
+  expect(await backend.sql("select a from kept order by a")).toEqual([["1"], ["2"]]);
+});
+
 test("an open transaction can be committed or rolled back", async ({ workspace: page, backend }) => {
   await backend.sql("create table t(a int)");
   await runAll(page, "begin; insert into t values (1)");
