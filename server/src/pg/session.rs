@@ -824,6 +824,10 @@ impl Session {
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(e) => {
+                // A stop that hit the question before it is the reason why this failed too.
+                let stopped =
+                    |e: &tokio_postgres::Error| e.code() == Some(&SqlState::QUERY_CANCELED);
+                let e = rounded.err().filter(stopped).unwrap_or(e);
                 let position = char_position(&e).map(|p| sql::utf16_offset(statement, p));
                 let mut fail = self.failed_statement(use_cursor && owns_tx, e).await;
                 fail.position = position;
@@ -851,7 +855,8 @@ impl Session {
         }
         let floats: Vec<bool> =
             prepared.columns().iter().map(|c| Depends::Floats.is_in(c.type_(), parts)).collect();
-        tell_rounded(&mut columns, &floats, rounded);
+        // It fails only in a failed transaction, where nothing can be read either.
+        tell_rounded(&mut columns, &floats, rounded.unwrap_or(false));
 
         let mut side_effects = false;
         let mut limit = state.options.row_limit;
@@ -959,11 +964,10 @@ impl Session {
 
     /// Whether the session sends floats with fewer digits than they have. Postgres does not report
     /// a change of this by itself.
-    async fn rounds_floats(&self) -> bool {
-        // It fails only in a failed transaction, where nothing can be read either.
-        let rows = self.client().await.query_typed("SHOW extra_float_digits", &[]).await;
-        let digits = rows.ok().and_then(|rows| rows.first()?.try_get::<_, String>(0).ok());
-        digits.and_then(|digits| digits.parse::<i32>().ok()).is_some_and(|digits| digits < 1)
+    async fn rounds_floats(&self) -> Result<bool, tokio_postgres::Error> {
+        let rows = self.client().await.query_typed("SHOW extra_float_digits", &[]).await?;
+        let digits = rows.first().and_then(|row| row.try_get::<_, String>(0).ok());
+        Ok(digits.and_then(|digits| digits.parse::<i32>().ok()).is_some_and(|digits| digits < 1))
     }
 
     /// The query's plan. It names every function, also those inside views.
@@ -1282,8 +1286,14 @@ impl Session {
         let state = &mut *self.start_reading().await?;
         self.use_cursor(state, order.result_id)?;
         // The query itself may have changed the setting.
-        if let Some(cursor) = state.cursor.as_mut().filter(|cursor| cursor.floats.contains(&true)) {
-            tell_rounded(&mut cursor.columns, &cursor.floats, self.rounds_floats().await);
+        if state.cursor.as_ref().is_some_and(|cursor| cursor.floats.contains(&true)) {
+            let rounded = match self.rounds_floats().await {
+                Ok(rounded) => rounded,
+                Err(e) => return Err(self.failed_page(state, self.fail(e)).await),
+            };
+            if let Some(cursor) = &mut state.cursor {
+                tell_rounded(&mut cursor.columns, &cursor.floats, rounded);
+            }
         }
         let columns = &self.use_cursor(state, order.result_id)?.columns;
         Encoder::new(&order.choices, columns, &self.styles()).map_err(|e| rejected(&e))?;

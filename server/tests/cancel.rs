@@ -536,6 +536,32 @@ async fn side_effects_whose_commit_is_stopped_leave_no_transaction() {
     .await;
 }
 
+/// It is asked before the statement itself, and makes that fail too.
+#[tokio::test]
+async fn a_stop_that_hits_the_look_at_the_settings_is_told_as_one() {
+    both(|db| async move {
+        let made = "create function stop() returns text language plpgsql
+            as 'begin raise query_canceled; end'";
+        db.client().await.batch_execute(made).await.unwrap();
+        let setting = b"SHOW extra_float_digits";
+        let stop = b"SELECT public.stop()   ".to_vec();
+        let s = instead(db.clone(), 0, setting, stop.clone()).await.session().await;
+        let out = run(&s, "select 1").await;
+        assert_eq!(out.one("failed")["error"]["sqlstate"], "57014");
+        run(&s, "select 1").await.ok();
+
+        // An export looks at them again, in the transaction of its result.
+        let s = instead(db, 1, setting, stop).await.session().await;
+        let script = "begin; select 1.5::float8 from generate_series(1, 600)";
+        let result_id = run(&s, script).await.ok().one("columns")["resultId"].as_u64().unwrap();
+        let choices = Choices { format: Format::Csv, table: None, harmless_formulas: false };
+        let order = Order { result_id, name: "t".into(), choices };
+        let failed = s.prepare_export(order).await.unwrap_err();
+        assert_eq!((failed.sqlstate.as_deref(), s.tx()), (Some("57014"), Tx::Failed));
+    })
+    .await;
+}
+
 /// The first request gets no answer. Counting does not ask again by itself.
 #[tokio::test]
 async fn the_end_of_a_session_asks_again_to_stop() {
