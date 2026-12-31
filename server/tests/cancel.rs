@@ -33,7 +33,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, copy_bidirectional},
+    io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional},
     net::{TcpListener, TcpStream, UnixListener, lookup_host},
     sync::{Notify, mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet, yield_now},
@@ -203,6 +203,47 @@ impl Between {
         let stopped = tokio::spawn(async move { session.cancel().await });
         (ended(events).await.ok(), stopped)
     }
+}
+
+/// Leads to the same database, but after `before` messages `from`, the next one becomes `to`. This is
+/// how a stop hits exactly that message, which is a matter of luck otherwise.
+async fn instead(mut db: TestDb, mut before: usize, from: &'static [u8], to: Vec<u8>) -> TestDb {
+    let ConnConfig { host, port, .. } = db.config.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    db.config.host = "127.0.0.1".into();
+    db.config.port = listener.local_addr().unwrap().port();
+    db.config.ssl_mode = SslMode::Disable;
+    tokio::spawn(async move {
+        let (client, _) = listener.accept().await.unwrap();
+        let server = TcpStream::connect((host.as_str(), port)).await.unwrap();
+        // The other connections are requests to stop.
+        pass_on(listener, (host, port));
+        let (mut asks, mut hears) = client.into_split();
+        let (mut answers, mut gets) = server.into_split();
+        tokio::spawn(async move { copy(&mut answers, &mut hears).await });
+        let (mut part, mut to) = (vec![0; 64 * 1024], Some(to));
+        while let Ok(length @ 1..) = asks.read(&mut part).await {
+            let part = &part[..length];
+            let found = part.windows(from.len()).position(|bytes| bytes == from);
+            let is_next = found.is_some() && before == 0;
+            before = before.saturating_sub(usize::from(found.is_some()));
+            match found.filter(|_| is_next).and_then(|at| Some((at, to.take()?))) {
+                Some((at, to)) => {
+                    let rest = &part[at + from.len()..];
+                    gets.write_all(&[&part[..at], &to, rest].concat()).await.unwrap();
+                }
+                None => gets.write_all(part).await.unwrap(),
+            }
+        }
+    });
+    db
+}
+
+/// `COMMIT` that is stopped after Postgres has read it, and before it has begun to commit.
+async fn without_commit(db: TestDb) -> TestDb {
+    let stopped = b"do 'begin perform pg_sleep(1); raise query_canceled; end'\0";
+    let length = u32::try_from(4 + stopped.len()).unwrap().to_be_bytes();
+    instead(db, 0, b"Q\0\0\0\x0bCOMMIT\0", [b"Q", &length[..], stopped].concat()).await
 }
 
 /// Starts a script whose events nobody reads yet.
@@ -447,6 +488,50 @@ async fn an_unused_result_in_doubt_keeps_no_locks() {
         stopped.await.unwrap().unwrap_err();
         s.close_idle_cursor(Duration::ZERO).await;
         assert_eq!((s.is_lost(), s.tx()), (false, Tx::Open));
+    })
+    .await;
+}
+
+/// Postgres ends the transaction only when it has begun to commit.
+#[tokio::test]
+async fn a_commit_that_is_stopped_early_leaves_no_transaction() {
+    both(|db| async move {
+        let s = without_commit(db.clone()).await.session().await;
+        let out = run(&s, "begin; create table never(); COMMIT").await;
+        assert_eq!(out.one("failed")["error"]["sqlstate"], "57014");
+        assert_eq!(out.one("tx")["state"], "auto");
+        let out = run(&s, "select to_regclass('never')").await.ok();
+        assert_eq!(out.rows(), [&json!([null])]);
+
+        // Here it ends by itself, so nothing is left to roll back, which Postgres would warn about.
+        let script = "create table t(a int unique deferrable initially deferred);
+            begin; insert into t values (1), (1); commit";
+        assert_eq!(run(&s, script).await.one("failed")["error"]["sqlstate"], "23505");
+        assert_eq!(run(&s, "select 1").await.ok().all("notice"), [&json!(null); 0]);
+    })
+    .await;
+}
+
+/// The same for a query with side effects, which Rustgres commits by itself.
+#[tokio::test]
+async fn side_effects_whose_commit_is_stopped_leave_no_transaction() {
+    both(|db| async move {
+        let made = "create table t(a int); create function writes() returns int language sql
+            as 'insert into t values (1) returning a'";
+        db.client().await.batch_execute(made).await.unwrap();
+        let s = without_commit(db.clone()).await.session().await;
+        let out = run(&s, "select writes()").await;
+        assert_eq!(out.one("failed")["error"]["sqlstate"], "57014");
+        assert_eq!(out.one("tx")["state"], "auto");
+        let out = run(&s, "select count(*)::int from t").await.ok();
+        assert_eq!(out.rows(), [&json!(["0"])]);
+
+        // The browser goes away meanwhile.
+        let s = without_commit(db.clone()).await.session().await;
+        let events = start(&s, "select writes()", Options::default());
+        until(&db.client().await, &sleeping(1)).await;
+        drop(events);
+        run(&s, "select 1").await.ok();
     })
     .await;
 }

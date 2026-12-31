@@ -775,6 +775,9 @@ impl Session {
             // Postgres ends the transaction when COMMIT itself fails, but not on a syntax error.
             let ended =
                 matches!(statement.kind, Kind::End { .. }) && !fail.is(&SqlState::SYNTAX_ERROR);
+            if ended {
+                self.end_failed("SELECT 1").await;
+            }
             self.set_tx(if before == Tx::Auto || ended { Tx::Auto } else { Tx::Failed });
             return Err(fail.into());
         }
@@ -1145,6 +1148,15 @@ impl Session {
         self.exec(command).await
     }
 
+    /// Rolls back what is left after a `COMMIT` that failed. Postgres ends the transaction by itself
+    /// only when it has begun to commit, and a stop can come before that. `check` is refused then.
+    async fn end_failed(&self, check: &str) {
+        let checked = self.clean_up(check).await;
+        if checked.is_err_and(|e| e.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION)) {
+            self.roll_back().await;
+        }
+    }
+
     /// Undoes the `BEGIN` or savepoint made before declaring a cursor.
     async fn undo_guard(&self, owns_tx: bool) -> Result<(), PgFail> {
         let undo = match owns_tx {
@@ -1169,7 +1181,7 @@ impl Session {
         match state.cursor.take().map(|cursor| cursor.holder) {
             Some(Holder::Rustgres) => self.roll_back().await,
             // It does not exist if the query itself failed.
-            Some(Holder::Complete) => drop(self.clean_up(&format!("CLOSE {CURSOR}")).await),
+            Some(Holder::Complete) => self.end_failed(&format!("CLOSE {CURSOR}")).await,
             _ => self.set_tx(Tx::Failed),
         }
         fail
@@ -1200,10 +1212,7 @@ impl Session {
         let _ = self.stop_when(pending(), self.unguarded.batch_execute("")).await;
         let check = match state.cursor.take().map(|cursor| cursor.holder) {
             Some(Holder::Rustgres) => return self.roll_back().await,
-            Some(Holder::Complete) => {
-                let _ = self.clean_up(&format!("CLOSE {CURSOR}")).await;
-                return;
-            }
+            Some(Holder::Complete) => return self.end_failed(&format!("CLOSE {CURSOR}")).await,
             Some(Holder::User) => format!("CLOSE {CURSOR}"),
             None => "SELECT 1".into(),
         };
