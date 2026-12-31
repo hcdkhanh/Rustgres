@@ -505,6 +505,10 @@ async fn a_commit_that_is_stopped_early_leaves_no_transaction() {
         let s = without_commit(db.clone()).await.session().await;
         let out = run(&s, "begin; create table never(); COMMIT").await;
         assert_eq!(out.one("failed")["error"]["sqlstate"], "57014");
+        assert_eq!(
+            out.one("failed")["error"]["message"],
+            "query_canceled. The transaction was rolled back."
+        );
         assert_eq!(out.one("tx")["state"], "auto");
         let out = run(&s, "select to_regclass('never')").await.ok();
         assert_eq!(out.rows(), [&json!([null])]);
@@ -514,6 +518,11 @@ async fn a_commit_that_is_stopped_early_leaves_no_transaction() {
             begin; insert into t values (1), (1); commit";
         assert_eq!(run(&s, script).await.one("failed")["error"]["sqlstate"], "23505");
         assert_eq!(run(&s, "select 1").await.ok().all("notice"), [&json!(null); 0]);
+
+        // Without a transaction there is none to speak of.
+        let s = without_commit(db).await.session().await;
+        let out = run(&s, "COMMIT").await;
+        assert_eq!(out.one("failed")["error"]["message"], "query_canceled");
     })
     .await;
 }
@@ -528,6 +537,28 @@ const TOLD: &str = "create table kept(a int);
     end $$;
     create constraint trigger told after insert on kept deferrable initially deferred
         for each row when (new.a < 3) execute function told()";
+
+#[tokio::test]
+async fn a_stopped_commit_says_that_the_transaction_was_rolled_back() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(TOLD).await.unwrap();
+        let s = db.session().await;
+        let (out, ()) =
+            tokio::join!(run(&s, "begin; insert into kept values (1); commit"), async {
+                until(&client, &sleeping(1)).await;
+                s.cancel().await.unwrap();
+            });
+        assert_eq!(
+            out.one("failed")["error"]["message"],
+            "The statement was cancelled. The transaction was rolled back."
+        );
+        assert_eq!(out.one("tx")["state"], "auto");
+        let out = run(&s, "select count(*)::int from kept").await.ok();
+        assert_eq!(out.rows(), [&json!(["0"])]);
+    })
+    .await;
+}
 
 /// The page is loaded again while Postgres commits, so nobody hears what the commit has to say.
 #[tokio::test]
@@ -575,6 +606,37 @@ async fn side_effects_whose_commit_is_stopped_leave_no_transaction() {
         until(&db.client().await, &sleeping(1)).await;
         drop(events);
         run(&s, "select 1").await.ok();
+    })
+    .await;
+}
+
+/// They are committed before their rows are read. Who only hears of a stop runs them again.
+#[tokio::test]
+async fn a_stop_after_side_effects_were_saved_says_so() {
+    both(|db| async move {
+        let client = db.client().await;
+        let made = "create table t(a int); create function writes() returns int language sql
+            as 'insert into t values (1) returning a'";
+        client.batch_execute(made).await.unwrap();
+        // The first rows take so long that the stop hits their reading.
+        let fetch = b"Q\0\0\0\x1dFETCH 10 FROM rustgres_c\0";
+        let slow = b"Q\0\0\0\x18select pg_sleep(60)\0".to_vec();
+        for (script, told) in [
+            ("select writes()", "The statement was cancelled. Its changes were saved."),
+            ("select 1", "The statement was cancelled."),
+        ] {
+            let s = instead(db.clone(), 0, fetch, slow.clone()).await.session().await;
+            let (out, ()) = tokio::join!(run(&s, script), async {
+                until(&client, &sleeping(1)).await;
+                s.cancel().await.unwrap();
+            });
+            let error = &out.one("failed")["error"];
+            assert_eq!(error["message"], told);
+            assert_eq!((&error["kind"], s.tx()), (&json!("cancelled"), Tx::Auto));
+        }
+        let s = db.session().await;
+        let out = run(&s, "select count(*)::int from t").await.ok();
+        assert_eq!(out.rows(), [&json!(["1"])]);
     })
     .await;
 }

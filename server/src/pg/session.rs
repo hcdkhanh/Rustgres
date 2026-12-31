@@ -793,6 +793,10 @@ impl Session {
                 self.end_failed("SELECT 1").await;
             }
             self.set_tx(if before == Tx::Auto || ended { Tx::Auto } else { Tx::Failed });
+            // An error is the answer to a COMMIT only when nothing was committed.
+            if ended && before != Tx::Auto && fail.is(&SqlState::QUERY_CANCELED) {
+                fail = and_also(fail, "The transaction was rolled back.");
+            }
             forward_notices(state, out).await?;
             return Err(fail.into());
         }
@@ -946,7 +950,12 @@ impl Session {
         send(out, Event::Columns { index, result_id, limit, columns, styles }).await?;
         let page = match self.page(state, out).await {
             Ok(page) => page,
-            Err(Stop::Fail(fail)) => return Err(self.failed_fetch(state, fail).await.into()),
+            Err(Stop::Fail(mut fail)) => {
+                if holder == Holder::Complete {
+                    fail = and_also(fail, "Its changes were saved.");
+                }
+                return Err(self.failed_fetch(state, fail).await.into());
+            }
             Err(closed) => return Err(closed),
         };
         state.touch();
@@ -1867,6 +1876,12 @@ fn chosen(order: &Order, columns: &[ColumnInfo]) -> Result<(Vec<usize>, Vec<Colu
     };
     let columns = places.iter().map(|place| columns[*place].clone()).collect();
     Ok((places, columns))
+}
+
+/// Adds what became of the changes.
+fn and_also(mut fail: PgFail, what: &str) -> PgFail {
+    fail.message = format!("{}. {what}", fail.message.trim_end_matches('.'));
+    fail
 }
 
 fn rejected(message: &str) -> PgFail {
