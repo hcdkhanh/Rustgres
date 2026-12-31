@@ -780,8 +780,8 @@ impl Session {
     ) -> Result<(), Stop> {
         let before = self.tx();
         let after = |chain: bool| if chain { Tx::Open } else { Tx::Auto };
+        // Its notices are sent only when the state is set, because without a reader this ends there.
         let result = self.exec(&statement.text).await;
-        forward_notices(state, out).await?;
         if let Err(e) = result {
             let position = char_position(&e);
             let mut fail = self.fail(e);
@@ -793,12 +793,14 @@ impl Session {
                 self.end_failed("SELECT 1").await;
             }
             self.set_tx(if before == Tx::Auto || ended { Tx::Auto } else { Tx::Failed });
+            forward_notices(state, out).await?;
             return Err(fail.into());
         }
         self.set_tx(match statement.kind {
             Kind::End { chain } | Kind::Rollback { chain } => after(chain),
             _ => Tx::Open,
         });
+        forward_notices(state, out).await?;
         if before == Tx::Failed && matches!(statement.kind, Kind::End { .. }) {
             let message = "The transaction had failed, so its changes were rolled back.";
             let event = Event::Notice { severity: "WARNING".into(), message: message.into() };

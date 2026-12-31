@@ -518,6 +518,43 @@ async fn a_commit_that_is_stopped_early_leaves_no_transaction() {
     .await;
 }
 
+/// Deferred triggers run when the user commits, and say something. Those of 2 also fail.
+const TOLD: &str = "create table kept(a int);
+    create function told() returns trigger language plpgsql as $$ begin
+        perform pg_sleep(1);
+        raise notice 'told';
+        if new.a = 2 then raise 'no'; end if;
+        return null;
+    end $$;
+    create constraint trigger told after insert on kept deferrable initially deferred
+        for each row when (new.a < 3) execute function told()";
+
+/// The page is loaded again while Postgres commits, so nobody hears what the commit has to say.
+#[tokio::test]
+async fn a_commit_without_a_reader_ends_the_transaction() {
+    both(|db| async move {
+        let client = db.client().await;
+        client.batch_execute(TOLD).await.unwrap();
+        let s = db.session().await;
+        for (script, saved) in [
+            ("begin; insert into kept values (1); commit", 1_i64),
+            ("begin; insert into kept values (2); commit", 0),
+        ] {
+            let events = start(&s, script, Options::default());
+            until(&client, &sleeping(1)).await;
+            drop(events);
+            // A tab that still says "Transaction open" would save this at once.
+            let out = run(&s, "insert into kept values (3)").await.ok();
+            assert_eq!(out.one("tx")["state"], "auto", "{script}");
+            let sql = "select count(*) from kept where a < 3";
+            let kept: i64 = client.query_one(sql, &[]).await.unwrap().get(0);
+            assert_eq!(kept, saved, "{script}");
+            client.batch_execute("truncate kept").await.unwrap();
+        }
+    })
+    .await;
+}
+
 /// The same for a query with side effects, which Rustgres commits by itself.
 #[tokio::test]
 async fn side_effects_whose_commit_is_stopped_leave_no_transaction() {
