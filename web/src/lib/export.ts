@@ -1,4 +1,5 @@
 import { api, ApiFail, errorText, request, wordless, type Cell } from "./api";
+import { withBase } from "./base";
 import { app, ask } from "./app.svelte";
 import { load } from "./load";
 import type { Result, Selected } from "./result.svelte";
@@ -150,7 +151,7 @@ export async function prepare(
 async function download(tab: Tab, key: string, file: string) {
   tab.exporting = true;
   try {
-    saveLink(`/api/tabs/${tab.id}/exports/${key}/file`);
+    saveLink(withBase(import.meta.env.BASE_URL, `/api/tabs/${tab.id}/exports/${key}/file`));
     const { error } = await end(tab, `/tabs/${tab.id}/exports/${key}`);
     if (error) tell(`${file} is incomplete: ${error}\nIf the browser kept the file, delete it.`);
   } catch (e) {

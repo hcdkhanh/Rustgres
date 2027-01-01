@@ -1,3 +1,5 @@
+import { withBase } from "./base";
+
 export type SslMode = "disable" | "prefer" | "require" | "verify-full";
 export type Tx = "auto" | "open" | "failed";
 export type End = "all" | "more" | "discarded" | "firstPage";
@@ -122,7 +124,7 @@ export async function request(
 ): Promise<Response> {
   let response: Response;
   try {
-    response = await fetch(`/api${path}`, {
+    response = await fetch(withBase(import.meta.env.BASE_URL, `/api${path}`), {
       method,
       headers: body === undefined || typeof body === "string" ? {} : { "content-type": "application/json" },
       body: body === undefined ? null : typeof body === "string" ? body : JSON.stringify(body),
