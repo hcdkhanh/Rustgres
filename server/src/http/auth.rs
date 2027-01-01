@@ -32,6 +32,7 @@ const LONGEST_DELAY: u64 = 30;
 pub struct Auth {
     password: [u8; 32],
     secure_cookie: bool,
+    base_path: String,
     cipher: Cipher,
     state: Mutex<Logins>,
 }
@@ -63,6 +64,7 @@ impl Auth {
         Auth {
             password: hash(config.password.expose()),
             secure_cookie: config.secure_cookie,
+            base_path: config.base_path.clone(),
             cipher,
             state: Mutex::default(),
         }
@@ -178,8 +180,10 @@ pub async fn login(
         [(COOKIE, tokens.session, LIFETIME), (DEVICE_COOKIE, tokens.device, DEVICE_LIFETIME)];
     let cookies = cookies.map(|(name, value, lifetime)| {
         let age = lifetime.as_secs();
-        let cookie =
-            format!("{name}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={age}{secure}");
+        let path = &app.auth.base_path;
+        let cookie = format!(
+            "{name}={value}; HttpOnly; SameSite=Strict; Path={path}; Max-Age={age}{secure}"
+        );
         (header::SET_COOKIE, cookie)
     });
     (StatusCode::NO_CONTENT, AppendHeaders(cookies)).into_response()
@@ -189,7 +193,9 @@ pub async fn logout(State(app): State<AppState>, headers: HeaderMap) -> Response
     if let Some(token) = cookie(&headers, COOKIE) {
         app.auth.state().sessions.remove(&hash(token));
     }
-    let cookie = format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");
+    let secure = if app.auth.secure_cookie { "; Secure" } else { "" };
+    let path = &app.auth.base_path;
+    let cookie = format!("{COOKIE}=; HttpOnly; SameSite=Strict; Path={path}; Max-Age=0{secure}");
     (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]).into_response()
 }
 

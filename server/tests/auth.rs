@@ -30,13 +30,13 @@ async fn login_sets_a_strict_cookie() {
         let r = app.post("/api/login", json!({ "password": PASSWORD })).await;
         assert_eq!(r.status, StatusCode::NO_CONTENT);
         let cookie = r.header("set-cookie").unwrap();
-        for part in ["rustgres_session=", "HttpOnly", "SameSite=Strict", "Path=/"] {
+        for part in ["rustgres_session=", "HttpOnly", "SameSite=Strict", "Path=/;"] {
             assert!(cookie.contains(part), "{cookie}");
         }
         assert_eq!(cookie.contains("Secure"), secure);
         let device = set_cookies(&r).into_iter().find(|c| c.starts_with("rustgres_device="));
         let device = device.unwrap();
-        for part in ["HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=31536000"] {
+        for part in ["HttpOnly", "SameSite=Strict", "Path=/;", "Max-Age=31536000"] {
             assert!(device.contains(part), "{device}");
         }
         assert_eq!(device.contains("Secure"), secure);
@@ -51,6 +51,43 @@ async fn logout_invalidates_cookie() {
     let app = App::new().login().await;
     assert_eq!(app.post("/api/logout", json!({})).await.status, StatusCode::NO_CONTENT);
     assert_eq!(app.get("/api/me").await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn cookies_are_scoped_to_the_base_path() {
+    let app = App::with(|config| config.base_path = "/sql/".into());
+    let r = app.post("/api/login", json!({ "password": PASSWORD })).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let cookies = set_cookies(&r);
+    assert_eq!(cookies.len(), 2);
+    for cookie in &cookies {
+        assert!(cookie.contains("Path=/sql/;"), "{cookie}");
+        assert!(!cookie.contains("Path=/;"), "{cookie}");
+    }
+    let session = r.header("set-cookie").unwrap();
+    let r = app.with_cookie(&session).post("/api/logout", json!({})).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let [cookie] = &set_cookies(&r)[..] else { panic!("one cookie should change") };
+    assert!(cookie.starts_with("rustgres_session=;"), "{cookie}");
+    assert!(cookie.contains("Path=/sql/;"), "{cookie}");
+    assert!(cookie.contains("Max-Age=0"), "{cookie}");
+    assert!(!cookie.contains("Secure"), "{cookie}");
+}
+
+#[tokio::test]
+async fn logout_clears_a_secure_cookie_with_secure() {
+    let app = App::with(|config| {
+        config.secure_cookie = true;
+        config.base_path = "/sql/".into();
+    });
+    let r = app.post("/api/login", json!({ "password": PASSWORD })).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let session = r.header("set-cookie").unwrap();
+    let r = app.with_cookie(&session).post("/api/logout", json!({})).await;
+    let [cookie] = &set_cookies(&r)[..] else { panic!("one cookie should change") };
+    assert!(cookie.contains("Path=/sql/;"), "{cookie}");
+    assert!(cookie.contains("Max-Age=0"), "{cookie}");
+    assert!(cookie.contains("; Secure"), "{cookie}");
 }
 
 #[tokio::test]

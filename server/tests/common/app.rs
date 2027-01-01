@@ -103,6 +103,7 @@ impl App {
             data_dir: dir.path().into(),
             port: 8432,
             secure_cookie: false,
+            base_path: "/".into(),
             database_url: None,
         };
         change(&mut config);

@@ -8,6 +8,8 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub port: u16,
     pub secure_cookie: bool,
+    /// Path prefix the browser app is served under; cookies are scoped to it.
+    pub base_path: String,
     /// It may contain a password.
     pub database_url: Option<Secret>,
 }
@@ -36,6 +38,7 @@ impl Config {
                 Some("true") => true,
                 Some(_) => return Err("RUSTGRES_SECURE_COOKIE must be true or false.".into()),
             },
+            base_path: base_path(&get)?,
             database_url: get("DATABASE_URL").map(Secret::from),
         })
     }
@@ -58,6 +61,21 @@ fn password(get: &impl Fn(&str) -> Option<String>) -> Result<String, String> {
     Err("Set RUSTGRES_PASSWORD, the password you will use to log in. For example:\n\n  \
          docker run -p 127.0.0.1:8432:8432 -v rustgres:/data -e RUSTGRES_PASSWORD=choose-one rustgres"
         .into())
+}
+
+fn base_path(get: &impl Fn(&str) -> Option<String>) -> Result<String, String> {
+    let Some(value) = get("RUSTGRES_BASE_PATH") else {
+        return Ok("/".into());
+    };
+    let invalid =
+        || "RUSTGRES_BASE_PATH must start with / and contain no ?, # or whitespace.".to_string();
+    if !value.starts_with('/')
+        || value.contains(['?', '#'])
+        || value.chars().any(char::is_whitespace)
+    {
+        return Err(invalid());
+    }
+    Ok(format!("{}/", value.trim_end_matches('/')))
 }
 
 fn parse_key(hex: &str) -> Result<[u8; 32], String> {
@@ -115,6 +133,7 @@ mod tests {
         assert_eq!(c.port, 8432);
         assert_eq!(c.data_dir, PathBuf::from("/data"));
         assert!(!c.secure_cookie);
+        assert_eq!(c.base_path, "/");
         assert!(c.key.is_none());
         assert!(c.database_url.is_none());
     }
@@ -144,6 +163,20 @@ mod tests {
         // The key would be printed as a list of numbers.
         for secret in ["hidden", "15, 15", "15,\n", &hex] {
             assert!(!printed.contains(secret), "{printed}");
+        }
+    }
+
+    #[test]
+    fn base_path_is_normalized_and_validated() {
+        for value in ["/sql", "/sql/", "/sql//"] {
+            let c = load(&[("RUSTGRES_PASSWORD", "x"), ("RUSTGRES_BASE_PATH", value)]).unwrap();
+            assert_eq!(c.base_path, "/sql/", "{value}");
+        }
+        let root = load(&[("RUSTGRES_PASSWORD", "x"), ("RUSTGRES_BASE_PATH", "/")]).unwrap();
+        assert_eq!(root.base_path, "/");
+        for value in ["sql", "/sql?x=1", "/sql#top", "/a b", "/sql\t"] {
+            let e = load(&[("RUSTGRES_PASSWORD", "x"), ("RUSTGRES_BASE_PATH", value)]).unwrap_err();
+            assert!(e.contains("RUSTGRES_BASE_PATH"), "{value}: {e}");
         }
     }
 
